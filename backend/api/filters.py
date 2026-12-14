@@ -1,0 +1,262 @@
+"""`AssetFilter` and `AssetSort` from docs/openapi.yaml, turned into parameterised SQL.
+
+Only constants are put into SQL text; every value from the client is a bind parameter.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from backend.api.common import Id
+from backend.api.errors import ApiError
+from backend.api.guard import CurrentUser
+
+SortName = Literal["taken_desc", "taken_asc", "added_desc", "name_asc", "set_order"]
+
+
+class AssetFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    taken_from: date | None = None
+    taken_to: date | None = None  # inclusive
+    undated: bool | None = None
+    folder_id: Id | None = None
+    include_subfolders: bool = True
+    set_id: Id | None = None
+    tag_ids: Annotated[list[Id], Field(max_length=20)] | None = None
+    person_ids: Annotated[list[Id], Field(max_length=20)] | None = None
+    include_suggested_people: bool = False
+    place_id: Id | None = None
+    bbox: list[float] | None = None
+    has_location: bool | None = None
+    favourite: bool | None = None
+    min_rating: Annotated[int, Field(ge=1, le=5)] | None = None
+    camera_model: Annotated[str, Field(max_length=100)] | None = None
+    versions: Literal["latest", "all"] = "latest"
+    unreadable: bool | None = None  # only true is a condition
+    missing: bool = False
+
+    @field_validator("bbox")
+    @classmethod
+    def _bbox(cls, v: list[float] | None) -> list[float] | None:
+        if v is None:
+            return v
+        west, south, east, north = v if len(v) == 4 else (None,) * 4
+        if west is None or not (-180 <= west <= 180 and -180 <= east <= 180):
+            raise ValueError("bbox")
+        if not (-90 <= south <= north <= 90):
+            raise ValueError("bbox")
+        return v
+
+
+@dataclass(frozen=True)
+class SortSpec:
+    expr: str  # SQL for the sort key; never nullable except taken
+    kind: str  # cursor key type: timestamp, timestamptz, text, int
+    desc: bool
+    nullable: bool = False
+    join: str = ""
+
+
+_NAME_KEY = (
+    "(coalesce((SELECT min(mm_path_key(nf.file_name)) FROM asset_files nf"
+    ' WHERE nf.asset_id = a.id), \'\') COLLATE "C")'
+)
+SORTS = {
+    "taken_desc": SortSpec("a.taken_at", "timestamp", True, nullable=True),
+    "taken_asc": SortSpec("a.taken_at", "timestamp", False, nullable=True),
+    "added_desc": SortSpec("a.created_at", "timestamptz", True),
+    "name_asc": SortSpec(_NAME_KEY, "text", False),
+    "set_order": SortSpec(
+        "si.position", "int", False, join="JOIN set_items si ON si.set_id = :set_id AND si.asset_id = a.id"
+    ),
+}
+
+SUMMARY_COLUMNS = (
+    "a.id, a.asset_type, a.width, a.height, a.taken_at, a.taken_precision,"
+    " coalesce((SELECT max(h.version) FROM photo_edit_history h WHERE h.asset_id = a.id), 0)"
+    " AS edit_version, (a.previews_at IS NOT NULL) AS previews_ready, a.read_error,"
+    " coalesce(us.is_favourite, false) AS is_favourite, us.rating AS rating"
+)
+SUMMARY_JOIN = "LEFT JOIN user_asset_state us ON us.asset_id = a.id AND us.user_id = :uid"
+
+
+def summary_dict(row) -> dict:
+    return {
+        "id": row["id"],
+        "asset_type": row["asset_type"],
+        "width": row["width"],
+        "height": row["height"],
+        "taken_at": None if row["taken_at"] is None else row["taken_at"].isoformat(),
+        "taken_precision": row["taken_precision"],
+        "edit_version": row["edit_version"],
+        "previews_ready": row["previews_ready"],
+        "read_error": row["read_error"],
+        "is_favourite": row["is_favourite"],
+        "rating": row["rating"],
+    }
+
+
+async def check_set_visible(conn: AsyncConnection, set_id: int, user_id: int) -> None:
+    """A deleted set does not exist for anyone."""
+    row = (
+        await conn.execute(
+            text(
+                "SELECT 1 FROM sets WHERE id = :id AND deleted_at IS NULL"
+            ),
+            {"id": set_id},
+        )
+    ).first()
+    if row is None:
+        raise ApiError(404, "not_found", "no such set")
+
+
+async def _people_groups(conn: AsyncConnection, ids: list[int]) -> list[list[int]]:
+    """For each person: their id, the person they were merged into and everybody merged into that."""
+    rows = await conn.execute(
+        text(
+            """
+            WITH RECURSIVE up(req, id, depth) AS (
+              SELECT r, r, 0 FROM unnest(CAST(:ids AS bigint[])) AS r
+              UNION
+              SELECT up.req, p.merged_into_id, up.depth + 1
+              FROM up JOIN persons p ON p.id = up.id
+              WHERE p.merged_into_id IS NOT NULL AND up.depth < 50),
+            roots AS (SELECT DISTINCT ON (req) req, id AS root FROM up ORDER BY req, depth DESC),
+            down(req, id) AS (
+              SELECT req, root FROM roots
+              UNION
+              SELECT d.req, p.id FROM down d JOIN persons p ON p.merged_into_id = d.id)
+            SELECT req, array_agg(id) AS ids FROM down GROUP BY req
+            """
+        ),
+        {"ids": ids},
+    )
+    found = {r.req: list(r.ids) for r in rows}
+    return [found.get(i, [i]) for i in dict.fromkeys(ids)]
+
+
+async def build_where(
+    conn: AsyncConnection, f: AssetFilter, user: CurrentUser, *, ordered_by_set: bool = False
+) -> tuple[list[str], dict]:
+    """WHERE conditions (joined with AND) and their parameters. `a` is the assets table.
+
+    `versions: all` is for the admin only (403 for members): hidden originals count then.
+    """
+    user_id = user.id
+    latest = f.versions == "latest"
+    if not latest and not user.is_admin:
+        raise ApiError(403, "forbidden", "versions: all is for the admin")
+    where: list[str] = []
+    p: dict = {"uid": user_id}
+
+    if f.set_id is not None:
+        await check_set_visible(conn, f.set_id, user_id)
+        p["set_id"] = f.set_id
+        if not ordered_by_set:
+            where.append("EXISTS (SELECT 1 FROM set_items sx WHERE sx.set_id = :set_id"
+                         " AND sx.asset_id = a.id)")
+    if f.taken_from is not None:
+        where.append("a.taken_at >= CAST(:taken_from AS date)")
+        p["taken_from"] = f.taken_from
+    if f.taken_to is not None:
+        where.append("a.taken_at < CAST(:taken_to AS date) + 1")
+        p["taken_to"] = f.taken_to
+    if f.undated:
+        where.append("a.taken_at IS NULL")
+
+    # Files: normally the photo needs a present copy; `missing` wants photos with none. With
+    # `latest`, only visible files (not in an [Originals] folder) count, for every condition.
+    file_conds = ["f.asset_id = a.id"]
+    if latest:
+        file_conds.append("NOT f.in_originals")
+    if f.folder_id is not None:
+        p["folder_id"] = f.folder_id
+        if f.include_subfolders:
+            file_conds.append(
+                "f.folder_id IN (WITH RECURSIVE t(id) AS (SELECT CAST(:folder_id AS bigint)"
+                " UNION ALL SELECT c.id FROM folders c JOIN t ON c.parent_id = t.id)"
+                " SELECT id FROM t)"
+            )
+        else:
+            file_conds.append("f.folder_id = :folder_id")
+    if f.missing:
+        gone = "pf.asset_id = a.id AND pf.status = 'present'" + (" AND NOT pf.in_originals" if latest else "")
+        where.append(f"NOT EXISTS (SELECT 1 FROM asset_files pf WHERE {gone})")
+    else:
+        file_conds.append("f.status = 'present'")
+    if not f.missing or f.folder_id is not None or latest:
+        where.append(f"EXISTS (SELECT 1 FROM asset_files f WHERE {' AND '.join(file_conds)})")
+
+    if f.tag_ids:
+        ids = list(dict.fromkeys(f.tag_ids))
+        where.append(
+            "(SELECT count(*) FROM asset_tags t WHERE t.asset_id = a.id"
+            " AND t.tag_id = ANY(CAST(:tag_ids AS bigint[])) AND t.status <> 'rejected') = :tag_n"
+        )
+        p["tag_ids"], p["tag_n"] = ids, len(ids)
+    if f.person_ids:
+        statuses = ["confirmed", "suggested"] if f.include_suggested_people else ["confirmed"]
+        p["person_status"] = statuses
+        for n, group in enumerate(await _people_groups(conn, f.person_ids)):
+            where.append(
+                f"EXISTS (SELECT 1 FROM faces fc WHERE fc.asset_id = a.id"
+                f" AND fc.person_id = ANY(CAST(:pg{n} AS bigint[]))"
+                f" AND fc.person_status = ANY(CAST(:person_status AS text[])))"
+            )
+            p[f"pg{n}"] = group
+    if f.place_id is not None:
+        where.append(
+            "a.place_id IN (WITH RECURSIVE t(id) AS (SELECT CAST(:place_id AS bigint)"
+            " UNION ALL SELECT c.id FROM places c JOIN t ON c.parent_id = t.id) SELECT id FROM t)"
+        )
+        p["place_id"] = f.place_id
+    if f.bbox is not None:
+        west, south, east, north = f.bbox
+        where.append("a.lat BETWEEN :south AND :north")
+        where.append("a.lon BETWEEN :west AND :east" if west <= east
+                     else "(a.lon >= :west OR a.lon <= :east)")
+        p.update(west=west, south=south, east=east, north=north)
+    if f.has_location is not None:
+        where.append("a.lat IS NOT NULL" if f.has_location else "a.lat IS NULL")
+    if f.unreadable:
+        where.append("a.read_error IS NOT NULL")
+    if f.favourite:  # false means no condition, like `undated`
+        where.append("coalesce(us.is_favourite, false)")
+    if f.min_rating is not None:
+        where.append("us.rating >= :min_rating")
+        p["min_rating"] = f.min_rating
+    if f.camera_model is not None:
+        where.append("lower(a.camera_model) = lower(CAST(:camera_model AS text))")
+        p["camera_model"] = f.camera_model
+    return where, p
+
+
+def keyset(spec: SortSpec, cursor: tuple | None, p: dict) -> str | None:
+    """The condition for rows after the cursor, in the order of `spec`."""
+    if cursor is None:
+        return None
+    key, last_id = cursor
+    op = "<" if spec.desc else ">"
+    cast = f"CAST(:ck AS {spec.kind})"
+    p.update(ck=key, cid=last_id)
+    if not spec.nullable:
+        return f"({spec.expr}, a.id) {op} ({cast}, :cid)"
+    if key is None:  # inside the undated photos, which come last
+        return f"({spec.expr} IS NULL AND a.id {op} :cid)"
+    return (
+        f"({spec.expr} {op} {cast} OR ({spec.expr} = {cast} AND a.id {op} :cid)"
+        f" OR {spec.expr} IS NULL)"
+    )
+
+
+def order_by(spec: SortSpec) -> str:
+    direction = "DESC" if spec.desc else "ASC"
+    nulls = " NULLS LAST" if spec.nullable else ""
+    return f"{spec.expr} {direction}{nulls}, a.id {direction}"

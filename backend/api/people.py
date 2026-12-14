@@ -1,0 +1,721 @@
+"""People, faces and groups of faces.
+
+Members name faces and people; only the admin merges people (a merge cannot be undone). Faces come
+from the AI worker and are read only for the active face model, on photos that are not hidden.
+New suggestions are queued (`suggest_people`) in the transaction of the decision that causes them
+(docs/architecture.md, "AI worker").
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+from typing import Annotated, Literal
+
+from fastapi import Query, Request, Response
+from pydantic import Field, StringConstraints, model_validator
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from backend.api.assets import _etag, _not_modified
+from backend.api.common import (
+    Body,
+    Id,
+    PageCursor,
+    PageLimit,
+    PathId,
+    Revision,
+    audit,
+    decode_cursor,
+    encode_cursor,
+    fingerprint,
+    visible_asset,
+)
+from backend.api.errors import ApiError
+from backend.api.guard import Config, Engine, User, new_router, role
+from backend.core.events import publish, publish_asset_changes
+from backend.core.jobs import enqueue
+
+router = new_router()
+
+PersonName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+RevisionParam = Annotated[int, Query(ge=1, le=2_147_483_647)]
+PersonStatus = Literal["none", "suggested", "confirmed", "ignored", "not_a_face"]
+
+_ACTIVE_FACE_MODEL = "(SELECT id FROM ai_models WHERE kind = 'face' AND is_active)"
+
+# ---------------------------------------------------------------- People
+
+_PERSON_SQL = f"""
+SELECT p.id, p.name, p.revision, p.merged_into_id,
+  coalesce(p.cover_face_id, (
+    SELECT cf.id FROM faces cf JOIN assets ca ON ca.id = cf.asset_id
+    WHERE cf.person_id = p.id AND cf.person_status = 'confirmed' AND cf.model_id = {_ACTIVE_FACE_MODEL}
+      AND {visible_asset('ca')}
+    ORDER BY cf.detection_score DESC, cf.id LIMIT 1)) AS cover_face_id,
+  (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
+    WHERE f.person_id = p.id AND f.person_status = 'confirmed' AND f.model_id = {_ACTIVE_FACE_MODEL}
+      AND {visible_asset('a')}) AS confirmed_count,
+  (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
+    WHERE f.person_id = p.id AND f.person_status = 'suggested' AND f.model_id = {_ACTIVE_FACE_MODEL}
+      AND {visible_asset('a')}) AS suggested_count
+FROM persons p
+"""
+
+
+def person_dict(row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "cover_face_id": row["cover_face_id"],
+        "confirmed_count": row["confirmed_count"],
+        "suggested_count": row["suggested_count"],
+        "revision": row["revision"],
+    }
+
+
+async def _load_person(conn: AsyncConnection, person_id: int) -> dict:
+    row = (
+        await conn.execute(text(_PERSON_SQL + " WHERE p.id = :id"), {"id": person_id})
+    ).mappings().first()
+    if row is None:
+        raise ApiError(404, "not_found", "no such person")
+    return person_dict(row)
+
+
+async def _announce_person(conn: AsyncConnection, person_id: int, merged_into: int | None = None) -> None:
+    await publish(conn, "person.changed", {"person_id": person_id, "merged_into_id": merged_into})
+
+
+@router.get("/people", operation_id="listPeople", **role("member"))
+async def list_people(user: User, engine: Engine) -> dict:
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(_PERSON_SQL + " WHERE p.merged_into_id IS NULL ORDER BY p.search_key, p.id")
+            )
+        ).mappings().all()
+    return {"items": [person_dict(r) for r in rows]}
+
+
+class CreatePersonBody(Body):
+    name: PersonName
+
+
+@router.post("/people", operation_id="createPerson", status_code=201, **role("member"))
+async def create_person(body: CreatePersonBody, user: User, engine: Engine) -> dict:
+    async with engine.begin() as conn:
+        person_id = (
+            await conn.execute(
+                text("INSERT INTO persons (name, created_by) VALUES (:n, :u) RETURNING id"),
+                {"n": body.name, "u": user.id},
+            )
+        ).scalar_one()
+        await audit(conn, user.id, "person.create", "person", person_id)
+        await _announce_person(conn, person_id)
+        return await _load_person(conn, person_id)
+
+
+@router.get("/people/{id}", operation_id="getPerson", **role("member"))
+async def get_person(id: PathId, user: User, engine: Engine) -> dict:
+    async with engine.connect() as conn:
+        root = (
+            await conn.execute(
+                text(
+                    "WITH RECURSIVE up(id, next, depth) AS ("
+                    " SELECT id, merged_into_id, 0 FROM persons WHERE id = :id"
+                    " UNION ALL SELECT p.id, p.merged_into_id, up.depth + 1"
+                    " FROM up JOIN persons p ON p.id = up.next WHERE up.depth < 50)"
+                    " SELECT id FROM up WHERE next IS NULL"
+                ),
+                {"id": id},
+            )
+        ).scalar_one_or_none()
+        if root is None:
+            raise ApiError(404, "not_found", "no such person")
+        return await _load_person(conn, root)
+
+
+async def _locked_person(conn: AsyncConnection, person_id: int):
+    row = (
+        await conn.execute(
+            text("SELECT id, revision, merged_into_id FROM persons WHERE id = :id FOR UPDATE"),
+            {"id": person_id},
+        )
+    ).mappings().first()
+    if row is None:
+        raise ApiError(404, "not_found", "no such person")
+    return row
+
+
+def _check_person_revision(row, revision: int) -> None:
+    if row["revision"] != revision:
+        raise ApiError(
+            409, "revision_conflict", "it was changed by somebody else",
+            {"current_revision": row["revision"]},
+        )
+
+
+class UpdatePersonBody(Body):
+    revision: Revision
+    name: PersonName | None = None
+    cover_face_id: Id | None = None
+
+    @model_validator(mode="after")
+    def _name_not_null(self):
+        if "name" in self.model_fields_set and self.name is None:
+            raise ValueError("name cannot be null")
+        return self
+
+
+@router.patch("/people/{id}", operation_id="updatePerson", **role("member"))
+async def update_person(id: PathId, body: UpdatePersonBody, user: User, engine: Engine) -> dict:
+    async with engine.begin() as conn:
+        row = await _locked_person(conn, id)
+        if row["merged_into_id"] is not None:
+            raise ApiError(409, "person_merged", "this person was merged into another")
+        _check_person_revision(row, body.revision)
+        changes: dict = {}
+        if "name" in body.model_fields_set:
+            changes["name"] = body.name
+        if "cover_face_id" in body.model_fields_set:
+            if body.cover_face_id is not None:
+                ok = (
+                    await conn.execute(
+                        text(
+                            "SELECT 1 FROM faces WHERE id = :f AND person_id = :p"
+                            " AND person_status = 'confirmed'"
+                        ),
+                        {"f": body.cover_face_id, "p": id},
+                    )
+                ).first()
+                if ok is None:
+                    raise ApiError(
+                        422, "validation_failed", "the cover must be a face confirmed as this person"
+                    )
+            changes["cover_face_id"] = body.cover_face_id
+        if changes:
+            sets = ", ".join(f"{k} = :{k}" for k in changes)  # keys are constants
+            await conn.execute(
+                text(f"UPDATE persons SET {sets}, updated_at = now() WHERE id = :id"), {**changes, "id": id}
+            )
+            await audit(conn, user.id, "person.update", "person", id)
+            await _announce_person(conn, id)
+        return await _load_person(conn, id)
+
+
+@router.delete("/people/{id}", operation_id="deletePerson", status_code=204, **role("member"))
+async def delete_person(id: PathId, revision: RevisionParam, user: User, engine: Engine) -> Response:
+    async with engine.begin() as conn:
+        row = await _locked_person(conn, id)
+        if row["merged_into_id"] is not None:
+            raise ApiError(409, "person_merged", "this person was merged into another")
+        _check_person_revision(row, revision)
+        in_use = (
+            await conn.execute(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM faces WHERE person_id = :id"
+                    " AND person_status = 'confirmed')"
+                    " OR EXISTS (SELECT 1 FROM ai_facts WHERE person_id = :id)"
+                    " OR EXISTS (SELECT 1 FROM persons WHERE merged_into_id = :id)"
+                ),
+                {"id": id},
+            )
+        ).scalar_one()
+        if in_use:
+            raise ApiError(409, "person_in_use", "faces, facts or merged people refer to this person")
+        # Only suggestions are left. They go, and so do the answers "not this person".
+        await conn.execute(
+            text(
+                "UPDATE faces SET person_id = NULL, person_status = 'none', match_score = NULL"
+                " WHERE person_id = :id"
+            ),
+            {"id": id},
+        )
+        await conn.execute(text("DELETE FROM face_rejections WHERE person_id = :id"), {"id": id})
+        await conn.execute(text("UPDATE persons SET cover_face_id = NULL WHERE id = :id"), {"id": id})
+        await conn.execute(text("DELETE FROM persons WHERE id = :id"), {"id": id})
+        await audit(conn, user.id, "person.delete", "person", id)
+        await publish(conn, "person.changed", {"person_id": id, "merged_into_id": None, "deleted": True})
+    return Response(status_code=204)
+
+
+class MergeBody(Body):
+    revision: Revision
+    into_person_id: Id
+    into_revision: Revision
+
+
+@router.post("/people/{id}/merge", operation_id="mergePerson", **role("admin"))
+async def merge_person(id: PathId, body: MergeBody, user: User, engine: Engine) -> dict:
+    if body.into_person_id == id:
+        raise ApiError(422, "validation_failed", "a person cannot be merged into themselves")
+    async with engine.begin() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT id, revision, merged_into_id FROM persons WHERE id = ANY(CAST(:ids AS bigint[]))"
+                    " ORDER BY id FOR UPDATE"
+                ),
+                {"ids": [id, body.into_person_id]},
+            )
+        ).mappings().all()
+        by_id = {r["id"]: r for r in rows}
+        if id not in by_id or body.into_person_id not in by_id:
+            raise ApiError(404, "not_found", "no such person")
+        if any(r["merged_into_id"] is not None for r in rows):
+            raise ApiError(409, "person_merged", "a merged person cannot take part in a merge")
+        _check_person_revision(by_id[id], body.revision)
+        _check_person_revision(by_id[body.into_person_id], body.into_revision)
+        try:
+            async with conn.begin_nested():
+                await conn.execute(
+                    text("SELECT merge_persons(:s, :t)"), {"s": id, "t": body.into_person_id}
+                )
+        except DBAPIError as exc:
+            raise ApiError(409, "person_merged", "these people cannot be merged") from exc
+        await enqueue(
+            conn, "suggest_people", f"person:{body.into_person_id}",
+            payload={"person_id": body.into_person_id}, created_by=user.id,
+        )
+        await audit(conn, user.id, "person.merge", "person", id, {"into": body.into_person_id})
+        await _announce_person(conn, id, body.into_person_id)
+        await _announce_person(conn, body.into_person_id)
+        await publish(conn, "resync", {"reason": "merge"})
+        return await _load_person(conn, body.into_person_id)
+
+
+# ---------------------------------------------------------------- Faces
+
+_FACE_COLUMNS = (
+    "f.id, f.asset_id, f.x, f.y, f.w, f.h, f.person_id, pe.name AS person_name, f.person_status,"
+    " f.match_score, f.cluster_id, f.decided_by, f.revision"
+)
+# Faces of the active model on photos that are not hidden.
+_FACE_FROM = (
+    "FROM faces f JOIN assets a ON a.id = f.asset_id"
+    " JOIN ai_models m ON m.id = f.model_id AND m.kind = 'face' AND m.is_active"
+    " LEFT JOIN persons pe ON pe.id = f.person_id"
+)
+_FACE_VISIBLE = visible_asset("a")
+
+
+def face_dict(row) -> dict:
+    return {
+        "id": row["id"],
+        "asset_id": row["asset_id"],
+        "box": {"x": row["x"], "y": row["y"], "w": row["w"], "h": row["h"]},
+        "person_id": row["person_id"],
+        "person_name": row["person_name"],
+        "person_status": row["person_status"],
+        "match_score": row["match_score"],
+        "cluster_id": row["cluster_id"],
+        "decided_by": row["decided_by"],
+        "revision": row["revision"],
+    }
+
+
+@router.get("/faces", operation_id="listFaces", **role("member"))
+async def list_faces(
+    user: User,
+    engine: Engine,
+    person_id: Annotated[Id | None, Query()] = None,
+    cluster_id: Annotated[Id | None, Query()] = None,
+    asset_id: Annotated[Id | None, Query()] = None,
+    status: PersonStatus | None = None,
+    ungrouped: bool = False,
+    cursor: PageCursor = None,
+    limit: PageLimit = 100,
+) -> dict:
+    if person_id is None and cluster_id is None and asset_id is None and status is None and not ungrouped:
+        raise ApiError(422, "validation_failed", "give at least one condition")
+    by_score = status == "suggested"
+    fp = fingerprint("faces", person_id, cluster_id, asset_id, status, ungrouped)
+    after = decode_cursor(cursor, fp, "text" if by_score else "none")
+    where = [_FACE_VISIBLE]
+    p: dict = {"lim": limit + 1}
+    for column, name, value in (
+        ("f.person_id", "person_id", person_id),
+        ("f.cluster_id", "cluster_id", cluster_id),
+        ("f.asset_id", "asset_id", asset_id),
+        ("f.person_status", "status", status),
+    ):
+        if value is not None:
+            where.append(f"{column} = :{name}")
+            p[name] = value
+    if ungrouped:
+        where.append("f.cluster_id IS NULL")
+    if after is not None:
+        if by_score:
+            where.append("(coalesce(f.match_score, -1), f.id) < (CAST(:ck AS real), :cid)")
+            try:
+                p["ck"] = float(after[0]) if after[0] is not None else -1.0
+            except ValueError:
+                raise ApiError(422, "invalid_cursor", "the cursor is not valid") from None
+        else:
+            where.append("f.id < :cid")
+        p["cid"] = after[1]
+    order = "coalesce(f.match_score, -1) DESC, f.id DESC" if by_score else "f.id DESC"
+    async with engine.connect() as conn:
+        if cluster_id is not None:
+            exists = (
+                await conn.execute(
+                    text(
+                        "SELECT 1 FROM face_clusters WHERE id = :c AND model_id = " + _ACTIVE_FACE_MODEL
+                    ),
+                    {"c": cluster_id},
+                )
+            ).first()
+            if exists is None:
+                raise ApiError(404, "not_found", "no such group; groups are replaced by regrouping")
+        rows = (
+            await conn.execute(
+                text(
+                    f"SELECT {_FACE_COLUMNS} {_FACE_FROM} WHERE {' AND '.join(where)}"
+                    f" ORDER BY {order} LIMIT :lim"
+                ),
+                p,
+            )
+        ).mappings().all()
+    page = rows[:limit]
+    more = len(rows) > limit
+    next_cursor = None
+    if more:
+        key = repr(float(page[-1]["match_score"])) if by_score and page[-1]["match_score"] is not None else (
+            "-1" if by_score else None
+        )
+        next_cursor = encode_cursor(fp, key, page[-1]["id"])
+    return {"items": [face_dict(r) for r in page], "next_cursor": next_cursor}
+
+
+_CROP_SIDE_FACTOR = 1.6  # the crop is the face with some room around it
+_CROP_PIXELS = 256
+
+
+def _crop(data: bytes, box: tuple[float, float, float, float]) -> bytes:
+    from PIL import Image
+
+    x, y, w, h = box
+    with Image.open(io.BytesIO(data)) as image:
+        image.load()
+        width, height = image.size
+        side = min(max(w * width, h * height) * _CROP_SIDE_FACTOR, width, height)
+        side = max(side, 1.0)
+        left = min(max((x + w / 2) * width - side / 2, 0), width - side)
+        top = min(max((y + h / 2) * height - side / 2, 0), height - side)
+        piece = image.convert("RGB").crop(
+            (round(left), round(top), round(left + side), round(top + side))
+        )
+        if piece.width > _CROP_PIXELS:
+            piece = piece.resize((_CROP_PIXELS, _CROP_PIXELS), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        piece.save(out, "WEBP", quality=80)
+        return out.getvalue()
+
+
+@router.get("/faces/{id}/image", operation_id="getFaceImage", **role("member"))
+async def get_face_image(
+    id: PathId, request: Request, engine: Engine, settings: Config, user: User
+) -> Response:
+    from backend.core.previews import preview_path
+
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    f"SELECT f.x, f.y, f.w, f.h, f.revision, a.content_hash {_FACE_FROM}"
+                    f" WHERE f.id = :id AND {_FACE_VISIBLE}"
+                ),
+                {"id": id},
+            )
+        ).mappings().first()
+    if row is None:
+        raise ApiError(404, "not_found", "no such face")
+    path = preview_path(settings.data_dir, bytes(row["content_hash"]), "preview")
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        raise ApiError(404, "preview_not_ready", "the preview is not there") from None
+    etag = _etag("face", id, row["revision"], row["x"], row["y"], row["w"], row["h"], stat.st_mtime_ns)
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    if _not_modified(request, etag):
+        return Response(status_code=304, headers=headers)
+    try:
+        data = await asyncio.to_thread(path.read_bytes)
+        body = await asyncio.to_thread(_crop, data, (row["x"], row["y"], row["w"], row["h"]))
+    except FileNotFoundError:
+        raise ApiError(404, "preview_not_ready", "the preview is not there") from None
+    except OSError as exc:
+        raise ApiError(404, "image_unreadable", "the preview cannot be read") from exc
+    return Response(body, media_type="image/webp", headers=headers)
+
+
+# ---------------------------------------------------------------- Decisions
+
+
+class Decision(Body):
+    face_id: Id
+    revision: Revision
+    action: Literal["confirm", "reject", "ignore", "not_a_face", "clear"]
+    person_id: Id | None = None
+
+    @model_validator(mode="after")
+    def _person(self):
+        if self.action in ("confirm", "reject") and self.person_id is None:
+            raise ValueError(f"{self.action} needs person_id")
+        if self.action not in ("confirm", "reject") and self.person_id is not None:
+            raise ValueError(f"{self.action} takes no person_id")
+        return self
+
+
+class DecideFacesBody(Body):
+    decisions: Annotated[list[Decision], Field(min_length=1, max_length=500)]
+
+
+async def _load_face(conn: AsyncConnection, face_id: int) -> dict:
+    row = (
+        await conn.execute(
+            text(f"SELECT {_FACE_COLUMNS} {_FACE_FROM} WHERE f.id = :id"), {"id": face_id}
+        )
+    ).mappings().one()
+    return face_dict(row)
+
+
+async def _decide_one(conn: AsyncConnection, user_id: int, d: Decision, touched: dict) -> dict:
+    face = (
+        await conn.execute(
+            text(
+                f"SELECT f.id, f.asset_id, f.revision, f.person_id, f.person_status {_FACE_FROM}"
+                f" WHERE f.id = :id AND {_FACE_VISIBLE} FOR UPDATE OF f"
+            ),
+            {"id": d.face_id},
+        )
+    ).mappings().first()
+    if face is None:
+        return {"face_id": d.face_id, "result": "not_found"}
+    if face["revision"] != d.revision:
+        current = await _load_face(conn, d.face_id)
+        return {"face_id": d.face_id, "result": "revision_conflict", "face": current}
+    if d.person_id is not None:
+        person = (
+            await conn.execute(
+                text("SELECT merged_into_id FROM persons WHERE id = :id FOR SHARE"), {"id": d.person_id}
+            )
+        ).mappings().first()
+        if person is None:
+            return {"face_id": d.face_id, "result": "not_found"}
+        if person["merged_into_id"] is not None:
+            return {"face_id": d.face_id, "result": "person_merged"}
+    old_person = face["person_id"]
+    params = {"id": d.face_id, "p": d.person_id, "u": user_id}
+    if d.action == "confirm":
+        await conn.execute(
+            text(
+                "UPDATE faces SET person_id = :p, person_status = 'confirmed', match_score = NULL,"
+                " decided_by = :u, decided_at = clock_timestamp() WHERE id = :id"
+            ),
+            params,
+        )
+        touched["people"].add(d.person_id)
+        touched["suggest_people"].add(d.person_id)
+    elif d.action in ("ignore", "not_a_face"):
+        status = "ignored" if d.action == "ignore" else "not_a_face"
+        await conn.execute(
+            text(
+                "UPDATE faces SET person_id = NULL, person_status = :s, match_score = NULL,"
+                " decided_by = :u, decided_at = clock_timestamp() WHERE id = :id"
+            ),
+            {**params, "s": status},
+        )
+    else:  # reject and clear both return the face to "no decision" where it named that person
+        if d.action == "reject":
+            await conn.execute(
+                text(
+                    "INSERT INTO face_rejections (face_id, person_id, decided_by) VALUES (:id, :p, :u)"
+                    " ON CONFLICT (face_id, person_id) DO NOTHING"
+                ),
+                params,
+            )
+        if d.action == "clear" or old_person == d.person_id:
+            await conn.execute(
+                text(
+                    "UPDATE faces SET person_id = NULL, person_status = 'none', match_score = NULL,"
+                    " decided_by = NULL, decided_at = NULL WHERE id = :id"
+                ),
+                params,
+            )
+        if d.person_id is not None:
+            touched["people"].add(d.person_id)
+        touched["suggest_assets"].add(face["asset_id"])
+    if old_person is not None and old_person != d.person_id:
+        touched["people"].add(old_person)
+    touched["assets"].add(face["asset_id"])
+    return {"face_id": d.face_id, "result": "applied", "face": await _load_face(conn, d.face_id)}
+
+
+async def _follow_up(conn: AsyncConnection, user_id: int, touched: dict) -> None:
+    for person_id in sorted(touched["suggest_people"]):
+        await enqueue(
+            conn, "suggest_people", f"person:{person_id}", payload={"person_id": person_id},
+            created_by=user_id,
+        )
+    for asset_id in sorted(touched["suggest_assets"]):
+        await enqueue(conn, "suggest_people", f"asset:{asset_id}", asset_id, created_by=user_id)
+    for person_id in sorted(touched["people"]):
+        await _announce_person(conn, person_id)
+    await publish_asset_changes(conn, sorted(touched["assets"]), ["faces"])
+
+
+def _touched() -> dict:
+    return {"people": set(), "assets": set(), "suggest_people": set(), "suggest_assets": set()}
+
+
+@router.post("/faces/decisions", operation_id="decideFaces", **role("member"))
+async def decide_faces(body: DecideFacesBody, user: User, engine: Engine) -> dict:
+    touched = _touched()
+    results = []
+    async with engine.begin() as conn:
+        for d in body.decisions:
+            try:
+                async with conn.begin_nested():  # a failed item leaves the others alone
+                    results.append(await _decide_one(conn, user.id, d, touched))
+            except DBAPIError:
+                results.append({"face_id": d.face_id, "result": "person_merged"})
+        applied = sum(1 for r in results if r["result"] == "applied")
+        if applied:
+            await _follow_up(conn, user.id, touched)
+            await audit(
+                conn, user.id, "faces.decide", "face", None, {"applied": applied, "count": len(results)}
+            )
+    return {"results": results}
+
+
+# ---------------------------------------------------------------- Groups
+
+_GROUPS_SQL = f"""
+SELECT g.id, g.face_count, ARRAY(
+    SELECT sf.id FROM faces sf JOIN assets sa ON sa.id = sf.asset_id
+    WHERE sf.cluster_id = g.id AND sf.decided_by IS NULL AND {visible_asset('sa')}
+    ORDER BY sf.detection_score DESC, sf.id LIMIT 9) AS sample_face_ids
+FROM (
+  SELECT c.id, count(*) AS face_count
+  FROM face_clusters c JOIN faces f ON f.cluster_id = c.id AND f.decided_by IS NULL
+    JOIN assets a ON a.id = f.asset_id
+  WHERE c.model_id = {_ACTIVE_FACE_MODEL} AND {visible_asset('a')}
+  GROUP BY c.id HAVING count(*) >= 2) g
+"""
+
+
+@router.get("/face-clusters", operation_id="listFaceClusters", **role("member"))
+async def list_face_clusters(
+    user: User, engine: Engine, cursor: PageCursor = None, limit: PageLimit = 100
+) -> dict:
+    fp = fingerprint("face-clusters")
+    after = decode_cursor(cursor, fp, "int")
+    where, p = "", {"lim": limit + 1}
+    if after is not None:
+        where = " WHERE (g.face_count < :ck OR (g.face_count = :ck AND g.id > :cid))"
+        p.update(ck=after[0] if after[0] is not None else 0, cid=after[1])
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(f"{_GROUPS_SQL}{where} ORDER BY g.face_count DESC, g.id LIMIT :lim"), p
+            )
+        ).mappings().all()
+    page = rows[:limit]
+    return {
+        "items": [
+            {"id": r["id"], "face_count": r["face_count"], "sample_face_ids": list(r["sample_face_ids"])}
+            for r in page
+        ],
+        "next_cursor": (
+            encode_cursor(fp, page[-1]["face_count"], page[-1]["id"]) if len(rows) > limit else None
+        ),
+    }
+
+
+class ClusterDecisionBody(Body):
+    action: Literal["confirm", "ignore"]
+    person_id: Id | None = None
+    exclude_face_ids: Annotated[list[Id], Field(max_length=1000)] | None = None
+
+    @model_validator(mode="after")
+    def _person(self):
+        if self.action == "confirm" and self.person_id is None:
+            raise ValueError("confirm needs person_id")
+        if self.action == "ignore" and self.person_id is not None:
+            raise ValueError("ignore takes no person_id")
+        return self
+
+
+@router.post("/face-clusters/{id}/decision", operation_id="decideFaceCluster", **role("member"))
+async def decide_face_cluster(id: PathId, body: ClusterDecisionBody, user: User, engine: Engine) -> dict:
+    touched = _touched()
+    async with engine.begin() as conn:
+        cluster = (
+            await conn.execute(
+                text(
+                    "SELECT id FROM face_clusters WHERE id = :id AND model_id = "
+                    + _ACTIVE_FACE_MODEL
+                    + " FOR UPDATE"
+                ),
+                {"id": id},
+            )
+        ).first()
+        if cluster is None:
+            raise ApiError(404, "not_found", "no such group; groups are replaced by regrouping")
+        if body.action == "confirm":
+            person = (
+                await conn.execute(
+                    text("SELECT merged_into_id FROM persons WHERE id = :id FOR SHARE"),
+                    {"id": body.person_id},
+                )
+            ).mappings().first()
+            if person is None:
+                raise ApiError(404, "not_found", "no such person")
+            if person["merged_into_id"] is not None:
+                raise ApiError(409, "person_merged", "this person was merged into another")
+        faces = (
+            await conn.execute(
+                text(
+                    "SELECT f.id, f.asset_id, f.person_id, (f.id = ANY(CAST(:ex AS bigint[]))) AS excluded,"
+                    " EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = f.id AND r.person_id = :p)"
+                    "   AS rejected"
+                    " FROM faces f JOIN assets a ON a.id = f.asset_id"
+                    " WHERE f.cluster_id = :c AND f.decided_by IS NULL"
+                    f" AND {_FACE_VISIBLE} ORDER BY f.id FOR UPDATE OF f"
+                ),
+                {"c": id, "ex": body.exclude_face_ids or [], "p": body.person_id},
+            )
+        ).mappings().all()
+        # Faces somebody said are not this person are never named by a group decision.
+        take = [f for f in faces if not f["excluded"] and not (body.action == "confirm" and f["rejected"])]
+        if take:
+            if body.action == "confirm":
+                sql = (
+                    "UPDATE faces SET person_id = :p, person_status = 'confirmed', match_score = NULL,"
+                    " decided_by = :u, decided_at = clock_timestamp() WHERE id = ANY(CAST(:ids AS bigint[]))"
+                )
+            else:
+                sql = (
+                    "UPDATE faces SET person_id = NULL, person_status = 'ignored', match_score = NULL,"
+                    " decided_by = :u, decided_at = clock_timestamp() WHERE id = ANY(CAST(:ids AS bigint[]))"
+                )
+            await conn.execute(text(sql), {"p": body.person_id, "u": user.id, "ids": [f["id"] for f in take]})
+            touched["assets"].update(f["asset_id"] for f in take)
+            touched["people"].update(f["person_id"] for f in take if f["person_id"] is not None)
+            if body.action == "confirm":
+                touched["people"].add(body.person_id)
+                touched["suggest_people"].add(body.person_id)
+            await _follow_up(conn, user.id, touched)
+            await audit(
+                conn, user.id, "face_cluster.decide", "face_cluster", id,
+                {"action": body.action, "faces": len(take)},
+            )
+    return {
+        "matched": len(faces),
+        "changed": len(take),
+        "skipped": len(faces) - len(take),
+        "change_id": None,
+    }

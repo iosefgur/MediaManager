@@ -1,0 +1,22 @@
+.env
+.env.*
+!.env.example
+*.key
+.claude/settings.local.json
+# Local settings and AI-session files: kept on this PC, not published
+config.local.psd1
+.claude/
+CLAUDE.md
+agents.md
+context.md
+notes.md
+proposal.md
+frontend/.npmrc
+frontend/e2e/
+.claude/worktrees/
+.work/
+__pycache__/
+.venv/
+node_modules/
+dist/
+target/

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-edit-end"
+description = "Enables the edit_end command without any pre-configured scope."
+commands.allow = ["edit_end"]
+
+[[permission]]
+identifier = "deny-edit-end"
+description = "Denies the edit_end command without any pre-configured scope."
+commands.deny = ["edit_end"]

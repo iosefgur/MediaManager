@@ -1,0 +1,27 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window-only",
+  "description": "Only the main window may start a listed external editor on a file in the edit work folder, and switch full screen. The screensaver windows cannot.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-editors-list",
+    "allow-editors-detect",
+    "allow-editors-add",
+    "allow-editors-remove",
+    "allow-editors-set-default",
+    "allow-edit-prepare",
+    "allow-edit-launch",
+    "allow-edit-open-folder",
+    "allow-edit-scan",
+    "allow-edit-upload",
+    "allow-edit-stash",
+    "allow-edit-discard",
+    "allow-edit-end",
+    "allow-edit-work-info",
+    "allow-edit-clear-work",
+    "allow-window-set-fullscreen",
+    "allow-window-is-fullscreen"
+  ]
+}

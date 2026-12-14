@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-saver-exit"
+description = "Enables the saver_exit command without any pre-configured scope."
+commands.allow = ["saver_exit"]
+
+[[permission]]
+identifier = "deny-saver-exit"
+description = "Denies the saver_exit command without any pre-configured scope."
+commands.deny = ["saver_exit"]

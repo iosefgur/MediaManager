@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-edit-work-info"
+description = "Enables the edit_work_info command without any pre-configured scope."
+commands.allow = ["edit_work_info"]
+
+[[permission]]
+identifier = "deny-edit-work-info"
+description = "Denies the edit_work_info command without any pre-configured scope."
+commands.deny = ["edit_work_info"]

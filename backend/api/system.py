@@ -1,0 +1,277 @@
+"""System: health, status, live events, scans and jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from datetime import UTC, datetime
+from typing import Annotated, Literal
+
+from fastapi import Query, Request, WebSocket, WebSocketDisconnect
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from backend.api.common import (
+    Body,
+    Id,
+    PathId,
+    audit,
+    decode_cursor,
+    encode_cursor,
+    fingerprint,
+)
+from backend.api.errors import ApiError
+from backend.api.guard import Config, Engine, User, new_router, role, session_user
+from backend.core.events import CLOSE, publish
+from backend.core.jobs import WRITE_JOB_TYPES, enqueue
+from backend.core.scans import NoSuchFolder, ScanConflict, start_scan
+from backend.core.serialize import JOB_COLUMNS, SCAN_COLUMNS, iso, job_dict, scan_dict
+
+router = new_router()
+WEBSOCKET_ROLES = {"/events": "member"}  # checked in the socket itself, see docs/events.md
+
+JobType = Literal[
+    "move_files", "undo_file_batch", "extract_metadata", "make_previews", "derive_tags", "write_xmp",
+    "suggest_people", "suggest_places", "scan_library", "embed_text", "answer_question",
+    "detect_faces", "embed_image", "cluster_faces", "describe_image",
+]
+JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]
+Cursor = Annotated[str | None, Query(max_length=2000)]
+Limit = Annotated[int, Query(ge=1, le=500)]
+
+
+@router.get("/health", operation_id="getHealth", **role("public"))
+async def get_health() -> dict:
+    return {"status": "ok"}
+
+
+@router.get("/status", operation_id="getStatus", **role("member"))
+async def get_status(user: User, request: Request) -> dict:
+    return await request.app.state.status.get()
+
+
+# ---- Scans
+
+
+class StartScanBody(Body):
+    folder_id: Id | None = None
+    allow_mass_missing: bool = False
+
+
+@router.get("/scans", operation_id="listScans", **role("admin"))
+async def list_scans(
+    user: User, engine: Engine, cursor: Cursor = None, limit: Limit = 100
+) -> dict:
+    fp = fingerprint("scans")
+    after = decode_cursor(cursor, fp, "none")
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    f"SELECT {SCAN_COLUMNS} FROM scan_runs WHERE id < :after"
+                    " ORDER BY id DESC LIMIT :lim"
+                ),
+                {"after": after[1] if after else 2**62, "lim": limit + 1},
+            )
+        ).mappings().all()
+    page = rows[:limit]
+    return {
+        "items": [scan_dict(r) for r in page],
+        "next_cursor": encode_cursor(fp, None, page[-1]["id"]) if len(rows) > limit else None,
+    }
+
+
+@router.post("/scans", operation_id="startScan", status_code=202, **role("admin"))
+async def start_scan_endpoint(body: StartScanBody, user: User, engine: Engine) -> dict:
+    """Creates the `scan_runs` row and queues `scan_library` with `payload.scan_run_id`."""
+    try:
+        async with engine.begin() as conn:
+            row = await start_scan(conn, body.folder_id, body.allow_mass_missing, user.id)
+            await audit(conn, user.id, "scan.start", "scan", row["id"])
+            scan = scan_dict(row)
+            await publish(conn, "scan.changed", scan, to_admin=True)
+    except NoSuchFolder:
+        raise ApiError(404, "not_found", "no such folder") from None
+    except (ScanConflict, IntegrityError):  # IntegrityError: two starts at once
+        raise ApiError(409, "already_running", "a scan is already running") from None
+    return scan
+
+
+@router.get("/scans/{id}/issues", operation_id="listScanIssues", **role("admin"))
+async def list_scan_issues(
+    id: PathId, user: User, engine: Engine, cursor: Cursor = None, limit: Limit = 100
+) -> dict:
+    fp = fingerprint("issues", id)
+    after = decode_cursor(cursor, fp, "none")
+    async with engine.connect() as conn:
+        if (await conn.execute(text("SELECT 1 FROM scan_runs WHERE id = :id"), {"id": id})).first() is None:
+            raise ApiError(404, "not_found", "no such scan")
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT id, relative_path, code, detail FROM scan_issues"
+                    " WHERE scan_run_id = :s AND id > :after ORDER BY id LIMIT :lim"
+                ),
+                {"s": id, "after": after[1] if after else 0, "lim": limit + 1},
+            )
+        ).mappings().all()
+    page = rows[:limit]
+    return {
+        "items": [
+            {"relative_path": r["relative_path"], "code": r["code"], "detail": r["detail"]}
+            for r in page
+        ],
+        "next_cursor": encode_cursor(fp, None, page[-1]["id"]) if len(rows) > limit else None,
+    }
+
+
+# ---- Jobs
+
+
+@router.get("/jobs/summary", operation_id="getJobSummary", **role("member"))
+async def get_job_summary(user: User, engine: Engine) -> dict:
+    async with engine.connect() as conn:
+        rows = await conn.execute(
+            text(
+                "SELECT t.job_type, t.executor,"
+                " count(*) FILTER (WHERE j.status = 'queued') AS queued,"
+                " count(*) FILTER (WHERE j.status = 'running') AS running,"
+                " count(*) FILTER (WHERE j.status = 'failed') AS failed"
+                " FROM job_types t LEFT JOIN jobs j ON j.job_type = t.job_type"
+                " GROUP BY t.job_type, t.executor ORDER BY t.job_type"
+            )
+        )
+        return {"items": [dict(r) for r in rows.mappings()]}
+
+
+@router.get("/jobs", operation_id="listJobs", **role("admin"))
+async def list_jobs(
+    user: User,
+    engine: Engine,
+    status: JobStatus | None = None,
+    job_type: JobType | None = None,
+    cursor: Cursor = None,
+    limit: Limit = 100,
+) -> dict:
+    fp = fingerprint("jobs", status, job_type)
+    after = decode_cursor(cursor, fp, "none")
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    f"SELECT {JOB_COLUMNS} FROM jobs WHERE id < :after"
+                    " AND (CAST(:status AS text) IS NULL OR status = :status)"
+                    " AND (CAST(:jt AS text) IS NULL OR job_type = :jt)"
+                    " ORDER BY id DESC LIMIT :lim"
+                ),
+                {
+                    "after": after[1] if after else 2**62,
+                    "status": status,
+                    "jt": job_type,
+                    "lim": limit + 1,
+                },
+            )
+        ).mappings().all()
+    page = rows[:limit]
+    return {
+        "items": [job_dict(r) for r in page],
+        "next_cursor": encode_cursor(fp, None, page[-1]["id"]) if len(rows) > limit else None,
+    }
+
+
+@router.post("/jobs/{id}/retry", operation_id="retryJob", status_code=202, **role("admin"))
+async def retry_job(id: PathId, user: User, engine: Engine, settings: Config) -> dict:
+    async with engine.begin() as conn:
+        job = (
+            await conn.execute(
+                text(
+                    "SELECT job_type, dedupe_key, asset_id, payload, status FROM jobs"
+                    " WHERE id = :id"
+                ),
+                {"id": id},
+            )
+        ).mappings().first()
+        if job is None:
+            raise ApiError(404, "not_found", "no such job")
+        if job["status"] != "failed":
+            raise ApiError(409, "conflict", "only a failed job can be queued again")
+        if job["job_type"] in WRITE_JOB_TYPES and not settings.library_writable:
+            raise ApiError(409, "library_read_only", "changes to the library are switched off")
+        new_id = await enqueue(
+            conn, job["job_type"], job["dedupe_key"], job["asset_id"], job["payload"],
+            created_by=user.id,
+        )
+        await audit(conn, user.id, "job.retry", "job", id, {"new_job_id": new_id})
+    return {"job_id": new_id}
+
+
+# ---- Live events (docs/events.md)
+
+_AUTH_TIMEOUT = 5.0
+_RECHECK_SECONDS = 30.0
+
+
+MAX_CLIENT_MESSAGE = 4096  # bytes
+
+
+async def events_socket(websocket: WebSocket) -> None:
+    app = websocket.app
+    await websocket.accept()
+    try:
+        raw = await asyncio.wait_for(websocket.receive_text(), _AUTH_TIMEOUT)
+        if len(raw.encode()) > MAX_CLIENT_MESSAGE:
+            with contextlib.suppress(RuntimeError):
+                await websocket.close(code=1009)
+            return
+        message = json.loads(raw)
+        token = message.get("token") if message.get("type") == "auth" else None
+        user = (
+            await session_user(app.state.engine, app.state.settings, token)
+            if isinstance(token, str) and len(token) < 500
+            else None
+        )
+    except (TimeoutError, ValueError, AttributeError, WebSocketDisconnect, RuntimeError):
+        user = None
+    if user is None:
+        with contextlib.suppress(RuntimeError):
+            await websocket.close(code=4401)
+        return
+
+    sub = app.state.hub.subscribe(user.id, user.is_admin)
+    sender = asyncio.create_task(_send_events(websocket, sub, app, token))
+    try:
+        await websocket.send_text(
+            json.dumps({"type": "ready", "at": _now(), "data": await app.state.status.get()})
+        )
+        while True:  # the client sends nothing more; this notices that it left
+            raw = await websocket.receive_text()
+            if len(raw.encode()) > MAX_CLIENT_MESSAGE:
+                await websocket.close(code=1009)  # docs/events.md: a client sends nothing but auth
+                break
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        sender.cancel()
+        app.state.hub.unsubscribe(sub)
+
+
+def _now() -> str:
+    return iso(datetime.now(UTC)) or ""
+
+
+async def _send_events(websocket: WebSocket, sub, app, token: str) -> None:
+    try:
+        while True:
+            try:
+                message = await asyncio.wait_for(sub.queue.get(), _RECHECK_SECONDS)
+                if message == CLOSE:
+                    await websocket.close(code=1001)
+                    return
+                await websocket.send_text(message)
+            except TimeoutError:  # a quiet moment: is the session still valid?
+                if await session_user(app.state.engine, app.state.settings, token) is None:
+                    await websocket.close(code=4401)
+                    return
+    except (WebSocketDisconnect, RuntimeError):
+        return

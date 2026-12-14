@@ -1,0 +1,460 @@
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+
+import type { AssetSummary } from '../api/types';
+import { thumbs } from '../data/images';
+import { duplicateFiles } from '../data/queries';
+import { t } from '../i18n/strings';
+import { formatDay } from '../lib/format';
+import { buildRows, columnsFor, moveVertical, rowIndexOf, type Row } from '../lib/gridRows';
+import { anchoredTop, buildJustifiedRows } from '../lib/justified';
+import { wheelThumb } from '../lib/thumbSize';
+import { useSelection } from '../state/selection';
+import { Thumb } from './Thumb';
+
+const GAP = 3;
+const HEADER_HEIGHT = 40;
+/** Left and right padding of the scroll area, as in the style sheet. */
+const PAD = 4;
+
+interface Props {
+  items: AssetSummary[];
+  /** Row height (justified) or cell size (square). */
+  cell: number;
+  layout: 'justified' | 'square';
+  /** Right-click, or the Menu key: where to show the menu and which photo (null: empty space). */
+  onContext?: (at: { x: number; y: number }, index: number | null) => void;
+  /** The E key. */
+  onEdit?: (index: number) => void;
+  grouped: boolean;
+  loading: boolean;
+  hasMore: boolean;
+  loadMore: () => void;
+  onOpen: (index: number) => void;
+  /** Set order: Alt+arrows and dragging move photos. */
+  reorderable?: boolean;
+  onMove?: (ids: number[], beforeId: number | null) => void;
+  emptyText: string;
+  showCopies?: boolean;
+  /** Ctrl+wheel asks for another thumbnail size. */
+  onCellChange?: (cell: number) => void;
+  /** Lets the page read and set the scroll position (for the navigation history). */
+  apiRef?: React.MutableRefObject<GridApi | null>;
+}
+
+export interface GridApi {
+  getScroll: () => number;
+  setScroll: (top: number) => void;
+  /** True when the list is long enough to scroll to `top`. */
+  canReach: (top: number) => boolean;
+}
+
+const Cell = memo(function Cell(props: {
+  asset: AssetSummary;
+  index: number;
+  width: number;
+  height: number;
+  square: boolean;
+  selected: boolean;
+  active: boolean;
+  copies?: number;
+  draggable: boolean;
+}) {
+  const { asset, width, height, selected, active, copies } = props;
+  const label = asset.taken_at ? asset.taken_at.slice(0, 10) : t('undatedGroup');
+  return (
+    <div
+      id={`cell-${asset.id}`}
+      data-testid="grid-cell"
+      data-asset-id={asset.id}
+      role="option"
+      aria-selected={selected}
+      aria-label={`${t('gridLabel')} ${label}${asset.is_favourite ? `, ${t('favourite')}` : ''}${asset.rating ? `, ${t('rateStars', { count: asset.rating })}` : ''}`}
+      className={`cell${props.square ? ' square' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
+      style={{ width, height }}
+      data-index={props.index}
+      draggable={props.draggable}
+    >
+      <Thumb asset={asset} />
+      {/* Shown on hover and when selected, and for the keyboard cursor; see the style sheet. */}
+      <div className="cell-over" aria-hidden="true">
+        <span className="cell-check" data-select="1">{selected ? '✓' : ''}</span>
+        <span className="cell-info" dir="auto">
+          <span className="cell-date">{label}</span>
+          {asset.is_favourite && <span className="badge fav">♥</span>}
+          {asset.rating ? <span className="badge rate">{'★'.repeat(asset.rating)}</span> : null}
+        </span>
+      </div>
+      {copies ? <span className="badge copies">{t('duplicateFiles', { count: copies })}</span> : null}
+    </div>
+  );
+});
+
+export function Grid(props: Props) {
+  const { items, cell, layout, grouped, loading, hasMore, loadMore, onOpen, reorderable, onMove, emptyText, showCopies, onCellChange, apiRef, onContext, onEdit } = props;
+  const scroller = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(900);
+  const square = layout === 'square';
+  const ids = useSelection((s) => s.ids);
+  const cursor = useSelection((s) => s.cursor);
+
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth - PAD * 2));
+    ro.observe(el);
+    setWidth(el.clientWidth - PAD * 2);
+    return () => ro.disconnect();
+  }, []);
+
+  const columns = square ? columnsFor(width, cell, GAP) : 1;
+  // Square grid: stretch cells slightly so rows fill the width.
+  const size = square ? Math.floor((width - GAP * (columns - 1)) / columns) : cell;
+  const rows = useMemo(
+    () => (square ? buildRows(items, columns, grouped) : buildJustifiedRows(items, width, cell, GAP, grouped)),
+    [items, columns, grouped, square, width, cell],
+  );
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scroller.current,
+    estimateSize: (i) => {
+      const r = rows[i];
+      return r?.kind === 'header' ? HEADER_HEIGHT : (r?.kind === 'photos' && r.height ? r.height : size) + GAP;
+    },
+    overscan: 4,
+    getItemKey: (i) => rows[i]?.key ?? i,
+  });
+  useEffect(() => virtualizer.measure(), [size, rows, virtualizer]);
+
+  useEffect(() => {
+    if (!apiRef) return;
+    apiRef.current = {
+      getScroll: () => scroller.current?.scrollTop ?? 0,
+      setScroll: (top) => {
+        if (scroller.current) scroller.current.scrollTop = top;
+      },
+      canReach: (top) => !!scroller.current && scroller.current.scrollHeight - scroller.current.clientHeight >= top,
+    };
+    return () => {
+      apiRef.current = null;
+    };
+  }, [apiRef]);
+
+  // Ctrl+wheel: another thumbnail size, keeping the row under the pointer where it was.
+  const carry = useRef(0);
+  const anchor = useRef<{ index: number; offset: number } | null>(null);
+  function onWheel(e: React.WheelEvent) {
+    if (!e.ctrlKey || !onCellChange) return;
+    const next = wheelThumb(cell, e.deltaY, carry.current);
+    carry.current = next.carry;
+    if (next.size === cell) return;
+    const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    const area = scroller.current!.getBoundingClientRect();
+    anchor.current = el ? { index: Number(el.dataset['index']), offset: el.getBoundingClientRect().top - area.top } : null;
+    onCellChange(next.size);
+  }
+  useLayoutEffect(() => {
+    const a = anchor.current;
+    const el = scroller.current;
+    if (!a || !el) return;
+    anchor.current = null;
+    virtualizer.measure();
+    const top = anchoredTop(rows, a.index, a.offset, size, GAP, HEADER_HEIGHT);
+    el.scrollTop = top;
+    // The list's height only follows after the next render.
+    requestAnimationFrame(() => {
+      el.scrollTop = top;
+    });
+    // Only a new cell size should trigger this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cell]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const lastVisible = virtualItems.length ? virtualItems[virtualItems.length - 1]!.index : 0;
+  const firstVisible = virtualItems.length ? virtualItems[0]!.index : 0;
+
+  // Thumbnails about one screen ahead in the direction of scrolling are fetched quietly, behind
+  // everything on screen, and dropped when the person scrolls elsewhere.
+  const ahead = useRef(new Map<number, () => void>());
+  const lastTop = useRef(0);
+  const direction = useRef<1 | -1>(1);
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || rows.length === 0) return;
+    if (Math.abs(el.scrollTop - lastTop.current) > 2) {
+      direction.current = el.scrollTop > lastTop.current ? 1 : -1;
+      lastTop.current = el.scrollTop;
+    }
+    const want = new Map<number, AssetSummary>();
+    let budget = el.clientHeight;
+    for (let r = direction.current === 1 ? lastVisible + 1 : firstVisible - 1; r >= 0 && r < rows.length && budget > 0; r += direction.current) {
+      const row = rows[r]!;
+      if (row.kind === 'header') {
+        budget -= HEADER_HEIGHT;
+        continue;
+      }
+      budget -= (row.height ?? size) + GAP;
+      for (let i = row.start; i < row.start + row.count; i++) {
+        const a = items[i];
+        if (a && a.previews_ready && !a.read_error) want.set(a.id, a);
+      }
+    }
+    for (const [id, cancel] of ahead.current) {
+      if (!want.has(id)) {
+        cancel();
+        ahead.current.delete(id);
+      }
+    }
+    for (const [id, a] of want) {
+      if (ahead.current.has(id) || thumbs.cached(id, a.edit_version)) continue;
+      ahead.current.set(id, thumbs.request(id, a.edit_version, () => undefined, true));
+    }
+  }, [firstVisible, lastVisible, rows, items, size]);
+  useEffect(() => {
+    const all = ahead.current;
+    return () => {
+      all.forEach((cancel) => cancel());
+      all.clear();
+    };
+  }, []);
+  useEffect(() => {
+    if (hasMore && !loading && rows.length > 0 && lastVisible >= rows.length - 4) loadMore();
+  }, [hasMore, loading, rows.length, lastVisible, loadMore]);
+  // A short first page may not fill the screen.
+  useEffect(() => {
+    if (hasMore && !loading && rows.length === 0) loadMore();
+  }, [hasMore, loading, rows.length, loadMore]);
+
+  const move = useCallback(
+    (to: number, extend: boolean) => {
+      if (items.length === 0) return;
+      const index = Math.max(0, Math.min(items.length - 1, to));
+      const sel = useSelection.getState();
+      if (extend) sel.range(items.map((i) => i.id), index);
+      else sel.only(items[index]!.id, index);
+      const r = rowIndexOf(rows, index);
+      if (r >= 0) virtualizer.scrollToIndex(r, { align: 'auto' });
+    },
+    [items, rows, virtualizer],
+  );
+
+  function onKeyDown(e: React.KeyboardEvent) {
+    const sel = useSelection.getState();
+    const at = Math.min(sel.cursor, Math.max(0, items.length - 1));
+    const perPage = square ? Math.max(1, Math.floor((scroller.current?.clientHeight ?? 600) / (size + GAP))) * columns : Math.max(1, Math.round((scroller.current?.clientHeight ?? 600) / (cell + GAP)) * Math.max(1, Math.round(width / (cell * 1.5))));
+    // Right-to-left layouts mirror the left and right arrows.
+    const rtl = getComputedStyle(scroller.current!).direction === 'rtl';
+    const step = (d: 1 | -1) => (rtl ? -d : d);
+    // Without a selection Alt+arrows are Back and Forward, handled by the page.
+    if (e.altKey && reorderable && sel.ids.size > 0 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      const selected = items.filter((i) => sel.ids.has(i.id));
+      if (selected.length === 0) return;
+      const direction = e.key === 'ArrowLeft' ? step(-1) : step(1);
+      const first = items.findIndex((i) => i.id === selected[0]!.id);
+      const lastIdx = items.findIndex((i) => i.id === selected[selected.length - 1]!.id);
+      if (direction < 0) {
+        const before = items[first - 1];
+        if (before) onMove?.(selected.map((i) => i.id), before.id);
+      } else {
+        const after = items[lastIdx + 1];
+        if (after) onMove?.(selected.map((i) => i.id), items[lastIdx + 2]?.id ?? null);
+      }
+      return;
+    }
+    switch (e.key) {
+      case 'ArrowRight':
+        e.preventDefault();
+        move(at + step(1), e.shiftKey);
+        break;
+      case 'ArrowLeft':
+        e.preventDefault();
+        move(at + step(-1), e.shiftKey);
+        break;
+      case 'ArrowDown':
+        e.preventDefault();
+        move(moveVertical(rows, at, 1, GAP), e.shiftKey);
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        move(moveVertical(rows, at, -1, GAP), e.shiftKey);
+        break;
+      case 'Home':
+        e.preventDefault();
+        move(0, e.shiftKey);
+        break;
+      case 'End':
+        e.preventDefault();
+        move(items.length - 1, e.shiftKey);
+        break;
+      case 'PageDown':
+        e.preventDefault();
+        move(at + perPage, e.shiftKey);
+        break;
+      case 'PageUp':
+        e.preventDefault();
+        move(at - perPage, e.shiftKey);
+        break;
+      case 'Enter':
+        e.preventDefault();
+        if (items[at]) onOpen(at);
+        break;
+      case ' ':
+        e.preventDefault();
+        if (items[at]) sel.toggle(items[at]!.id, at);
+        break;
+      case 'ContextMenu':
+        e.preventDefault();
+        contextAt(at);
+        break;
+      case 'F10':
+        if (e.shiftKey) {
+          e.preventDefault();
+          contextAt(at);
+        }
+        break;
+      case 'e':
+      case 'E':
+        if (!e.ctrlKey && !e.metaKey && !e.altKey && items[at]) {
+          e.preventDefault();
+          onEdit?.(at);
+        }
+        break;
+      case 'a':
+      case 'A':
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          sel.selectAll(items.map((i) => i.id));
+        }
+        break;
+      case 'Escape':
+        sel.clear();
+        break;
+      default:
+    }
+  }
+
+  function onPointer(e: React.MouseEvent) {
+    const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    if (!el) return;
+    const index = Number(el.dataset['index']);
+    const asset = items[index];
+    if (!asset) return;
+    const sel = useSelection.getState();
+    // The little check box in the corner toggles this photo without touching the others.
+    if ((e.target as HTMLElement).closest('[data-select]') || e.ctrlKey || e.metaKey) sel.toggle(asset.id, index);
+    else if (e.shiftKey) sel.range(items.map((i) => i.id), index);
+    else sel.only(asset.id, index);
+  }
+
+  function contextAt(index: number) {
+    const el = document.getElementById(`cell-${items[index]?.id}`);
+    const r = (el ?? scroller.current)?.getBoundingClientRect();
+    if (r) onContext?.({ x: r.left + Math.min(r.width / 2, 60), y: r.top + Math.min(r.height / 2, 60) }, items[index] ? index : null);
+  }
+
+  function onContextMenu(e: React.MouseEvent) {
+    if (!onContext) return;
+    e.preventDefault();
+    const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    const index = el ? Number(el.dataset['index']) : null;
+    const asset = index === null ? undefined : items[index];
+    if (asset && index !== null) {
+      // A right-click on a photo outside the selection selects just that photo.
+      const sel = useSelection.getState();
+      if (!sel.ids.has(asset.id)) sel.only(asset.id, index);
+      else sel.setCursor(index);
+    }
+    onContext({ x: e.clientX, y: e.clientY }, asset ? index : null);
+  }
+
+  function onDouble(e: React.MouseEvent) {
+    const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    if (el) onOpen(Number(el.dataset['index']));
+  }
+
+  const dragIds = useRef<number[]>([]);
+  function onDragStart(e: React.DragEvent) {
+    const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    const asset = el ? items[Number(el.dataset['index'])] : undefined;
+    if (!asset) return;
+    const sel = useSelection.getState();
+    dragIds.current = sel.ids.has(asset.id) ? items.filter((i) => sel.ids.has(i.id)).map((i) => i.id) : [asset.id];
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(asset.id));
+  }
+  function onDrop(e: React.DragEvent) {
+    const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    const target = el ? items[Number(el.dataset['index'])] : undefined;
+    if (!target || dragIds.current.length === 0 || dragIds.current.includes(target.id)) return;
+    e.preventDefault();
+    onMove?.(dragIds.current, target.id);
+    dragIds.current = [];
+  }
+
+  const activeId = items[Math.min(cursor, items.length - 1)]?.id;
+
+  return (
+    <div className="grid-wrap" data-layout={layout}>
+      {items.length === 0 && !loading && <p className="empty" dir="auto">{emptyText}</p>}
+      {/* The listbox is the single tab stop; the arrow keys move inside it. */}
+      <div
+        ref={scroller}
+        className="grid-scroll"
+        data-testid="grid"
+        onWheel={onWheel}
+        role="listbox"
+        aria-multiselectable="true"
+        aria-label={t('gridLabel')}
+        aria-activedescendant={activeId ? `cell-${activeId}` : undefined}
+        tabIndex={0}
+        onKeyDown={onKeyDown}
+        onClick={onPointer}
+        onDoubleClick={onDouble}
+        onContextMenu={onContextMenu}
+        onDragStart={reorderable ? onDragStart : undefined}
+        onDragOver={reorderable ? (e) => e.preventDefault() : undefined}
+        onDrop={reorderable ? onDrop : undefined}
+      >
+        <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+          {virtualItems.map((v) => {
+            const row = rows[v.index] as Row | undefined;
+            if (!row) return null;
+            return (
+              <div
+                key={v.key}
+                className={row.kind === 'header' ? 'row-header' : 'row-photos'}
+                style={{ position: 'absolute', insetBlockStart: 0, insetInlineStart: 0, width: '100%', height: v.size, transform: `translateY(${v.start}px)` }}
+              >
+                {row.kind === 'header' ? (
+                  <h3 role="presentation">{formatDay(row.day)}</h3>
+                ) : (
+                  Array.from({ length: row.count }, (_, k) => {
+                    const index = row.start + k;
+                    const asset = items[index]!;
+                    return (
+                      <Cell
+                        key={asset.id}
+                        asset={asset}
+                        index={index}
+                        width={row.widths?.[k] ?? size}
+                        height={row.height ?? size}
+                        square={square}
+                        selected={ids.has(asset.id)}
+                        active={asset.id === activeId}
+                        copies={showCopies ? duplicateFiles.get(asset.id) : undefined}
+                        draggable={!!reorderable}
+                      />
+                    );
+                  })
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {hasMore && loading && items.length > 0 && <p className="loading-more">{t('loadMore')}</p>}
+      </div>
+    </div>
+  );
+}

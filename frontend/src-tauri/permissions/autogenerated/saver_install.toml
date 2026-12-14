@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-saver-install"
+description = "Enables the saver_install command without any pre-configured scope."
+commands.allow = ["saver_install"]
+
+[[permission]]
+identifier = "deny-saver-install"
+description = "Denies the saver_install command without any pre-configured scope."
+commands.deny = ["saver_install"]

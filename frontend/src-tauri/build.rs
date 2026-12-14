@@ -1,0 +1,43 @@
+fn main() {
+    // Only these commands exist; the capability file names the ones the window may call.
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(
+            tauri_build::AppManifest::new().commands(&[
+                "set_server",
+                "api_request",
+                "api_cancel",
+                "ws_connect",
+                "ws_send",
+                "ws_close",
+                "token_get",
+                "token_set",
+                "token_delete",
+                "launch_mode",
+                "saver_exit",
+                "saver_settings_get",
+                "saver_settings_set",
+                "saver_status",
+                "saver_install",
+                "saver_remove",
+                "editors_list",
+                "editors_detect",
+                "editors_add",
+                "editors_remove",
+                "editors_set_default",
+                "edit_prepare",
+                "edit_launch",
+                "edit_open_folder",
+                "edit_scan",
+                "edit_upload",
+                "edit_stash",
+                "edit_discard",
+                "edit_end",
+                "edit_work_info",
+                "edit_clear_work",
+                "window_set_fullscreen",
+                "window_is_fullscreen",
+            ]),
+        ),
+    )
+    .expect("build script failed");
+}

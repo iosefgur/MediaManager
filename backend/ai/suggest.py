@@ -1,0 +1,337 @@
+"""`suggest_people` (docs/architecture.md, "AI worker", "Suggestions"). Runs on the NAS, no model packages.
+
+Writes only faces with `decided_by IS NULL`, of the active face model, never on hidden photos. A
+person's decision always wins: the triggers of the `faces` table refuse to change one, and every
+update here also says `decided_by IS NULL`.
+
+Vector queries use the index expressions of migrations 0006 and 0013 (`embedding::halfvec(512)` with
+the predicates `person_status = 'confirmed'` and `decided_by IS NULL`).
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from backend.ai.store import hidden_sql
+from backend.core.events import publish, publish_asset_changes
+from backend.core.jobs import JobContext, JobError
+
+DEFAULT_MATCH_MIN = 0.50
+ASSET_NEIGHBOURS = 20
+PERSON_SOURCE_FACES = 200
+PERSON_NEIGHBOURS = 50
+_SCORE_EPS = 1e-5
+
+
+def match_min() -> float:
+    """`MM_FACE_MATCH_MIN`: cosine similarity needed for a suggestion."""
+    raw = os.environ.get("MM_FACE_MATCH_MIN")
+    try:
+        value = float(raw) if raw else DEFAULT_MATCH_MIN
+    except ValueError:
+        return DEFAULT_MATCH_MIN
+    return value if -1.0 <= value <= 1.0 else DEFAULT_MATCH_MIN
+
+
+@dataclass
+class Outcome:
+    persons: set[int] = field(default_factory=set)  # people whose suggestions changed
+    assets: set[int] = field(default_factory=set)  # photos with a changed face
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.persons or self.assets)
+
+
+async def _prepare(conn: AsyncConnection) -> None:
+    await conn.execute(text("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)"))
+    await conn.execute(text("SELECT set_config('hnsw.ef_search', '100', true)"))
+
+
+async def active_face_model(conn: AsyncConnection) -> int | None:
+    return (
+        await conn.execute(text("SELECT id FROM ai_models WHERE kind = 'face' AND is_active"))
+    ).scalar_one_or_none()
+
+
+async def _set_suggestion(
+    conn: AsyncConnection, face_id: int, person_id: int | None, score: float | None
+) -> None:
+    await conn.execute(
+        text(
+            "UPDATE faces SET person_id = :p, match_score = :s,"
+            " person_status = CASE WHEN CAST(:p AS bigint) IS NULL THEN 'none' ELSE 'suggested' END"
+            " WHERE id = :f AND decided_by IS NULL"
+        ),
+        {"f": face_id, "p": person_id, "s": score},
+    )
+
+
+# ------------------------------------------------------------------ one photo
+
+
+_NEAREST_CONFIRMED = text(
+    """SELECT person_id, max(sim) AS sim FROM (
+         SELECT person_id,
+                1 - (embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512))) AS sim
+         FROM faces WHERE person_status = 'confirmed' AND model_id = :m
+         ORDER BY embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512))
+         LIMIT :n) near
+       GROUP BY person_id"""
+)
+
+
+async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
+    out = Outcome()
+    model = await active_face_model(conn)
+    if model is None:
+        return out
+    hidden = (await conn.execute(text("SELECT " + hidden_sql(":a")), {"a": asset_id})).scalar_one()
+    if hidden:
+        return out
+    await _prepare(conn)
+    threshold = match_min()
+
+    faces = (
+        (
+            await conn.execute(
+                text(
+                    "SELECT id, embedding::text AS emb, person_id, match_score FROM faces"
+                    " WHERE asset_id = :a AND decided_by IS NULL AND model_id = :m ORDER BY id FOR UPDATE"
+                ),
+                {"a": asset_id, "m": model},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    if not faces:
+        return out
+    on_photo = set(
+        (
+            await conn.execute(
+                text("SELECT person_id FROM faces WHERE asset_id = :a AND person_status = 'confirmed'"),
+                {"a": asset_id},
+            )
+        ).scalars()
+    )
+    rejected: set[tuple[int, int]] = {
+        (r[0], r[1])
+        for r in await conn.execute(
+            text("SELECT face_id, person_id FROM face_rejections WHERE face_id = ANY(:ids)"),
+            {"ids": [f["id"] for f in faces]},
+        )
+    }
+
+    candidates: list[tuple[float, int, int]] = []  # (similarity, face id, person id)
+    for f in faces:
+        near = await conn.execute(_NEAREST_CONFIRMED, {"q": f["emb"], "m": model, "n": ASSET_NEIGHBOURS})
+        for person_id, sim in near:
+            if sim >= threshold and person_id not in on_photo and (f["id"], person_id) not in rejected:
+                candidates.append((float(sim), f["id"], person_id))
+
+    chosen: dict[int, tuple[int, float]] = {}  # face id -> (person id, score); higher score first
+    used_people: set[int] = set()
+    for sim, face_id, person_id in sorted(candidates, key=lambda c: (-c[0], c[1], c[2])):
+        if face_id in chosen or person_id in used_people:
+            continue
+        chosen[face_id] = (person_id, sim)
+        used_people.add(person_id)
+
+    for f in faces:
+        new = chosen.get(f["id"])
+        old_person, old_score = f["person_id"], f["match_score"]
+        if new is None:
+            if old_person is None:
+                continue
+            await _set_suggestion(conn, f["id"], None, None)
+            out.persons.add(old_person)
+        else:
+            if old_person == new[0] and old_score is not None and abs(old_score - new[1]) < _SCORE_EPS:
+                continue
+            await _set_suggestion(conn, f["id"], new[0], new[1])
+            out.persons.add(new[0])
+            if old_person is not None:
+                out.persons.add(old_person)
+        out.assets.add(asset_id)
+    return out
+
+
+# ------------------------------------------------------------------ one person
+
+
+_NEAREST_UNDECIDED = text(
+    """SELECT id, asset_id, 1 - d AS sim FROM (
+         SELECT id, asset_id, embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512)) AS d
+         FROM faces WHERE decided_by IS NULL AND model_id = :m
+         ORDER BY embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512))
+         LIMIT :n) near"""
+)
+
+
+async def surviving_person(conn: AsyncConnection, person_id: int) -> int | None:
+    """Follow `merged_into_id`. None if the person does not exist."""
+    current = person_id
+    for _ in range(20):
+        row = (
+            await conn.execute(
+                text("SELECT merged_into_id FROM persons WHERE id = :p"), {"p": current}
+            )
+        ).first()
+        if row is None:
+            return None
+        if row[0] is None:
+            return current
+        current = row[0]
+    return None
+
+
+async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
+    out = Outcome()
+    model = await active_face_model(conn)
+    pid = await surviving_person(conn, person_id)
+    if model is None or pid is None:
+        return out
+    await _prepare(conn)
+    threshold = match_min()
+
+    # Suggestions that a confirmation on the same photo has made pointless.
+    cleared = (
+        await conn.execute(
+            text(
+                "UPDATE faces f SET person_id = NULL, person_status = 'none', match_score = NULL"
+                " WHERE f.person_id = :p AND f.person_status = 'suggested' AND f.decided_by IS NULL"
+                " AND EXISTS (SELECT 1 FROM faces c WHERE c.asset_id = f.asset_id AND c.person_id = :p"
+                "             AND c.person_status = 'confirmed') RETURNING f.asset_id"
+            ),
+            {"p": pid},
+        )
+    ).scalars().all()
+    if cleared:
+        out.persons.add(pid)
+        out.assets.update(cleared)
+
+    sources = (
+        await conn.execute(
+            text(
+                "SELECT embedding::text FROM faces WHERE person_id = :p AND person_status = 'confirmed'"
+                " AND model_id = :m ORDER BY decided_at DESC, id DESC LIMIT :n"
+            ),
+            {"p": pid, "m": model, "n": PERSON_SOURCE_FACES},
+        )
+    ).scalars().all()
+
+    best: dict[int, tuple[float, int]] = {}  # face id -> (similarity, asset id)
+    for emb in sources:
+        for face_id, asset_id, sim in await conn.execute(
+            _NEAREST_UNDECIDED, {"q": emb, "m": model, "n": PERSON_NEIGHBOURS}
+        ):
+            if sim >= threshold and (face_id not in best or sim > best[face_id][0]):
+                best[face_id] = (float(sim), asset_id)
+    if not best:
+        return out
+
+    ids = list(best)
+    state = {
+        r["id"]: r
+        for r in (
+            await conn.execute(
+                text(
+                    "SELECT f.id, f.asset_id, f.person_id, f.match_score FROM faces f"  # noqa: S608
+                    " WHERE f.id = ANY(:ids) AND f.decided_by IS NULL AND f.model_id = :m"
+                    " AND NOT " + hidden_sql("f.asset_id") + " FOR UPDATE OF f"
+                ),
+                {"ids": ids, "m": model},
+            )
+        ).mappings()
+    }
+    asset_ids = list({r["asset_id"] for r in state.values()})
+    confirmed_assets = set(
+        (
+            await conn.execute(
+                text(
+                    "SELECT DISTINCT asset_id FROM faces WHERE person_id = :p"
+                    " AND person_status = 'confirmed' AND asset_id = ANY(:a)"
+                ),
+                {"p": pid, "a": asset_ids},
+            )
+        ).scalars()
+    )
+    rejected = set(
+        (
+            await conn.execute(
+                text("SELECT face_id FROM face_rejections WHERE person_id = :p AND face_id = ANY(:ids)"),
+                {"p": pid, "ids": list(state)},
+            )
+        ).scalars()
+    )
+    # This person's suggestions that already sit on those photos, on other faces.
+    existing = {
+        (r["asset_id"], r["id"]): r["match_score"]
+        for r in (
+            await conn.execute(
+                text(
+                    "SELECT id, asset_id, match_score FROM faces WHERE person_id = :p"
+                    " AND person_status = 'suggested' AND decided_by IS NULL AND asset_id = ANY(:a)"
+                ),
+                {"p": pid, "a": asset_ids},
+            )
+        ).mappings()
+    }
+
+    taken_assets: set[int] = set()
+    for face_id, (sim, _asset) in sorted(best.items(), key=lambda kv: (-kv[1][0], kv[0])):
+        row = state.get(face_id)
+        if row is None or face_id in rejected:
+            continue
+        asset_id = row["asset_id"]
+        if asset_id in confirmed_assets or asset_id in taken_assets:
+            continue
+        if row["person_id"] not in (None, pid) and (row["match_score"] or 0.0) >= sim:
+            continue  # another person's suggestion is at least as good
+        others = [(fid, sc) for (a, fid), sc in existing.items() if a == asset_id and fid != face_id]
+        if any((sc or 0.0) >= sim for _, sc in others):
+            continue  # this person is suggested at least as strongly on another face of the photo
+        for fid, _ in others:
+            await _set_suggestion(conn, fid, None, None)
+        if (
+            row["person_id"] == pid
+            and row["match_score"] is not None
+            and abs(row["match_score"] - sim) < _SCORE_EPS
+        ):
+            taken_assets.add(asset_id)
+            continue
+        await _set_suggestion(conn, face_id, pid, sim)
+        taken_assets.add(asset_id)
+        out.persons.add(pid)
+        out.assets.add(asset_id)
+        if row["person_id"] not in (None, pid):
+            out.persons.add(row["person_id"])
+    return out
+
+
+# ------------------------------------------------------------------ job handler
+
+
+async def publish_outcome(conn: AsyncConnection, out: Outcome, *, asset_job: bool) -> None:
+    for person_id in sorted(out.persons):
+        await publish(conn, "person.changed", {"person_id": person_id, "merged_into_id": None})
+    if asset_job and out.assets:
+        await publish_asset_changes(conn, sorted(out.assets), ["faces"])
+
+
+async def suggest_people(ctx: JobContext) -> None:
+    """Handler of the NAS runner: `asset:<id>` jobs carry `asset_id`, `person:<id>` jobs `person_id`."""
+    person_id = (ctx.payload or {}).get("person_id")
+    if ctx.asset_id is None and not isinstance(person_id, int):
+        raise JobError("bad_payload", "suggest_people needs an asset or a person", retry=False)
+    async with ctx.finish() as conn:
+        if ctx.asset_id is not None:
+            out = await suggest_for_asset(conn, ctx.asset_id)
+        else:
+            out = await suggest_for_person(conn, person_id)
+        await publish_outcome(conn, out, asset_job=ctx.asset_id is not None)

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-edit-open-folder"
+description = "Enables the edit_open_folder command without any pre-configured scope."
+commands.allow = ["edit_open_folder"]
+
+[[permission]]
+identifier = "deny-edit-open-folder"
+description = "Denies the edit_open_folder command without any pre-configured scope."
+commands.deny = ["edit_open_folder"]

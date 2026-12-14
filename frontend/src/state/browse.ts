@@ -1,0 +1,60 @@
+import { create } from 'zustand';
+
+import type { AssetFilter, AssetSort } from '../api/types';
+import { DEFAULT_FILTER, normalizeFilter } from '../lib/filter';
+
+export type BrowseMode = 'browse' | 'duplicates' | 'similar';
+
+interface BrowseState {
+  filter: AssetFilter;
+  sort: AssetSort;
+  /** Committed search text; empty means no search. */
+  search: string;
+  mode: BrowseMode;
+  /** The photo whose look-alikes are shown when `mode` is `similar`. */
+  similarTo: number | null;
+  showSimilar: (assetId: number) => void;
+  patchFilter: (patch: Partial<AssetFilter>) => void;
+  unsetFilter: (...keys: (keyof AssetFilter)[]) => void;
+  applyView: (filter: AssetFilter, sort: AssetSort) => void;
+  clearFilters: () => void;
+  setSort: (sort: AssetSort) => void;
+  setSearch: (text: string) => void;
+  setMode: (mode: BrowseMode) => void;
+  openSet: (id: number) => void;
+  closeSet: () => void;
+}
+
+export const useBrowse = create<BrowseState>((set) => ({
+  filter: { ...DEFAULT_FILTER },
+  sort: 'taken_desc',
+  search: '',
+  mode: 'browse',
+  similarTo: null,
+  showSimilar: (assetId) => set({ similarTo: assetId, mode: 'similar', search: '' }),
+  patchFilter: (patch) => set((s) => ({ filter: normalizeWithDefault({ ...s.filter, ...patch }), mode: 'browse' })),
+  unsetFilter: (...keys) =>
+    set((s) => {
+      const next = { ...s.filter };
+      for (const k of keys) delete next[k];
+      return { filter: normalizeWithDefault(next) };
+    }),
+  applyView: (filter, sort) =>
+    set({ filter: normalizeWithDefault(filter), sort: sort === 'set_order' ? 'taken_desc' : sort, search: '', mode: 'browse' }),
+  clearFilters: () => set((s) => ({ filter: { ...DEFAULT_FILTER, ...(s.filter.set_id ? { set_id: s.filter.set_id } : {}) }, mode: 'browse' })),
+  setSort: (sort) => set({ sort }),
+  setSearch: (search) => set({ search, mode: 'browse' }),
+  setMode: (mode) => set({ mode, search: '' }),
+  openSet: (id) => set({ filter: { ...DEFAULT_FILTER, set_id: id }, sort: 'set_order', search: '', mode: 'browse' }),
+  closeSet: () =>
+    set((s) => {
+      const next = { ...s.filter };
+      delete next.set_id;
+      return { filter: next, sort: s.sort === 'set_order' ? 'taken_desc' : s.sort };
+    }),
+}));
+
+function normalizeWithDefault(filter: AssetFilter): AssetFilter {
+  const clean = normalizeFilter(filter);
+  return { versions: 'latest', ...clean };
+}

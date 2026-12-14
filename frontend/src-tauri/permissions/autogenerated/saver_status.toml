@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-saver-status"
+description = "Enables the saver_status command without any pre-configured scope."
+commands.allow = ["saver_status"]
+
+[[permission]]
+identifier = "deny-saver-status"
+description = "Denies the saver_status command without any pre-configured scope."
+commands.deny = ["saver_status"]

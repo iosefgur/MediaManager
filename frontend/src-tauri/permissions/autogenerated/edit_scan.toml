@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-edit-scan"
+description = "Enables the edit_scan command without any pre-configured scope."
+commands.allow = ["edit_scan"]
+
+[[permission]]
+identifier = "deny-edit-scan"
+description = "Denies the edit_scan command without any pre-configured scope."
+commands.deny = ["edit_scan"]

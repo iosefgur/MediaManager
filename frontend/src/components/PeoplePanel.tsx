@@ -1,0 +1,539 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import { api, call } from '../api/client';
+import { ApiError, errorMessage, isAbort } from '../api/errors';
+import type { Face, Person } from '../api/types';
+import { decideFaces } from '../data/people';
+import { useRemote } from '../data/useRemote';
+import { t } from '../i18n/strings';
+import { canMergePeople } from '../lib/permissions';
+import { useBrowse } from '../state/browse';
+import { useLive } from '../state/events';
+import { useSession } from '../state/session';
+import { toast, toastError } from '../state/toast';
+import { Dialog } from './Dialog';
+import { FaceThumb, NameDialog, PersonPicker } from './FaceParts';
+
+type View = 'people' | 'groups' | 'suggestions';
+const VIEWS: View[] = ['people', 'groups', 'suggestions'];
+const VIEW_LABEL = { people: 'peopleNamed', groups: 'peopleGroups', suggestions: 'peopleSuggestions' } as const;
+
+interface FaceQuery {
+  person_id?: number;
+  cluster_id?: number;
+  status?: Face['person_status'];
+  ungrouped?: boolean;
+}
+
+/** Faces matching a query, a page at a time. Cancels stale requests. */
+function useFaces(query: FaceQuery, epoch: number) {
+  const [items, setItems] = useState<Face[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [n, setN] = useState(0);
+  const controller = useRef<AbortController | null>(null);
+  const qKey = JSON.stringify(query);
+
+  const fetchPage = useCallback(
+    (from: string | null, append: boolean) => {
+      controller.current?.abort();
+      const c = new AbortController();
+      controller.current = c;
+      setLoading(true);
+      call(api.GET('/faces', { params: { query: { ...(JSON.parse(qKey) as FaceQuery), cursor: from ?? undefined, limit: 60 } }, signal: c.signal }))
+        .then((page) => {
+          setItems((old) => (append ? [...old, ...page.items] : page.items));
+          setCursor(page.next_cursor);
+          setError(null);
+        })
+        .catch((e) => {
+          if (!isAbort(e)) setError(e);
+        })
+        .finally(() => {
+          if (!c.signal.aborted) setLoading(false);
+        });
+    },
+    [qKey],
+  );
+
+  useEffect(() => {
+    fetchPage(null, false);
+    return () => controller.current?.abort();
+  }, [fetchPage, epoch, n]);
+
+  return { items, loading, error, hasMore: cursor !== null, loadMore: () => cursor && fetchPage(cursor, true), reload: () => setN((x) => x + 1) };
+}
+
+function WorkerNote() {
+  const online = useLive((s) => s.status?.worker_online);
+  if (online !== false) return null;
+  return (
+    <p className="hint" role="status" data-testid="people-worker-off">
+      {t('peopleWorkerOff')}
+    </p>
+  );
+}
+
+function FaceGrid({ faces, children, loading, hasMore, loadMore }: { faces: Face[]; children: (f: Face, i: number) => React.ReactNode; loading: boolean; hasMore: boolean; loadMore: () => void }) {
+  return (
+    <>
+      {faces.length === 0 && !loading && <p className="hint">{t('peopleNoFaces')}</p>}
+      <ul className="plain face-grid">
+        {faces.map((f, i) => (
+          <li key={f.id} className="face-cell" data-testid="face-cell" data-face-id={f.id}>
+            {children(f, i)}
+          </li>
+        ))}
+      </ul>
+      {hasMore && (
+        <button type="button" disabled={loading} onClick={loadMore}>
+          {t('loadMore')}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** Report what a batch of decisions did, and say so when some were skipped. */
+function report(out: { applied: number; conflicts: number; merged: number; missing: number }): void {
+  if (out.conflicts + out.merged + out.missing > 0) toastError(t('faceOutdated'));
+}
+
+function SuggestionCell({ face, index, onDone }: { face: Face; index: number; onDone: () => void }) {
+  const name = face.person_name ?? '';
+  async function go(action: 'confirm' | 'reject') {
+    try {
+      report(await decideFaces([face], action, face.person_id ?? undefined));
+    } catch (e) {
+      toastError(errorMessage(e));
+    }
+    onDone();
+  }
+  return (
+    <>
+      <FaceThumb faceId={face.id} revision={face.revision} label={t('faceCrop', { n: index + 1 })} />
+      <span dir="auto" className="face-name">
+        {t('faceSuggestedAs', { name })}
+      </span>
+      <span className="face-actions">
+        <button type="button" data-testid="face-confirm" className="chip-btn" aria-label={t('faceConfirm', { name })} title={t('faceConfirm', { name })} onClick={() => void go('confirm')}>
+          ✓
+        </button>
+        <button type="button" data-testid="face-reject" className="chip-btn" aria-label={t('faceReject', { name })} title={t('faceReject', { name })} onClick={() => void go('reject')}>
+          ×
+        </button>
+      </span>
+    </>
+  );
+}
+
+function SuggestionsView() {
+  const epoch = useLive((s) => s.peopleEpoch);
+  const faces = useFaces({ status: 'suggested' }, epoch);
+  return (
+    <div data-testid="suggestions-view">
+      {faces.items.length === 0 && !faces.loading && <p className="hint">{t('suggestionsNone')}</p>}
+      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore}>
+        {(f, i) => <SuggestionCell face={f} index={i} onDone={faces.reload} />}
+      </FaceGrid>
+    </div>
+  );
+}
+
+// ---- groups --------------------------------------------------------------------------------
+
+function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: number; onBack: () => void; onChanged: () => void }) {
+  const epoch = useLive((s) => s.clustersEpoch);
+  const faces = useFaces({ cluster_id: id, status: 'none' }, epoch);
+  const [left, setLeft] = useState<Set<number>>(new Set());
+  const [naming, setNaming] = useState(false);
+  const [single, setSingle] = useState<Face | null>(null);
+  const [ignoring, setIgnoring] = useState(false);
+  const gone = faces.error instanceof ApiError && faces.error.status === 404;
+
+  useEffect(() => {
+    if (gone) {
+      toast(t('groupGone'));
+      onBack();
+    }
+  }, [gone, onBack]);
+
+  function toggle(fid: number) {
+    setLeft((old) => {
+      const next = new Set(old);
+      if (!next.delete(fid)) next.add(fid);
+      return next;
+    });
+  }
+
+  async function decide(action: 'confirm' | 'ignore', personId?: number) {
+    try {
+      await call(
+        api.POST('/face-clusters/{id}/decision', {
+          params: { path: { id } },
+          body: { action, ...(personId !== undefined ? { person_id: personId } : {}), exclude_face_ids: [...left] },
+        }),
+      );
+      onChanged();
+      onBack();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        toast(t('groupGone'));
+        onChanged();
+        onBack();
+        return;
+      }
+      throw e;
+    }
+  }
+
+  async function nameOne(face: Face, person: Person) {
+    report(await decideFaces([face], 'confirm', person.id));
+    faces.reload();
+    onChanged();
+  }
+
+  return (
+    <div data-testid="group-detail">
+      <div className="row">
+        <button type="button" onClick={onBack}>
+          ← {t('peopleBack')}
+        </button>
+      </div>
+      <p className="meta">{t('peopleFaces', { count })}</p>
+      <div className="row wrap">
+        <button type="button" className="primary" data-testid="group-name" onClick={() => setNaming(true)}>
+          {t('groupName')}
+        </button>
+        <button type="button" data-testid="group-ignore" onClick={() => setIgnoring(true)}>
+          {t('groupIgnore')}
+        </button>
+      </div>
+      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore}>
+        {(f, i) => (
+          <>
+            <FaceThumb faceId={f.id} revision={f.revision} label={t('faceCrop', { n: i + 1 })} />
+            <span className="face-actions">
+              <button type="button" className="link" aria-pressed={left.has(f.id)} data-testid="face-leave" onClick={() => toggle(f.id)}>
+                {left.has(f.id) ? t('groupInclude') : t('groupKeep')}
+              </button>
+              <button type="button" className="link" aria-label={`${t('faceAssign')} (${t('faceCrop', { n: i + 1 })})`} onClick={() => setSingle(f)}>
+                {t('faceAssign')}
+              </button>
+            </span>
+          </>
+        )}
+      </FaceGrid>
+      {naming && <PersonPicker title={t('groupName')} onPick={(p) => decide('confirm', p.id)} onClose={() => setNaming(false)} />}
+      {single && <PersonPicker title={t('faceAssign')} onPick={(p) => nameOne(single, p)} onClose={() => setSingle(null)} />}
+      {ignoring && (
+        <Dialog title={t('groupIgnore')} onClose={() => setIgnoring(false)}>
+          <p>{t('groupIgnoreConfirm')}</p>
+          <div className="row end">
+            <button type="button" onClick={() => setIgnoring(false)}>
+              {t('cancel')}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              data-autofocus
+              data-testid="group-ignore-confirm"
+              onClick={() => {
+                setIgnoring(false);
+                decide('ignore').catch((e) => toastError(errorMessage(e)));
+              }}
+            >
+              {t('groupIgnore')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+function GroupsView({ onNamed }: { onNamed: () => void }) {
+  const epoch = useLive((s) => s.clustersEpoch);
+  const groups = useRemote(async (signal) => (await call(api.GET('/face-clusters', { params: { query: { limit: 50 } }, signal }))).items, [epoch]);
+  const [open, setOpen] = useState<{ id: number; count: number } | null>(null);
+  const back = useCallback(() => setOpen(null), []);
+  // A new grouping makes any open group's ID invalid.
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) first.current = false;
+    else setOpen(null);
+  }, [epoch]);
+
+  if (open) return <GroupDetail id={open.id} count={open.count} onBack={back} onChanged={() => { groups.reload(); onNamed(); }} />;
+  return (
+    <div data-testid="groups-view">
+      {groups.data?.length === 0 && <p className="hint">{t('groupsNone')}</p>}
+      <ul className="plain group-list">
+        {groups.data?.map((g) => (
+          <li key={g.id}>
+            <button type="button" className="group-card" data-testid="group-card" data-cluster-id={g.id} aria-label={t('groupOpen', { count: g.face_count })} onClick={() => setOpen({ id: g.id, count: g.face_count })}>
+              <span className="group-samples" aria-hidden="true">
+                {g.sample_face_ids.slice(0, 4).map((fid) => (
+                  <FaceThumb key={fid} faceId={fid} revision={0} label="" />
+                ))}
+              </span>
+              <span className="count">{g.face_count}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---- people --------------------------------------------------------------------------------
+
+function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: () => void; onChanged: () => void }) {
+  const me = useSession((s) => s.user);
+  const epoch = useLive((s) => s.peopleEpoch);
+  const patchFilter = useBrowse((s) => s.patchFilter);
+  const confirmed = useFaces({ person_id: person.id, status: 'confirmed' }, epoch);
+  const suggested = useFaces({ person_id: person.id, status: 'suggested' }, epoch);
+  const [dialog, setDialog] = useState<'rename' | 'remove' | 'merge' | null>(null);
+  const [mergeInto, setMergeInto] = useState<Person | null>(null);
+
+  async function rename(name: string) {
+    await call(api.PATCH('/people/{id}', { params: { path: { id: person.id } }, body: { revision: person.revision, name } }));
+    onChanged();
+  }
+  async function remove() {
+    try {
+      await call(api.DELETE('/people/{id}', { params: { path: { id: person.id }, query: { revision: person.revision } } }));
+      onChanged();
+      onBack();
+    } catch (e) {
+      toastError(errorMessage(e));
+      if (e instanceof ApiError && (e.code === 'revision_conflict' || e.code === 'person_merged')) onChanged();
+    }
+    setDialog(null);
+  }
+  async function merge(into: Person) {
+    try {
+      await call(api.POST('/people/{id}/merge', { params: { path: { id: person.id } }, body: { revision: person.revision, into_person_id: into.id, into_revision: into.revision } }));
+      onChanged();
+      onBack();
+    } catch (e) {
+      toastError(errorMessage(e));
+      if (e instanceof ApiError && (e.code === 'revision_conflict' || e.code === 'person_merged')) onChanged();
+    }
+    setMergeInto(null);
+  }
+  async function unname(face: Face) {
+    try {
+      report(await decideFaces([face], 'clear'));
+    } catch (e) {
+      toastError(errorMessage(e));
+    }
+    confirmed.reload();
+    onChanged();
+  }
+
+  return (
+    <div data-testid="person-detail">
+      <div className="row">
+        <button type="button" onClick={onBack}>
+          ← {t('peopleBack')}
+        </button>
+      </div>
+      <h3 dir="auto" className="person-title">
+        {person.name}
+      </h3>
+      <div className="row wrap">
+        <button type="button" className="primary" data-testid="person-show" onClick={() => patchFilter({ person_ids: [person.id] })}>
+          {t('peopleShowPhotos')}
+        </button>
+        <button type="button" data-testid="person-rename" onClick={() => setDialog('rename')}>
+          {t('peopleRename')}
+        </button>
+        {canMergePeople(me) && (
+          <button type="button" data-testid="person-merge" onClick={() => setDialog('merge')}>
+            {t('peopleMerge')}
+          </button>
+        )}
+        <button type="button" className="danger" data-testid="person-remove" onClick={() => setDialog('remove')}>
+          {t('peopleRemove')}
+        </button>
+      </div>
+      {suggested.items.length > 0 && (
+        <>
+          <h4>{t('peopleSuggestedFaces')}</h4>
+          <FaceGrid faces={suggested.items} loading={suggested.loading} hasMore={suggested.hasMore} loadMore={suggested.loadMore}>
+            {(f, i) => <SuggestionCell face={f} index={i} onDone={() => { suggested.reload(); confirmed.reload(); onChanged(); }} />}
+          </FaceGrid>
+        </>
+      )}
+      <h4>{t('peopleConfirmedFaces')}</h4>
+      <FaceGrid faces={confirmed.items} loading={confirmed.loading} hasMore={confirmed.hasMore} loadMore={confirmed.loadMore}>
+        {(f, i) => (
+          <>
+            <FaceThumb faceId={f.id} revision={f.revision} label={t('faceCrop', { n: i + 1 })} />
+            <span className="face-actions">
+              <button type="button" className="link" data-testid="face-clear" aria-label={`${t('faceClear')} (${t('faceCrop', { n: i + 1 })})`} onClick={() => void unname(f)}>
+                {t('faceClear')}
+              </button>
+            </span>
+          </>
+        )}
+      </FaceGrid>
+      {dialog === 'rename' && <NameDialog title={t('peopleRename')} initial={person.name} onClose={() => setDialog(null)} onSave={rename} />}
+      {dialog === 'remove' && (
+        <Dialog title={t('peopleRemoveTitle', { name: person.name })} onClose={() => setDialog(null)}>
+          <p dir="auto">{t('peopleRemoveConfirm', { name: person.name })}</p>
+          <div className="row end">
+            <button type="button" onClick={() => setDialog(null)}>
+              {t('cancel')}
+            </button>
+            <button type="button" className="danger" data-autofocus data-testid="person-remove-confirm" onClick={() => void remove()}>
+              {t('peopleRemove')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+      {dialog === 'merge' && canMergePeople(me) && (
+        <PersonPicker
+          title={t('peopleMergeTitle', { name: person.name })}
+          exclude={person.id}
+          allowCreate={false}
+          onPick={(p) => {
+            setMergeInto(p);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {mergeInto && (
+        <Dialog title={t('peopleMergeTitle', { name: person.name })} onClose={() => setMergeInto(null)}>
+          <p dir="auto">{t('peopleMergeConfirm', { from: person.name, into: mergeInto.name })}</p>
+          <div className="row end">
+            <button type="button" onClick={() => setMergeInto(null)}>
+              {t('cancel')}
+            </button>
+            <button type="button" className="danger" data-autofocus data-testid="person-merge-confirm" onClick={() => void merge(mergeInto)}>
+              {t('peopleMergeDo')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+function PeopleList({ onOpen, reloadKey }: { onOpen: (p: Person) => void; reloadKey: number }) {
+  const epoch = useLive((s) => s.peopleEpoch);
+  const people = useRemote(async (signal) => (await call(api.GET('/people', { signal }))).items, [epoch, reloadKey]);
+  const [adding, setAdding] = useState(false);
+  return (
+    <div data-testid="people-list">
+      <button type="button" data-testid="person-new" onClick={() => setAdding(true)}>
+        + {t('peopleNew')}
+      </button>
+      {people.data?.length === 0 && <p className="hint">{t('peopleNone')}</p>}
+      <ul className="plain people-rows">
+        {people.data?.map((p) => (
+          <li key={p.id}>
+            <button type="button" className="person-row" data-testid="person-row" data-person-id={p.id} onClick={() => onOpen(p)}>
+              {p.cover_face_id !== null ? <FaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
+              <span dir="auto" className="name">
+                {p.name}
+              </span>
+              <span className="count" title={t('peopleCount', { count: p.confirmed_count })}>
+                {p.confirmed_count}
+              </span>
+              {p.suggested_count > 0 && (
+                <span className="badge" title={t('peopleSuggested', { count: p.suggested_count })}>
+                  {p.suggested_count}
+                </span>
+              )}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {adding && (
+        <NameDialog
+          title={t('peopleNew')}
+          initial=""
+          onClose={() => setAdding(false)}
+          onSave={async (name) => {
+            const p = await call(api.POST('/people', { body: { name } }));
+            people.reload();
+            onOpen(p);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+export function PeoplePanel() {
+  const [view, setView] = useState<View>('people');
+  const [openId, setOpenId] = useState<number | null>(null);
+  const [bump, setBump] = useState(0);
+  const epoch = useLive((s) => s.peopleEpoch);
+  const person = useRemote(
+    async (signal) => (openId === null ? null : await call(api.GET('/people/{id}', { params: { path: { id: openId } }, signal }))),
+    [openId, epoch, bump],
+  );
+  const current = person.data;
+
+  // A merged person is replaced by the one they became; a removed person closes the view.
+  useEffect(() => {
+    if (current && openId !== null && current.id !== openId) setOpenId(current.id);
+  }, [current, openId]);
+  useEffect(() => {
+    if (person.error instanceof ApiError && person.error.status === 404) setOpenId(null);
+  }, [person.error]);
+
+  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
+  function onKey(e: React.KeyboardEvent, i: number) {
+    const rtl = getComputedStyle(e.currentTarget).direction === 'rtl';
+    const fwd = rtl ? 'ArrowLeft' : 'ArrowRight';
+    const back = rtl ? 'ArrowRight' : 'ArrowLeft';
+    let next = i;
+    if (e.key === fwd) next = (i + 1) % VIEWS.length;
+    else if (e.key === back) next = (i + VIEWS.length - 1) % VIEWS.length;
+    else return;
+    e.preventDefault();
+    setView(VIEWS[next]!);
+    setOpenId(null);
+    refs.current[VIEWS[next]!]?.focus();
+  }
+
+  return (
+    <div className="people-panel" data-testid="people-panel">
+      <WorkerNote />
+      <div role="group" aria-label={t('peopleViews')} className="seg">
+        {VIEWS.map((v, i) => (
+          <button
+            key={v}
+            ref={(el) => {
+              refs.current[v] = el;
+            }}
+            type="button"
+            data-testid={`people-view-${v}`}
+            aria-pressed={view === v}
+            onClick={() => {
+              setView(v);
+              setOpenId(null);
+            }}
+            onKeyDown={(e) => onKey(e, i)}
+          >
+            {t(VIEW_LABEL[v])}
+          </button>
+        ))}
+      </div>
+      {view === 'people' &&
+        (openId !== null && current ? (
+          <PersonDetail person={current} onBack={() => setOpenId(null)} onChanged={() => setBump((n) => n + 1)} />
+        ) : (
+          <PeopleList onOpen={(p) => setOpenId(p.id)} reloadKey={bump} />
+        ))}
+      {view === 'groups' && <GroupsView onNamed={() => setBump((n) => n + 1)} />}
+      {view === 'suggestions' && <SuggestionsView />}
+    </div>
+  );
+}

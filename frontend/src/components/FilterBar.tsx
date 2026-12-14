@@ -1,0 +1,118 @@
+import type { AssetSort, Tag } from '../api/types';
+import { tagNames, useTagNames } from '../data/tagNames';
+import { t, type StringKey } from '../i18n/strings';
+import { isNarrowed } from '../lib/filter';
+import { useBrowse } from '../state/browse';
+import { TagPicker } from './TagPicker';
+
+const SORTS: AssetSort[] = ['taken_desc', 'taken_asc', 'added_desc', 'name_asc'];
+
+const NO_TAGS: number[] = [];
+
+export function FilterBar() {
+  const filter = useBrowse((s) => s.filter);
+  const sort = useBrowse((s) => s.sort);
+  const mode = useBrowse((s) => s.mode);
+  const patch = useBrowse((s) => s.patchFilter);
+  const unset = useBrowse((s) => s.unsetFilter);
+  const clear = useBrowse((s) => s.clearFilters);
+  const setSort = useBrowse((s) => s.setSort);
+  const setMode = useBrowse((s) => s.setMode);
+  const tagIds = filter.tag_ids ?? NO_TAGS;
+  const inSet = filter.set_id !== undefined;
+
+  const nameOf = useTagNames(tagIds);
+
+  function addTag(tag: Tag) {
+    tagNames.set(tag.id, tag.name);
+    if (!tagIds.includes(tag.id)) patch({ tag_ids: [...tagIds, tag.id] });
+  }
+
+  return (
+    <section className="filters" aria-label={t('filters')}>
+      <div className="filter-grid">
+        <label>
+          {t('dateFrom')}
+          <input type="date" value={filter.taken_from ?? ''} onChange={(e) => patch({ taken_from: e.target.value || undefined, undated: false })} />
+        </label>
+        <label>
+          {t('dateTo')}
+          <input type="date" value={filter.taken_to ?? ''} onChange={(e) => patch({ taken_to: e.target.value || undefined, undated: false })} />
+        </label>
+        <label>
+          {t('camera')}
+          <input dir="auto" value={filter.camera_model ?? ''} onChange={(e) => patch({ camera_model: e.target.value || undefined })} />
+        </label>
+        <label>
+          {t('minRating')}
+          <select value={filter.min_rating ?? ''} onChange={(e) => patch({ min_rating: e.target.value ? Number(e.target.value) : undefined })}>
+            <option value="">{t('anyRating')}</option>
+            {[1, 2, 3, 4, 5].map((n) => (
+              <option key={n} value={n}>
+                {'★'.repeat(n)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {t('gps')}
+          <select
+            value={filter.has_location === undefined ? '' : String(filter.has_location)}
+            onChange={(e) => patch({ has_location: e.target.value === '' ? undefined : e.target.value === 'true' })}
+          >
+            <option value="">{t('gpsAny')}</option>
+            <option value="true">{t('gpsYes')}</option>
+            <option value="false">{t('gpsNo')}</option>
+          </select>
+        </label>
+        <label>
+          {t('sort')}
+          <select value={sort} onChange={(e) => setSort(e.target.value as AssetSort)}>
+            {(inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((s) => (
+              <option key={s} value={s}>
+                {t(`sort_${s}` as StringKey)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="checks">
+          <label className="check">
+            <input type="checkbox" checked={!!filter.favourite} onChange={(e) => (e.target.checked ? patch({ favourite: true }) : unset('favourite'))} />
+            {t('favouritesOnly')}
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={!!filter.undated} onChange={(e) => (e.target.checked ? patch({ undated: true, taken_from: undefined, taken_to: undefined }) : unset('undated'))} />
+            {t('undatedOnly')}
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={!!filter.unreadable} onChange={(e) => (e.target.checked ? patch({ unreadable: true }) : unset('unreadable'))} />
+            {t('unreadableOnly')}
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={mode === 'duplicates'} onChange={(e) => setMode(e.target.checked ? 'duplicates' : 'browse')} />
+            {t('duplicatesOn')}
+          </label>
+        </div>
+      </div>
+      <div className="tag-filter">
+        <span id="tag-filter-label">{t('tagsFilter')}</span>
+        <ul aria-labelledby="tag-filter-label" className="chips">
+          {tagIds.map((id) => (
+            <li key={id} className="chip" dir="auto">
+              {nameOf(id)}
+              <button type="button" aria-label={t('removeFilter', { name: nameOf(id) })} onClick={() => patch({ tag_ids: tagIds.filter((x) => x !== id) })}>
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+        <TagPicker label={t('tagFilterAdd')} placeholder={t('tagFilterAdd')} onPick={addTag} skipIds={tagIds} />
+        {isNarrowed(filter) && (
+          <button type="button" onClick={clear}>
+            {t('filtersClear')}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,68 @@
+import { useEffect, useState } from 'react';
+
+import { api, call } from '../api/client';
+import { isAbort } from '../api/errors';
+import type { Face } from '../api/types';
+
+const CAP = 400;
+const cache = new Map<string, string>();
+
+/** The crop of a face, as an object URL. Cached, and the request is cancelled when the face leaves the screen. */
+export function useFaceImage(faceId: number, revision: number): { url: string | null; failed: boolean } {
+  const key = `${faceId}:${revision}`;
+  const [state, setState] = useState<{ key: string; url: string | null; failed: boolean }>({ key, url: cache.get(key) ?? null, failed: false });
+  useEffect(() => {
+    const hit = cache.get(key);
+    if (hit) {
+      setState({ key, url: hit, failed: false });
+      return;
+    }
+    setState({ key, url: null, failed: false });
+    const controller = new AbortController();
+    call(api.GET('/faces/{id}/image', { params: { path: { id: faceId } }, parseAs: 'blob', signal: controller.signal }))
+      .then((blob) => {
+        const url = URL.createObjectURL(blob as unknown as Blob);
+        cache.set(key, url);
+        if (cache.size > CAP) {
+          const oldest = cache.keys().next().value as string;
+          URL.revokeObjectURL(cache.get(oldest)!);
+          cache.delete(oldest);
+        }
+        setState({ key, url, failed: false });
+      })
+      .catch((e) => {
+        if (!isAbort(e)) setState({ key, url: null, failed: true });
+      });
+    return () => controller.abort();
+  }, [key, faceId]);
+  return state.key === key ? state : { url: null, failed: false };
+}
+
+export type FaceAction = 'confirm' | 'reject' | 'ignore' | 'not_a_face' | 'clear';
+
+export interface DecideOutcome {
+  applied: number;
+  conflicts: number;
+  merged: number;
+  missing: number;
+}
+
+/** Send decisions for faces, each with the revision we saw. */
+export async function decideFaces(faces: Pick<Face, 'id' | 'revision'>[], action: FaceAction, personId?: number): Promise<DecideOutcome> {
+  const out: DecideOutcome = { applied: 0, conflicts: 0, merged: 0, missing: 0 };
+  for (let i = 0; i < faces.length; i += 500) {
+    const chunk = faces.slice(i, i + 500);
+    const { results } = await call(
+      api.POST('/faces/decisions', {
+        body: { decisions: chunk.map((f) => ({ face_id: f.id, revision: f.revision, action, ...(personId !== undefined ? { person_id: personId } : {}) })) },
+      }),
+    );
+    for (const r of results) {
+      if (r.result === 'applied') out.applied++;
+      else if (r.result === 'revision_conflict') out.conflicts++;
+      else if (r.result === 'person_merged') out.merged++;
+      else out.missing++;
+    }
+  }
+  return out;
+}

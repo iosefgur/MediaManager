@@ -1,0 +1,107 @@
+"""Pure helpers for names and paths: what counts as an image, which folders to ignore, path keys."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+# Stage 1: images only. Lower-case extensions without the dot.
+IMAGE_MIME: dict[str, str] = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "jfif": "image/jpeg",
+    "mpo": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "psd": "image/vnd.adobe.photoshop",
+    "tif": "image/tiff",
+    "tiff": "image/tiff",
+    "heic": "image/heic",
+    "webp": "image/webp",
+}
+
+# Temporary files this app writes while creating a file (`.mm-<operation id>.tmp`).
+_TMP_RE = re.compile(r"^\.mm-.*\.tmp$", re.IGNORECASE)
+
+# NAS housekeeping folders that hold generated thumbnails and recycle bins.
+_IGNORED_DIRS = frozenset(
+    {"@eadir", "@recycle", "#recycle", "$recycle.bin", "system volume information", ".@__thumb"}
+)
+
+ORIGINALS_DIR = "[originals]"
+
+
+def extension(name: str) -> str:
+    """Lower-case extension without the dot, or ''."""
+    dot = name.rfind(".")
+    if dot <= 0 or dot == len(name) - 1:
+        return ""
+    return name[dot + 1 :].lower()
+
+
+def is_ignored_file_name(name: str) -> bool:
+    """Temp files, hidden files and macOS resource forks are never photos."""
+    return name.startswith(".") or bool(_TMP_RE.match(name))
+
+
+def is_image_name(name: str) -> bool:
+    return not is_ignored_file_name(name) and extension(name) in IMAGE_MIME
+
+
+def mime_for(name: str) -> str:
+    return IMAGE_MIME.get(extension(name), "application/octet-stream")
+
+
+def is_ignored_dir_name(name: str) -> bool:
+    return name.startswith(".") or name.lower() in _IGNORED_DIRS or name.startswith("@")
+
+
+def is_originals_dir(name: str) -> bool:
+    return name.lower() == ORIGINALS_DIR
+
+
+def valid_name(name: str) -> bool:
+    """Mirror of mm_valid_name in the database: one path component, no control characters."""
+    if not name or name in (".", "..") or len(name.encode("utf-8", "surrogatepass")) > 255:
+        return False
+    return not re.search(r"[/\\\x00-\x1f]", name)
+
+
+def storable(name: str) -> bool:
+    """A name PostgreSQL can store: valid, and encodable as UTF-8 (no lone surrogates)."""
+    if not valid_name(name):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def path_key(path: str) -> str:
+    """Approximation of mm_path_key for in-memory grouping. The database stays the authority."""
+    return unicodedata.normalize("NFC", path).lower()
+
+
+def join(parent: str, name: str) -> str:
+    return f"{parent}/{name}" if parent else name
+
+
+def split(path: str) -> tuple[str, str]:
+    """('2020/05', 'a.jpg') from '2020/05/a.jpg'; ('', 'a.jpg') for a top-level name."""
+    head, _, tail = path.rpartition("/")
+    return head, tail
+
+
+def is_under(path: str, prefix: str) -> bool:
+    """True if `path` is `prefix` itself or inside it. Plain string compare on exact names."""
+    return not prefix or path == prefix or path.startswith(prefix + "/")
+
+
+def year_folder(name: str, first_year: int, last_year: int | None) -> bool:
+    """A top-level folder that is in scope: exactly four ASCII digits, within the configured years."""
+    if len(name) != 4 or not (name.isascii() and name.isdigit()):
+        return False
+    y = int(name)
+    return y >= first_year and (last_year is None or y <= last_year)

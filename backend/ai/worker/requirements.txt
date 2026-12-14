@@ -1,0 +1,12 @@
+# Install for the AI worker on the PC (Python 3.12), in its own virtual environment, for example
+#   python -m venv D:\MediaManagerData\private\data\venv-worker
+#   D:\MediaManagerData\private\data\venv-worker\Scripts\python.exe -m pip install -r backend\ai\worker\requirements.txt
+# CPU only: the 2 GB GPU is too small, so there is no onnxruntime-gpu. The worker does not import
+# anything from backend/core or the database drivers: it talks to the API over HTTP.
+# Run it from the repository root:  python -m backend.ai.worker
+numpy>=1.26,<3
+onnxruntime>=1.18          # CPUExecutionProvider
+opencv-python-headless>=4.9  # resize and the face alignment warp, as in tools/benchmark/vision.py
+pillow>=10.4               # decodes the WebP preview
+tokenizers>=0.20           # SigLIP 2 tokenizer.json, the same IDs as the transformers processor
+httpx>=0.27

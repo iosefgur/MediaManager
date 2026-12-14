@@ -1,0 +1,3398 @@
+openapi: 3.1.0
+info:
+  title: Family NAS Photo Manager API
+  version: 1.0.0
+  description: |
+    The only contract between the server, the AI worker and every client. Change this file first.
+
+    **Roles.** `x-required-role` on each operation is the minimum role: `public`, `member`, `admin`
+    (also has every member right) or `worker` (a worker token, valid only on `/worker/*`). The server
+    checks it on every request. A private saved view of another user is answered with 404, for the
+    admin too. The admin is the only one who changes folders and photo files: moves,
+    renames, new folders and undoing them, saved and previewed image edits (`saveEdit`,
+    `previewEdit`) and results of external editors (`createDerivedAsset`). Members change what the
+    database says about photos: tags, faces and people, dates, places, descriptions, place
+    suggestions, questions, answers and facts, their own ratings and favourites, sets and saved
+    views. Every set is shared: any member may create, rename, delete and change the photos of any
+    set, not only its owner, and undo those changes. There are no private sets.
+
+    **Errors.** Every non-2xx response is an `Error`. Framework validation errors must be converted
+    to 422 `validation_failed`. Any operation may also return 500 `internal_error` or 503
+    `unavailable` (database down, or starting).
+
+    **Request size.** A request body may be at most 1 MiB, 8 MiB on `/worker/*`, and 500 MiB for
+    `createDerivedAsset`. A larger body gets 413 `payload_too_large` on any operation that takes one.
+    The server checks `Content-Length` before reading, and counts the bytes of a body sent without
+    it.
+
+    **Revisions.** Records that people edit carry `revision`. Send the one you read; if the record
+    changed, the answer is 409 `revision_conflict` with `details.current_revision`. Adding or removing
+    tags and set items, favourites and ratings are idempotent and need no revision.
+
+    **Pages.** Lists return `items` and `next_cursor`; pass it back as `cursor` with the same
+    parameters. `next_cursor: null` means the end. Cursors are opaque, based on the sort key, and
+    rejected with 422 `invalid_cursor` if the parameters changed.
+
+    **Paths.** No operation accepts a filesystem path. Files and folders are chosen by ID;
+    `relative_path` in responses is for display.
+
+    **Two roots.** Every file has a `root`. `library` files are in the NAS photo library. `local`
+    files were created by the app (results of external editors, later generative edits) and are
+    stored on the server's own disk, outside the library, in a folder tree that mirrors it; during
+    this stage the server runs on the family PC, so clients label them "Saved on this PC". A local
+    file belongs to the library folder it mirrors, so it is listed, filtered and shown with the
+    photos of that folder, and `relative_path` is the same as the library path it would have. While
+    `Status.library_writable` is false the NAS is a read-only source: the app writes nothing to it,
+    and derived files and `.xmp` sidecars are written locally instead. Moves, renames and new
+    folders apply to library files only; local files are never moved by them.
+
+    **Hidden originals.** A folder named `[Originals]` (any case) holds untouched originals of
+    edited photos. These are imported and linked, but users never see them. Hidden are: every
+    folder that is, or lies below, such a folder; every file in a hidden folder; and every photo
+    whose files are all hidden. By default the API behaves as if hidden items did not exist: no
+    list, count, total, search, map, timeline, similar-photo result, duplicate report, face, person
+    count, question or suggestion includes them; `listFolders` and `createFolder` answer 404 for a
+    hidden folder, and `moveFiles` refuses one as a destination (404). Only the admin can see them,
+    with `versions: all` in a filter or `getAsset`, for checking the import. Clients must not show
+    the folder name or these photos to users. Local files are never hidden.
+
+    **Undo.** File operations (moves, renames, new folders) are undone per batch with
+    `undoFileBatch`; undoing an undo batch is redo. Edits that return a `change_id` are undone with
+    `undoChange`; redo is sending the same request again. Other edits are undone by the client
+    sending the previous values, with the current `revision` (docs/architecture.md, "Undo").
+
+    **Time.** `LocalDateTime` is the camera's wall-clock time and has no zone. All other times are
+    RFC 3339 UTC.
+servers:
+  - url: /api/v1
+security:
+  - userSession: []
+tags:
+  - { name: Accounts }
+  - { name: Assets }
+  - { name: Search }
+  - { name: Files }
+  - { name: Tags }
+  - { name: Sets }
+  - { name: People }
+  - { name: Places }
+  - { name: Questions }
+  - { name: Editing }
+  - { name: System }
+  - { name: Worker }
+
+paths:
+  # ---------------------------------------------------------------- Accounts
+  /auth/login:
+    post:
+      operationId: login
+      tags: [Accounts]
+      summary: Sign in and receive a session token.
+      description: >-
+        Five failed attempts lock the account for 15 minutes (429 `account_locked`). The same 401 is
+        returned for an unknown user, a wrong password and a disabled account.
+      x-required-role: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password, client_name]
+              properties:
+                username: { type: string, maxLength: 40 }
+                password: { type: string, maxLength: 200 }
+                client_name: { type: string, maxLength: 100, description: 'Shown to the user, for example "Desktop on PC-1".' }
+      responses:
+        '200':
+          description: Signed in. The token is shown only once and expires after 90 days without use.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at, user]
+                properties:
+                  token: { type: string }
+                  expires_at: { type: string, format: date-time }
+                  user: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /auth/logout:
+    post:
+      operationId: logout
+      tags: [Accounts]
+      summary: End the current session.
+      x-required-role: member
+      responses:
+        '204': { description: Signed out. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /me:
+    get:
+      operationId: getMe
+      tags: [Accounts]
+      summary: The signed-in user.
+      x-required-role: member
+      responses:
+        '200': { description: The user., content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /me/password:
+    put:
+      operationId: changeMyPassword
+      tags: [Accounts]
+      summary: Change my password and end my other sessions.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, maxLength: 200 }
+                new_password: { $ref: '#/components/schemas/NewPassword' }
+      responses:
+        '204': { description: Changed. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /users:
+    get:
+      operationId: listUsers
+      tags: [Accounts]
+      summary: All users, so clients can show who confirmed something. Not paged.
+      x-required-role: member
+      responses:
+        '200':
+          description: Users.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/User' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    post:
+      operationId: createUser
+      tags: [Accounts]
+      summary: Add a family member.
+      description: The admin account is created by a command on the NAS, not through the API.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, display_name, password]
+              properties:
+                username: { type: string, pattern: '^[A-Za-z0-9._-]{2,40}$' }
+                display_name: { type: string, minLength: 1, maxLength: 100 }
+                password: { $ref: '#/components/schemas/NewPassword' }
+      responses:
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /users/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      operationId: updateUser
+      tags: [Accounts]
+      summary: Rename, disable or enable a user, or reset a password.
+      description: Disabling or resetting ends that user's sessions. The admin cannot disable their own account (409 `conflict`).
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 100 }
+                is_active: { type: boolean }
+                new_password: { $ref: '#/components/schemas/NewPassword' }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Assets
+  /assets/query:
+    post:
+      operationId: queryAssets
+      tags: [Assets]
+      summary: Browse photos with a filter. This changes nothing; it is a POST because filters are large.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                filter: { $ref: '#/components/schemas/AssetFilter' }
+                sort: { $ref: '#/components/schemas/AssetSort' }
+                cursor: { type: [string, 'null'] }
+                limit: { type: integer, minimum: 1, maximum: 500, default: 200 }
+      responses:
+        '200': { description: One page., content: { application/json: { schema: { $ref: '#/components/schemas/AssetPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/timeline:
+    post:
+      operationId: getTimeline
+      tags: [Assets]
+      summary: Photo counts per year, month or day for a filter, used to size the scroll bar. Changes nothing.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [group_by]
+              properties:
+                filter: { $ref: '#/components/schemas/AssetFilter' }
+                group_by: { type: string, enum: [year, month, day] }
+      responses:
+        '200':
+          description: Periods that contain photos, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [buckets, undated_count]
+                properties:
+                  buckets:
+                    type: array
+                    items:
+                      type: object
+                      required: [period, count, cover_asset_id]
+                      properties:
+                        period: { type: string, description: 'YYYY, YYYY-MM or YYYY-MM-DD.' }
+                        count: { type: integer }
+                        cover_asset_id: { $ref: '#/components/schemas/Id' }
+                  undated_count: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getAsset
+      tags: [Assets]
+      summary: Everything about one photo.
+      description: >-
+        `files` lists the copies in both roots (`AssetFile.root`). With `versions=latest` (the
+        default) a hidden photo is 404, `files` lists only visible files,
+        `relations.derived_from_id` and `derivation_kind` are null when the photo was made from a
+        hidden one, and `derived_ids` leaves hidden photos out. `versions=all` (admin only, else 403)
+        shows everything.
+      x-required-role: member
+      parameters:
+        - { name: versions, in: query, schema: { type: string, enum: [latest, all], default: latest } }
+      responses:
+        '200': { $ref: '#/components/responses/AssetDetail' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/image:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getAssetImage
+      tags: [Assets]
+      summary: Image bytes.
+      description: >-
+        `thumb` (320 px), `preview` (1600 px) and `screen` (2560 px) are WebP, upright and sRGB, sized
+        by the long side and never enlarged. `full` is rendered at full size, as JPEG. These show the
+        requested edit version. `original` returns the file's own bytes and ignores edits.
+
+
+        `thumb` and `preview` are made by a job after import. If they do not exist yet the answer is
+        404 `preview_not_ready`, and the server raises the priority of making them; wait for the
+        `asset.changed` event.
+
+
+        `screen` is for the viewer. It is made from the original the first time it is asked for and
+        then kept in a server cache of limited size (least recently used first out), so it may have
+        to be made again later. If it is not in the cache, the server makes it while the request
+        waits, up to a time limit of a few seconds. If that is not enough, or the original cannot
+        be read right now, the answer is the `preview` instead, and the server finishes the `screen`
+        image in the background; ask again later (for example when the photo is shown again). If the
+        photo is no larger than the preview, the preview is the final answer and is cached like the
+        `screen` image would be. If there is no preview
+        either, the answer is 404 `preview_not_ready` as above. To load neighbours ahead of time,
+        clients simply request them (at most two at a time); there is no separate prefetch call.
+
+
+        The header `X-Image-Variant` names the variant actually sent: `preview` for a `screen`
+        request answered with the preview, otherwise the requested one.
+
+
+        If the photo has a `read_error`, `thumb`, `preview`, `screen` and `full` answer 404
+        `image_unreadable`; do not wait for it. `original` still works while a copy is present. 404
+        `file_missing` means no copy of the file is present, in the library or on the server's disk.
+
+
+        Caching: clients should always send `edit_version` (`AssetSummary.edit_version`, 0 if not
+        edited). The image for a photo and edit version never changes, so such answers carry
+        `Cache-Control: private, max-age=31536000, immutable` and the client never asks twice. The
+        exception is a `screen` request answered with a stand-in preview (too slow, or the original
+        could not be read): it carries
+        `Cache-Control: private, no-store`, so the next request can get the real image. Without
+        `edit_version` the answer follows the current version and carries `private, no-cache` with
+        an ETag (304 on If-None-Match). Error answers carry `no-store`. Clients fetch with the
+        Authorization header; tokens are never accepted in the URL.
+      x-required-role: member
+      parameters:
+        - { name: variant, in: query, required: true, schema: { type: string, enum: [thumb, preview, screen, full, original] } }
+        - { name: edit_version, in: query, description: 'Default: the current version. 0 means unedited.', schema: { type: integer, minimum: 0 } }
+      responses:
+        '200':
+          description: The image.
+          headers:
+            ETag: { schema: { type: string } }
+            Cache-Control: { schema: { type: string } }
+            X-Image-Variant:
+              description: The variant sent. Differs from the request only when `screen` was answered with `preview`.
+              schema: { type: string, enum: [thumb, preview, screen, full, original] }
+          content:
+            image/*: { schema: { type: string, contentMediaType: application/octet-stream } }
+        '304': { description: Not modified (If-None-Match). }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/similar:
+    parameters: [{ $ref: '#/components/parameters/Id' }, { $ref: '#/components/parameters/Limit' }]
+    get:
+      operationId: listSimilarAssets
+      tags: [Search]
+      summary: Photos that look like this one, best first. Works while the AI worker is off.
+      description: >-
+        One page only. `items` is empty if this photo has no embedding yet. Hidden photos are never
+        returned (an original would otherwise be the best match for its edited photo).
+      x-required-role: member
+      responses:
+        '200': { description: Best matches., content: { application/json: { schema: { $ref: '#/components/schemas/AssetPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/my-state:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      operationId: setMyAssetState
+      tags: [Assets]
+      summary: Set my own rating and favourite mark.
+      x-required-role: member
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MyAssetState' } } }
+      responses:
+        '200': { description: Saved., content: { application/json: { schema: { $ref: '#/components/schemas/MyAssetState' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/date:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      operationId: setAssetDate
+      tags: [Assets]
+      summary: Correct the date. Saved in the database and the .xmp file, never in the photo.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, taken_at, precision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                taken_at: { $ref: '#/components/schemas/LocalDateTime' }
+                precision: { $ref: '#/components/schemas/DatePrecision' }
+      responses:
+        '200': { $ref: '#/components/responses/AssetDetail' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: clearAssetDate
+      tags: [Assets]
+      summary: Drop people's corrections and go back to the date from the file or folder.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '200': { $ref: '#/components/responses/AssetDetail' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/location:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      operationId: setAssetLocation
+      tags: [Places]
+      summary: Set or correct where a photo was taken, or say that its GPS position is wrong.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, location]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                location: { $ref: '#/components/schemas/LocationInput' }
+      responses:
+        '200': { $ref: '#/components/responses/AssetDetail' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: clearAssetLocation
+      tags: [Places]
+      summary: Drop people's entries and go back to the GPS position in the file, if any.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '200': { $ref: '#/components/responses/AssetDetail' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/description:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      operationId: setAssetDescription
+      tags: [Assets]
+      summary: Write the family's description of a photo. It is shown before any AI description.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, language, body]
+              properties:
+                revision: { type: [integer, 'null'], description: Revision of the existing family description; null if there is none. }
+                language: { $ref: '#/components/schemas/Language' }
+                body: { type: string, minLength: 1, maxLength: 5000 }
+      responses:
+        '200': { description: Saved., content: { application/json: { schema: { $ref: '#/components/schemas/Description' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /descriptions/{id}/decision:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      operationId: decideDescription
+      tags: [Assets]
+      summary: Confirm or reject a description. Rejected ones are hidden and not searched.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, decision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                decision: { $ref: '#/components/schemas/Decision' }
+      responses:
+        '200': { description: Saved., content: { application/json: { schema: { $ref: '#/components/schemas/Description' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/bulk-location:
+    post:
+      operationId: bulkSetLocation
+      tags: [Places]
+      summary: Give many photos one place, for example a folder, a day, an event tag or a set.
+      description: >-
+        Runs in one transaction. By default, photos with a location confirmed by a person or with GPS
+        are skipped and counted. Use `dry_run` to show the counts first. A selection of more than
+        20,000 photos fails with 422 `selection_too_large`. Undo with `undoChange` and the
+        `change_id`: earlier entries take effect again and GPS positions rejected by the change are
+        used again; later corrections are kept.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [selection, location]
+              properties:
+                selection: { $ref: '#/components/schemas/AssetSelection' }
+                location: { $ref: '#/components/schemas/LocationInput' }
+                replace_confirmed: { type: boolean, default: false }
+                replace_gps: { type: boolean, default: false }
+                dry_run: { type: boolean, default: false }
+      responses:
+        '200': { description: Done (or counted)., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /changes/{id}/undo:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: undoChange
+      tags: [Assets]
+      summary: Undo an edit by the change_id it returned. Repeating it changes nothing.
+      description: >-
+        Undoable edits: `bulkSetTags`, `bulkSetLocation`, `changeSetItems`, `deleteSet` and
+        `deleteSavedView`. Each row the edit changed is put back exactly as it was, with who decided
+        it and when, but only if it is still as the edit left it; rows changed since are kept and
+        counted in `skipped`. So undoing a tag removal brings back a person's confirmation as that
+        person's, an AI or rule suggestion as a suggestion, and a tag that was not there is removed
+        again without leaving a rejection. A deleted set or saved view comes back with the same ID,
+        photos and order. A change of a set (`changeSetItems`, `deleteSet`) may be undone by any
+        member. Other changes may be undone by the person who made them and by the admin (403 for
+        others). Changes are kept for 30 days; older or unknown IDs answer 404. A repeated call
+        answers 200 with all counts 0. Redo means sending the original request again, which
+        returns a new `change_id`. Sends the same events as the edit.
+      x-required-role: member
+      responses:
+        '200': { description: Undone., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /assets/bulk-tags:
+    post:
+      operationId: bulkSetTags
+      tags: [Tags]
+      summary: Add tags to, and remove tags from, one or many photos.
+      description: >-
+        Adding confirms the tag in your name. Removing stores a rejection, so neither rules nor AI can
+        bring the tag back. Up to 20,000 photos, and at most 100,000 photo-tag pairs (photos times
+        tags added and removed); more is 422 `selection_too_large`. Undo with `undoChange` and the
+        `change_id`.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [selection]
+              properties:
+                selection: { $ref: '#/components/schemas/AssetSelection' }
+                add_tag_ids: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/Id' } }
+                remove_tag_ids: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/Id' } }
+                dry_run: { type: boolean, default: false }
+      responses:
+        '200': { description: Done (or counted)., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Search
+  /search:
+    post:
+      operationId: searchAssets
+      tags: [Search]
+      summary: Search by free text. Changes nothing.
+      description: |
+        Always searches tags, people, places, descriptions and file names. Also searches by meaning
+        (SigLIP) when the query can be embedded; `semantic_status` tells the client which happened:
+        - `used`: the AI worker embedded the query, or it was cached from an earlier search.
+        - `worker_offline`: no worker can do it now. Results are text matches only.
+        - `timeout`: the worker did not answer in 3 seconds. Searching again soon will usually work.
+        - `not_ready`: no photo has an embedding of the active search model yet.
+
+        The search never waits longer than 3 seconds for the worker, and never fails because of it.
+        Results are ranked, so there is one page only.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query]
+              properties:
+                query: { type: string, minLength: 1, maxLength: 300 }
+                filter: { $ref: '#/components/schemas/AssetFilter' }
+                limit: { type: integer, minimum: 1, maximum: 500, default: 200 }
+      responses:
+        '200':
+          description: Best matches first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, semantic_status]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [asset, matched]
+                      properties:
+                        asset: { $ref: '#/components/schemas/AssetSummary' }
+                        matched:
+                          type: array
+                          minItems: 1
+                          items: { type: string, enum: [meaning, tag, person, place, description, file_name] }
+                  semantic_status: { type: string, enum: [used, worker_offline, timeout, not_ready] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Files
+  /folders:
+    get:
+      operationId: listFolders
+      tags: [Files]
+      summary: Visible subfolders of one folder, by name, with their counts and totals. Not paged.
+      description: >-
+        Hidden folders are not listed and not counted; a hidden `parent_id` is 404. Local files
+        (see Two roots) count as photos of the folder they mirror; their files and bytes are given
+        apart from the library's. Totals are computed when asked (estimated well under 200 ms for
+        the library root), so they are always current.
+      x-required-role: member
+      parameters:
+        - { name: parent_id, in: query, description: 'Default: the library root.', schema: { $ref: '#/components/schemas/Id' } }
+      responses:
+        '200':
+          description: Subfolders.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Folder' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    post:
+      operationId: createFolder
+      tags: [Files]
+      summary: Create a folder on the NAS.
+      description: >-
+        409 codes are `already_exists`, `library_read_only` and `library_unavailable`. A hidden
+        `parent_id` is 404, and the name `[Originals]` (any case) is 422. The creation is a batch
+        of one operation; `undoFileBatch` with `batch_id` removes the folder again while it is empty.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [parent_id, name]
+              properties:
+                parent_id: { $ref: '#/components/schemas/Id' }
+                name: { $ref: '#/components/schemas/FileName' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Folder' }
+                  - { type: object, required: [batch_id], properties: { batch_id: { $ref: '#/components/schemas/Id' } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /file-moves:
+    post:
+      operationId: moveFiles
+      tags: [Files]
+      summary: Move or rename files. Runs as a job; each file succeeds or fails on its own.
+      description: >-
+        The whole request is checked first and refused if any ID is unknown (404), any revision is old
+        or two files would get the same path (409). Existing files are never overwritten, and a rename
+        cannot change the extension. An `.xmp` file beside the photo moves with it. Follow progress
+        with `job.changed` events, and read results from `listFileOperations` with the `job_id`: one
+        `FileOperation` per file, which failed on its own with an `error_code`. The job ends `done`
+        once every file was tried, even if some failed (`progress.failed` counts them); it ends
+        `failed` only if it could not run at all. 409 `library_read_only` while NAS writes are not
+        approved, and `local_file` if a file is stored on the server's disk (`root: local`; only
+        library files are moved). A hidden destination folder is 404. The request is one batch: undo
+        it with `undoFileBatch` and the `batch_id`.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [moves]
+              properties:
+                moves:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [file_id, revision, folder_id]
+                    properties:
+                      file_id: { $ref: '#/components/schemas/Id' }
+                      revision: { $ref: '#/components/schemas/Revision' }
+                      folder_id: { $ref: '#/components/schemas/Id' }
+                      new_name: { $ref: '#/components/schemas/FileName' }
+      responses:
+        '202': { $ref: '#/components/responses/FileBatchAccepted' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /file-operations:
+    get:
+      operationId: listFileOperations
+      tags: [Files]
+      summary: Log of files and folders the app created or moved, on the NAS or its own disk, newest first.
+      x-required-role: admin
+      parameters:
+        - { name: job_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: batch_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: status, in: query, schema: { type: string, enum: [pending, done, failed] } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FileOperation' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /file-batches:
+    get:
+      operationId: listFileBatches
+      tags: [Files]
+      summary: File operation batches, newest first, for the undo and redo menu. Kept 90 days.
+      description: >-
+        One batch per moveFiles request, per createFolder and per undo. To label a move as a rename,
+        read its operations with `listFileOperations` and `batch_id`. Batches of every admin are
+        listed.
+      x-required-role: admin
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FileBatch' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /file-batches/{id}/undo:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: undoFileBatch
+      tags: [Files]
+      summary: Undo a batch as a new batch, run by a job. Undoing an undo batch is redo.
+      description: >-
+        Reverses every `done` operation of the batch that is not already undone, newest first, each
+        on its own with the same locks, logging and no-overwrite rules as a move. A file goes back
+        only if it is still where the batch put it, with the same content (else `source_changed`);
+        an existing file at the old place is never replaced (`destination_exists`); a file gone from
+        disk fails with `source_missing`; if the old folder is gone, `folder_missing` (folders are
+        not created to undo a move). A created folder is removed only if it is empty on the NAS and
+        in the library (else `folder_not_empty`); a removed folder is created again on redo. No
+        photo file is ever deleted or overwritten. Failed operations can be tried again by undoing
+        the same batch again. Admin only; the batch may be any admin's. 409 codes:
+        `library_read_only`, `library_unavailable`, `already_running` (the batch, or an undo of it,
+        is still queued or running), `nothing_to_undo` (every done operation is already undone).
+        Unknown or expired batches are 404. Follow with `job.changed`; results are in
+        `listFileOperations` with the new `batch_id`.
+      x-required-role: admin
+      responses:
+        '202': { $ref: '#/components/responses/FileBatchAccepted' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /duplicates:
+    get:
+      operationId: listDuplicates
+      tags: [Files]
+      summary: Photos that exist as two or more identical visible files in the library. Report only; nothing is deleted.
+      description: >-
+        Only present, visible library files are counted and listed; hidden files and local files
+        (see Two roots) are not. A local file is the app's own output, not a copy in the library.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [asset, files]
+                      properties:
+                        asset: { $ref: '#/components/schemas/AssetSummary' }
+                        files: { type: array, items: { $ref: '#/components/schemas/AssetFile' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Tags
+  /tags:
+    get:
+      operationId: listTags
+      tags: [Tags]
+      summary: Tags by name, with the number of photos that show them.
+      x-required-role: member
+      parameters:
+        - { name: q, in: query, description: Part of the name., schema: { type: string, maxLength: 100 } }
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/TagKind' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Tag' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    post:
+      operationId: createTag
+      tags: [Tags]
+      summary: Create a tag. If the name exists in any case, that tag is returned with 200.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                kind: { $ref: '#/components/schemas/TagKind' }
+      responses:
+        '200': { description: It already existed., content: { application/json: { schema: { $ref: '#/components/schemas/Tag' } } } }
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/Tag' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /tags/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      operationId: updateTag
+      tags: [Tags]
+      summary: Rename a tag or change its kind. 409 `already_exists` if the name is taken.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                name: { type: string, minLength: 1, maxLength: 100 }
+                kind: { $ref: '#/components/schemas/TagKind' }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/Tag' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: deleteTag
+      tags: [Tags]
+      summary: Delete a tag from every photo.
+      x-required-role: admin
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Sets and saved views
+  /sets:
+    get:
+      operationId: listSets
+      tags: [Sets]
+      summary: All sets (every set is shared), by name. Not paged.
+      x-required-role: member
+      responses:
+        '200':
+          description: Sets.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Set' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    post:
+      operationId: createSet
+      tags: [Sets]
+      summary: Create a set. I become its owner; every member sees and changes it.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                description: { type: string, maxLength: 2000, default: '' }
+      responses:
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/Set' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /sets/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getSet
+      tags: [Sets]
+      summary: One set. Read its photos with queryAssets and the set_id filter.
+      x-required-role: member
+      responses:
+        '200': { description: The set., content: { application/json: { schema: { $ref: '#/components/schemas/Set' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateSet
+      tags: [Sets]
+      summary: Change a set's details. Any member.
+      description: >-
+        Any member may change any set. 409 `revision_conflict` if the set changed since it was read.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                description: { type: string, maxLength: 2000 }
+                cover_asset_id: { type: [integer, 'null'], format: int64 }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/Set' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: deleteSet
+      tags: [Sets]
+      summary: Delete a set, not its photos. Any member.
+      description: >-
+        The set disappears at once (404 everywhere) but is kept for 30 days, so `undoChange` with
+        the `change_id` can bring it back with the same ID and photos; any member may bring it back.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '200': { $ref: '#/components/responses/ChangeDone' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /sets/{id}/items:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: changeSetItems
+      tags: [Sets]
+      summary: Add photos at the end of a set, remove them, or move them within it.
+      description: >-
+        Any member, on any set. `move` needs `asset_ids`; it places those photos, in
+        the given order, before `before_asset_id`, or at the end if it is null. Photos already in the
+        set (add) or not in it (remove, move) are skipped and counted. Undo with `undoChange` and
+        the `change_id`: removed photos come back in their old places, added ones go, moved ones
+        return.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, selection]
+              properties:
+                action: { type: string, enum: [add, remove, move] }
+                selection: { $ref: '#/components/schemas/AssetSelection' }
+                before_asset_id: { type: [integer, 'null'], format: int64 }
+      responses:
+        '200': { description: Done., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /saved-views:
+    get:
+      operationId: listSavedViews
+      tags: [Sets]
+      summary: My saved views and shared ones, by name. Not paged.
+      x-required-role: member
+      responses:
+        '200':
+          description: Saved views.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/SavedView' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    post:
+      operationId: createSavedView
+      tags: [Sets]
+      summary: Save a filter under a name.
+      description: A shared view runs with the rights of the person who opens it.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, filter]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                visibility: { $ref: '#/components/schemas/Visibility' }
+                filter: { $ref: '#/components/schemas/AssetFilter' }
+                sort: { $ref: '#/components/schemas/AssetSort' }
+      responses:
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/SavedView' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /saved-views/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      operationId: updateSavedView
+      tags: [Sets]
+      summary: Change a saved view. Owner, or the admin for a shared one; otherwise 403.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                visibility: { $ref: '#/components/schemas/Visibility' }
+                filter: { $ref: '#/components/schemas/AssetFilter' }
+                sort: { $ref: '#/components/schemas/AssetSort' }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/SavedView' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: deleteSavedView
+      tags: [Sets]
+      summary: Delete a saved view. Owner, or the admin for a shared one; otherwise 403.
+      description: >-
+        Kept for 30 days, so `undoChange` with the `change_id` can bring it back with the same ID.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '200': { $ref: '#/components/responses/ChangeDone' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- People
+  /people:
+    get:
+      operationId: listPeople
+      tags: [People]
+      summary: Named people, by name. Merged people are left out. Not paged.
+      x-required-role: member
+      responses:
+        '200':
+          description: People.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Person' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    post:
+      operationId: createPerson
+      tags: [People]
+      summary: Add a person. Names may repeat, because relatives can share one.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties: { name: { type: string, minLength: 1, maxLength: 200 } }
+      responses:
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /people/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getPerson
+      tags: [People]
+      summary: One person. The ID of a merged person returns the person they were merged into.
+      x-required-role: member
+      responses:
+        '200': { description: The person., content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updatePerson
+      tags: [People]
+      summary: Rename a person or choose their cover face. 409 `person_merged` if merged.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                cover_face_id: { type: [integer, 'null'], format: int64 }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: deletePerson
+      tags: [People]
+      summary: Remove a person added by mistake. Only while nothing confirmed refers to them.
+      description: >-
+        409 `person_in_use` if a face is confirmed as this person, a fact names them, or another
+        person was merged into them; merge instead (admin). 409 `person_merged` if merged. Their
+        suggestions are cleared and "not this person" answers about them are forgotten, in one
+        transaction. Not undoable; the client asks first. Sends `person.changed` with `deleted`.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '204': { description: Removed. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /people/{id}/merge:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: mergePerson
+      tags: [People]
+      summary: Merge this person into another. This cannot be undone.
+      description: >-
+        Runs `merge_persons` and queues `suggest_people` for the surviving person in the same
+        transaction. Sends `person.changed` for both, and `resync` with `merge`.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, into_person_id, into_revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                into_person_id: { $ref: '#/components/schemas/Id' }
+                into_revision: { $ref: '#/components/schemas/Revision' }
+      responses:
+        '200': { description: The surviving person., content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /faces:
+    get:
+      operationId: listFaces
+      tags: [People]
+      summary: Faces to review, best match first, then newest. Give at least one condition.
+      description: >-
+        Conditions combine with AND; none at all is 422 `validation_failed`. Typical uses: a
+        person's confirmed faces (`person_id`, `status=confirmed`), suggestions for a person to
+        review (`person_id`, `status=suggested`), all suggestions (`status=suggested`), a group
+        (`cluster_id`), the faces of one photo (`asset_id`, also in `getAsset`), and unnamed faces
+        outside any group (`status=none`, `ungrouped=true`). `suggested` faces come by
+        `match_score`, highest first; all others newest first. Only faces of the active face model,
+        on photos that are not hidden. A cluster ID from before a regrouping is 404.
+      x-required-role: member
+      parameters:
+        - { name: person_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: cluster_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: asset_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/PersonStatus' } }
+        - { name: ungrouped, in: query, description: True for faces in no group only., schema: { type: boolean, default: false } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Face' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /faces/{id}/image:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getFaceImage
+      tags: [People]
+      summary: Square crop around a face (up to 256 px, WebP), cut from the preview.
+      x-required-role: member
+      responses:
+        '200':
+          description: The crop.
+          headers: { ETag: { schema: { type: string } } }
+          content: { image/webp: { schema: { type: string, contentMediaType: image/webp } } }
+        '304': { description: Not modified (If-None-Match). }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /faces/decisions:
+    post:
+      operationId: decideFaces
+      tags: [People]
+      summary: Name faces, reject suggestions, or mark strangers and false detections.
+      description: >-
+        Each item succeeds or fails on its own, so the answer is 200 even if some failed. `confirm` and
+        `reject` need `person_id`; `reject` means "not this person" and is remembered. `clear` removes
+        the decision. In the same transaction the server queues new suggestions (`suggest_people`):
+        for each person a face was confirmed as, and for the photo of each face rejected or cleared.
+        They arrive later, with `person.changed` (docs/architecture.md, "AI worker").
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decisions]
+              properties:
+                decisions:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [face_id, revision, action]
+                    properties:
+                      face_id: { $ref: '#/components/schemas/Id' }
+                      revision: { $ref: '#/components/schemas/Revision' }
+                      action: { type: string, enum: [confirm, reject, ignore, not_a_face, clear] }
+                      person_id: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: One result per decision, in the same order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [face_id, result]
+                      properties:
+                        face_id: { $ref: '#/components/schemas/Id' }
+                        result: { type: string, enum: [applied, revision_conflict, not_found, person_merged] }
+                        face: { $ref: '#/components/schemas/Face' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /face-clusters:
+    get:
+      operationId: listFaceClusters
+      tags: [People]
+      summary: Groups of unnamed faces that look alike, largest first.
+      description: >-
+        Made by `cluster_faces` on the AI worker; each run replaces every group and sends
+        `face_clusters.changed`, after which old IDs are 404. Groups with fewer than two faces still
+        undecided are left out. `sample_face_ids` are undecided faces of the group, highest detection
+        score first. Faces found after the last run belong to no group until the next one.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, face_count, sample_face_ids]
+                      properties:
+                        id: { $ref: '#/components/schemas/Id' }
+                        face_count: { type: integer, description: Faces without a decision. }
+                        sample_face_ids: { type: array, maxItems: 9, items: { $ref: '#/components/schemas/Id' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /face-clusters/{id}/decision:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: decideFaceCluster
+      tags: [People]
+      summary: Name every undecided face in a group, or mark them all as strangers.
+      description: >-
+        A group never gains faces after it is made, so this cannot name a face you did not have the
+        chance to see. Regrouping replaces all groups; an old ID then returns 404. `confirm` needs
+        `person_id` (to name a new person, `createPerson` first) and queues `suggest_people` for that
+        person in the same transaction.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: { type: string, enum: [confirm, ignore] }
+                person_id: { $ref: '#/components/schemas/Id' }
+                exclude_face_ids: { type: array, maxItems: 1000, items: { $ref: '#/components/schemas/Id' } }
+      responses:
+        '200': { description: Done., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Places and map
+  /places:
+    get:
+      operationId: searchPlaces
+      tags: [Places]
+      summary: Find a place by part of its name, in English or Hebrew, or near a point.
+      description: Give either `q` or both `lat` and `lon`. One page, best first.
+      x-required-role: member
+      parameters:
+        - { name: q, in: query, schema: { type: string, minLength: 2, maxLength: 100 } }
+        - { name: lat, in: query, schema: { $ref: '#/components/schemas/Latitude' } }
+        - { name: lon, in: query, schema: { $ref: '#/components/schemas/Longitude' } }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Places.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Place' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    post:
+      operationId: createPlace
+      tags: [Places]
+      summary: Add a family place, such as a relative's house.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, lat, lon]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                name_he: { type: [string, 'null'], maxLength: 200 }
+                parent_id: { type: [integer, 'null'], format: int64, description: 'Default: the nearest city.' }
+                lat: { $ref: '#/components/schemas/Latitude' }
+                lon: { $ref: '#/components/schemas/Longitude' }
+      responses:
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/Place' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /places/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      operationId: updatePlace
+      tags: [Places]
+      summary: Change a family place. Photos located only by it move with it.
+      description: Places from the offline database cannot be changed (403).
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                name_he: { type: [string, 'null'], maxLength: 200 }
+                lat: { $ref: '#/components/schemas/Latitude' }
+                lon: { $ref: '#/components/schemas/Longitude' }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/Place' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /location-suggestions:
+    get:
+      operationId: listLocationSuggestions
+      tags: [Places]
+      summary: Places suggested for photos without GPS, waiting for a person, in order of date taken.
+      x-required-role: member
+      parameters:
+        - { name: place_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/LocationSuggestion' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /location-suggestions/decisions:
+    post:
+      operationId: decideLocationSuggestions
+      tags: [Places]
+      summary: Confirm or reject suggested places. Rejected ones are not offered again.
+      description: Suggestions already decided by somebody else are skipped and counted.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [suggestion_ids, decision]
+              properties:
+                suggestion_ids: { type: array, minItems: 1, maxItems: 1000, items: { $ref: '#/components/schemas/Id' } }
+                decision: { $ref: '#/components/schemas/Decision' }
+      responses:
+        '200': { description: Done., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /map/clusters:
+    post:
+      operationId: getMapClusters
+      tags: [Places]
+      summary: Photos in a map area, grouped for the zoom level. Changes nothing.
+      description: >-
+        Photos are grouped in a Web Mercator grid with cells of 64 screen pixels (256-pixel tiles), so
+        at most about 1,000 clusters come back. A cluster's position is the mean of its photos. To list
+        a cluster's photos, call queryAssets with the same filter and `bbox` set to its `bounds`.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bbox, zoom]
+              properties:
+                bbox: { $ref: '#/components/schemas/BBox' }
+                zoom: { type: integer, minimum: 0, maximum: 20 }
+                filter: { $ref: '#/components/schemas/AssetFilter' }
+      responses:
+        '200':
+          description: Clusters.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [clusters, without_location]
+                properties:
+                  clusters:
+                    type: array
+                    items:
+                      type: object
+                      required: [lat, lon, count, approximate_count, bounds, sample_asset_id]
+                      properties:
+                        lat: { $ref: '#/components/schemas/Latitude' }
+                        lon: { $ref: '#/components/schemas/Longitude' }
+                        count: { type: integer, minimum: 1 }
+                        approximate_count: { type: integer, description: Photos placed by a place name only. }
+                        bounds: { $ref: '#/components/schemas/BBox' }
+                        sample_asset_id: { $ref: '#/components/schemas/Id', description: The newest photo. }
+                  without_location: { type: integer, description: Photos that match the filter but have no location. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /map/tiles.pmtiles:
+    get:
+      operationId: getMapTiles
+      tags: [Places]
+      summary: The self-hosted vector map, as one PMTiles file read with HTTP Range requests.
+      description: >-
+        Range is required (422 without it). Map style, fonts and the right-to-left text plugin ship
+        inside the client, so no online service is used. The server serves the file
+        `<data_dir>/map.pmtiles`; 404 and `Status.map_available: false` if it is not there. A replaced
+        file has a new ETag; a client that sees the ETag change reloads the map.
+      x-required-role: member
+      parameters:
+        - { name: Range, in: header, required: true, schema: { type: string, pattern: '^bytes=[0-9]+-[0-9]+$' } }
+      responses:
+        '206':
+          description: The requested bytes.
+          headers: { ETag: { schema: { type: string } }, Content-Range: { schema: { type: string } } }
+          content: { application/vnd.pmtiles: { schema: { type: string, contentMediaType: application/octet-stream } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '416': { $ref: '#/components/responses/Invalid' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Questions and facts
+  /questions:
+    get:
+      operationId: listQuestions
+      tags: [Questions]
+      summary: Questions, newest first. Shared by the whole family.
+      x-required-role: member
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, answered, dismissed] } }
+        - { name: origin, in: query, schema: { type: string, enum: [ai, user] } }
+        - { name: asset_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Question' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    post:
+      operationId: askQuestion
+      tags: [Questions]
+      summary: Ask the AI about a photo.
+      description: >-
+        Returns at once with status `open`. The answer comes later as a `question.changed` event; if
+        the AI worker is off, the question waits for it.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [asset_id, question]
+              properties:
+                asset_id: { $ref: '#/components/schemas/Id' }
+                question: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '201': { description: Waiting for an answer., content: { application/json: { schema: { $ref: '#/components/schemas/Question' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /questions/{id}/answer:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: answerQuestion
+      tags: [Questions]
+      summary: Answer a question the app asked. 409 `already_closed` if somebody was faster.
+      description: >-
+        The answer type must match the question's `kind`. It has the same effect as the normal action,
+        in the same transaction: `person` confirms the face and, with `whole_cluster`, the undecided
+        faces grouped with it; `place` sets the location; `date` sets the date; `open` saves a fact.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [kind, person_id]
+                  properties:
+                    kind: { const: person }
+                    person_id: { $ref: '#/components/schemas/Id' }
+                    whole_cluster: { type: boolean, default: false }
+                - type: object
+                  additionalProperties: false
+                  required: [kind, place_id]
+                  properties:
+                    kind: { const: place }
+                    place_id: { $ref: '#/components/schemas/Id' }
+                - type: object
+                  additionalProperties: false
+                  required: [kind, taken_at, precision]
+                  properties:
+                    kind: { const: date }
+                    taken_at: { $ref: '#/components/schemas/LocalDateTime' }
+                    precision: { $ref: '#/components/schemas/DatePrecision' }
+                - type: object
+                  additionalProperties: false
+                  required: [kind, text]
+                  properties:
+                    kind: { const: open }
+                    text: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        '200': { description: Answered., content: { application/json: { schema: { $ref: '#/components/schemas/Question' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /questions/{id}/dismiss:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: dismissQuestion
+      tags: [Questions]
+      summary: Close a question without an answer. It will not be asked again.
+      x-required-role: member
+      responses:
+        '200': { description: Dismissed., content: { application/json: { schema: { $ref: '#/components/schemas/Question' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /facts:
+    get:
+      operationId: listFacts
+      tags: [Questions]
+      summary: What the family has told the app, newest first. Retracted facts are left out.
+      x-required-role: member
+      parameters:
+        - { name: person_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Fact' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    post:
+      operationId: createFact
+      tags: [Questions]
+      summary: Tell the app something to remember.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [statement]
+              properties:
+                statement: { type: string, minLength: 1, maxLength: 1000 }
+                person_id: { $ref: '#/components/schemas/Id' }
+                place_id: { $ref: '#/components/schemas/Id' }
+                asset_id: { $ref: '#/components/schemas/Id' }
+      responses:
+        '201': { description: Saved., content: { application/json: { schema: { $ref: '#/components/schemas/Fact' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /facts/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      operationId: updateFact
+      tags: [Questions]
+      summary: Correct a fact. You become the person who confirmed it.
+      x-required-role: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, statement]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                statement: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/Fact' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    delete:
+      operationId: retractFact
+      tags: [Questions]
+      summary: Stop using a fact. It is marked retracted, not erased.
+      x-required-role: member
+      parameters: [{ $ref: '#/components/parameters/RevisionQuery' }]
+      responses:
+        '204': { description: Retracted. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Editing
+  /assets/{id}/edits:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: listEdits
+      tags: [Editing]
+      summary: All saved edit versions, newest first. Not paged.
+      x-required-role: member
+      responses:
+        '200':
+          description: Versions. Empty if the photo was never edited.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/EditVersion' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: saveEdit
+      tags: [Editing]
+      summary: Save a new version of a photo's edits. The photo file is not touched. Admin only.
+      description: >-
+        `operations` is the full list, not a change to the last one. To undo everything, save an empty
+        list. 409 `revision_conflict` if `base_version` is not the current version (0 if none).
+        Only the admin edits images (403 `forbidden` for members); members read edits with
+        `listEdits`.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [base_version, operations]
+              properties:
+                base_version: { type: integer, minimum: 0 }
+                operations: { $ref: '#/components/schemas/EditOperations' }
+      responses:
+        '201': { description: Saved., content: { application/json: { schema: { $ref: '#/components/schemas/EditVersion' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/edits/preview:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: previewEdit
+      tags: [Editing]
+      summary: Render unsaved edits on the 1600-pixel preview. Saves nothing. Admin only.
+      description: >-
+        Admin only, like `saveEdit` (403 `forbidden` for members): it exists only to edit images.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operations]
+              properties: { operations: { $ref: '#/components/schemas/EditOperations' } }
+      responses:
+        '200': { description: The image., content: { image/webp: { schema: { type: string, contentMediaType: image/webp } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /assets/{id}/derived:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: createDerivedAsset
+      tags: [Editing]
+      summary: Store the result of an external editor as a new photo made from this one. Admin only.
+      description: >-
+        Only the admin adds photo files: a member gets 403 `forbidden`, checked before the upload
+        is read. The server names the file `<name>_<tool>.<ext>` after the source copy, adding
+        `_2`, `_3` and so on if the name is taken by any file in either root, and links it with
+        `derived_from_id`.
+        The source copy is `file_id`, or by default the first present visible copy (library files
+        first). Where the file goes depends on `Status.library_writable`: while it is false (the NAS
+        is a read-only source), the file is stored on the server's disk (`root: local`) in the
+        folder that mirrors the source copy's folder, and is shown in that folder; when it is true,
+        beside the source copy on the NAS (`root: library`). A local source copy always gives a
+        local file. The response's `files` holds the new file with its `root`. The creation is
+        logged as a `create_file` operation and cannot be undone. Only images; the whole request may
+        be up to 500 MiB (413 `payload_too_large`). A hidden photo, or a `file_id` that is not a
+        present visible copy of this photo, is 404. 409 codes: `file_missing` (no present visible
+        copy), `already_exists` if the library already has this exact image,
+        `output_unavailable` (the server's output folder cannot be written) and, only when writing
+        to the NAS, `library_unavailable`.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file, tool, kind]
+              properties:
+                file: { type: string, contentMediaType: application/octet-stream }
+                tool: { type: string, pattern: '^[a-z0-9-]{1,20}$', examples: [photoshop] }
+                kind: { type: string, enum: [external_edit, generative] }
+                file_id: { $ref: '#/components/schemas/Id', description: 'The copy to name the file after and place it beside. Default: the first present visible copy.' }
+      responses:
+        '201': { $ref: '#/components/responses/AssetDetail' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- System
+  /health:
+    get:
+      operationId: getHealth
+      tags: [System]
+      summary: Liveness check for the container. Reveals nothing else.
+      x-required-role: public
+      security: []
+      responses:
+        '200': { description: Running., content: { application/json: { schema: { type: object, required: [status], properties: { status: { const: ok } } } } } }
+  /status:
+    get:
+      operationId: getStatus
+      tags: [System]
+      summary: What works right now, so clients can explain missing features.
+      x-required-role: member
+      responses:
+        '200': { description: Status., content: { application/json: { schema: { $ref: '#/components/schemas/Status' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /events:
+    get:
+      operationId: openEventStream
+      tags: [System]
+      summary: WebSocket for live events. The first message signs in; see docs/events.md.
+      description: >-
+        The connection is accepted without a token, because browsers cannot set headers here. It is
+        closed with code 4401 unless an `EventAuth` message with a valid session token arrives within 5
+        seconds. After that the server sends `Event` messages.
+      x-required-role: member
+      security: []
+      responses:
+        '101': { description: Switching to the WebSocket protocol. }
+        '426': { $ref: '#/components/responses/Invalid' }
+  /scans:
+    get:
+      operationId: listScans
+      tags: [System]
+      summary: Library scans, newest first.
+      x-required-role: admin
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Scan' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Invalid' }
+    post:
+      operationId: startScan
+      tags: [System]
+      summary: Start a scan now. 409 `already_running` if one is running.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                folder_id: { type: [integer, 'null'], format: int64, description: 'Default: the whole library.' }
+                allow_mass_missing:
+                  type: boolean
+                  default: false
+                  description: Accept that many files are gone. Without it, such a scan fails and marks nothing missing.
+      responses:
+        '202': { description: Started., content: { application/json: { schema: { $ref: '#/components/schemas/Scan' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /scans/{id}/issues:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: listScanIssues
+      tags: [System]
+      summary: Files that a scan could not import.
+      description: >-
+        A scan only lists and hashes files, so it does not report `corrupt_image`. Photos whose image
+        cannot be decoded are imported and found with the `unreadable` filter of `AssetFilter`.
+      x-required-role: admin
+      parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [root, relative_path, code]
+                      properties:
+                        root: { type: string, enum: [library, local], description: 'Which tree the file is in; see Two roots.' }
+                        relative_path: { type: string }
+                        code: { type: string, enum: [unreadable, empty, unsupported_name, path_collision, corrupt_image] }
+                        detail: { type: [string, 'null'] }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /jobs/summary:
+    get:
+      operationId: getJobSummary
+      tags: [System]
+      summary: How much background work is left, per job type.
+      x-required-role: member
+      responses:
+        '200':
+          description: One row per job type.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [job_type, executor, queued, running, failed]
+                      properties:
+                        job_type: { $ref: '#/components/schemas/JobType' }
+                        executor: { type: string, enum: [nas, worker] }
+                        queued: { type: integer }
+                        running: { type: integer }
+                        failed: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /jobs:
+    get:
+      operationId: listJobs
+      tags: [System]
+      summary: Background jobs, newest first. Finished jobs are removed after 7 days, failed ones after 90.
+      x-required-role: admin
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/JobStatus' } }
+        - { name: job_type, in: query, schema: { $ref: '#/components/schemas/JobType' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Job' } }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /jobs/{id}/retry:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: retryJob
+      tags: [System]
+      summary: Queue a failed job again as a new job. 409 `conflict` if it did not fail.
+      x-required-role: admin
+      responses:
+        '202': { $ref: '#/components/responses/JobAccepted' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /jobs/reprocess:
+    post:
+      operationId: reprocessAssets
+      tags: [System]
+      summary: Run one kind of processing again, for example after changing a model.
+      description: >-
+        Decisions made by people are kept. A selection may cover the whole library. `provider: gemini`
+        is accepted only for describe_image; it sends those photos, without names or places, to Google,
+        and fails with 409 `gemini_disabled` unless enabled in settings.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_type, selection]
+              properties:
+                job_type: { type: string, enum: [extract_metadata, make_previews, derive_tags, suggest_places, detect_faces, embed_image, describe_image] }
+                selection: { $ref: '#/components/schemas/AssetSelection' }
+                provider: { $ref: '#/components/schemas/Provider' }
+      responses:
+        '202': { description: Queued., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /settings:
+    get:
+      operationId: getSettings
+      tags: [System]
+      summary: Server settings.
+      x-required-role: admin
+      responses:
+        '200': { description: Settings., content: { application/json: { schema: { $ref: '#/components/schemas/Settings' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    patch:
+      operationId: updateSettings
+      tags: [System]
+      summary: Turn Gemini on or off.
+      description: The API key is set in the worker's environment and never passes through this API.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, gemini_enabled]
+              properties:
+                revision: { $ref: '#/components/schemas/Revision' }
+                gemini_enabled: { type: boolean }
+      responses:
+        '200': { description: Updated., content: { application/json: { schema: { $ref: '#/components/schemas/Settings' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /workers:
+    get:
+      operationId: listWorkers
+      tags: [System]
+      summary: Registered AI workers. Not paged.
+      x-required-role: admin
+      responses:
+        '200':
+          description: Workers.
+          content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/WorkerInfo' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createWorker
+      tags: [System]
+      summary: Register an AI worker and get its token. The token is shown only once.
+      description: >-
+        The admin puts the token in the worker's configuration on the PC (outside the repository;
+        never logged). The server stores only its SHA-256. The worker needs nothing else to
+        register: its job types and models are given with every `claimJobs`. 409 `already_exists`
+        if the name is taken.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties: { name: { type: string, minLength: 1, maxLength: 100 } }
+      responses:
+        '201':
+          description: Registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [worker, token]
+                properties:
+                  worker: { $ref: '#/components/schemas/WorkerInfo' }
+                  token: { type: string }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /workers/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    delete:
+      operationId: revokeWorker
+      tags: [System]
+      summary: Revoke a worker's token. Its running jobs return to the queue when their leases end.
+      x-required-role: admin
+      responses:
+        '204': { description: Revoked. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /audit-log:
+    get:
+      operationId: listAuditLog
+      tags: [System]
+      summary: Who changed what, newest first.
+      x-required-role: admin
+      parameters:
+        - { name: user_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { name: entity_type, in: query, schema: { type: string, maxLength: 40 } }
+        - { name: entity_id, in: query, schema: { $ref: '#/components/schemas/Id' } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, at, action, entity_type, detail]
+                      properties:
+                        id: { $ref: '#/components/schemas/Id' }
+                        at: { type: string, format: date-time }
+                        user_id: { type: [integer, 'null'], format: int64 }
+                        worker_id: { type: [integer, 'null'], format: int64 }
+                        action: { type: string }
+                        entity_type: { type: string }
+                        entity_id: { type: [integer, 'null'], format: int64 }
+                        detail: { type: object }
+                  next_cursor: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+  # ---------------------------------------------------------------- Worker
+  /worker/jobs/claim:
+    post:
+      operationId: claimJobs
+      tags: [Worker]
+      summary: Lease jobs. Waits up to wait_seconds if there are none.
+      description: >-
+        All jobs in one answer have the same type, so one model can do the batch: of the types
+        asked for, the one whose best queued job has the highest priority (then the oldest), and
+        up to `limit` of its jobs by priority, then age. An empty list is normal. Every call sets
+        the worker's `last_seen_at` and `job_types`; a worker seen in the last 60 seconds counts
+        as online. Loops, batch sizes and rotation: docs/architecture.md, "AI worker".
+
+
+        `models` names the model the worker uses for each kind its job types need: `face` for
+        `detect_faces` and `cluster_faces`, `embedding` for `embed_image` and `embed_text`
+        (missing: 422 `validation_failed`). Before leasing, the server calls `use_ai_model` for each:
+        the first model of a kind becomes the active one; if another model of that kind is active
+        and already has results, the answer is 409 `model_mismatch` with `details`
+        `{"kind", "active": ModelRef}`, no job is leased, and the worker must stop offering those
+        job types until it is reconfigured. Captions (`caption`) are specified later.
+
+
+        The database transaction ends before the server waits, so a waiting claim holds no locks.
+      x-required-role: worker
+      security: [{ workerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_types, models]
+              properties:
+                job_types: { type: array, minItems: 1, items: { $ref: '#/components/schemas/WorkerJobType' } }
+                models:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    face: { $ref: '#/components/schemas/ModelRef' }
+                    embedding: { $ref: '#/components/schemas/ModelRef' }
+                limit: { type: integer, minimum: 1, maximum: 32, default: 1 }
+                wait_seconds: { type: integer, minimum: 0, maximum: 25, default: 25 }
+      responses:
+        '200':
+          description: Leased jobs, possibly none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs]
+                properties: { jobs: { type: array, items: { $ref: '#/components/schemas/WorkerJob' } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /worker/jobs/{id}/heartbeat:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: heartbeatJob
+      tags: [Worker]
+      summary: Extend a lease. Send one at least every third of lease_seconds, also for jobs waiting in the batch.
+      description: >-
+        409 `lease_lost` means the job belongs to somebody else now; stop and drop it. `progress`
+        is stored for `getJobSummary` and `listJobs` (`cluster_faces` sends faces read so far).
+      x-required-role: worker
+      security: [{ workerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [lease_token]
+              properties:
+                lease_token: { type: string, format: uuid }
+                progress: { $ref: '#/components/schemas/JobProgress' }
+      responses:
+        '200':
+          description: Extended.
+          content: { application/json: { schema: { type: object, required: [lease_expires_at], properties: { lease_expires_at: { type: string, format: date-time } } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /worker/jobs/{id}/complete:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: completeJob
+      tags: [Worker]
+      summary: Deliver results. Storing them and finishing the job is one transaction.
+      description: >-
+        Safe to repeat after a network error. Results that arrive after the lease was taken over get
+        409 `lease_lost` and are discarded. `result.model` must be the active model of its kind
+        (`face` for `detect_faces` and `cluster_faces`, `embedding` for `embed_image` and
+        `embed_text`); otherwise 409 `model_mismatch`, nothing is stored, and the worker gives the
+        job back (`failJob` with `release`) and stops offering that type. A `job_type` other than
+        the job's, an embedding that is not 512 or 768 finite numbers of length 1 (within 0.01),
+        a box outside the image, or a face ID listed twice in clusters is 422 `validation_failed`
+        and stores nothing.
+
+
+        What the server stores, and which jobs it queues in the same transaction, is in
+        docs/architecture.md, "AI worker": faces (matched in place, so names stay) and then
+        `suggest_people` for the photo; the photo embedding; the query embedding; the new groups.
+      x-required-role: worker
+      security: [{ workerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [lease_token, result]
+              properties:
+                lease_token: { type: string, format: uuid }
+                result: { $ref: '#/components/schemas/JobResult' }
+      responses:
+        '204': { description: Stored now or by an earlier identical call. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /worker/jobs/{id}/fail:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      operationId: failJob
+      tags: [Worker]
+      summary: Report a failure, or give a job back when shutting down.
+      description: >-
+        `retry` queues it again with a growing delay until its attempts run out; `give_up` fails it now;
+        `release` returns it at once without using an attempt. Messages must not contain photo content,
+        names or captions.
+      x-required-role: worker
+      security: [{ workerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [lease_token, action]
+              properties:
+                lease_token: { type: string, format: uuid }
+                action: { type: string, enum: [retry, give_up, release] }
+                code: { type: string, maxLength: 50 }
+                message: { type: string, maxLength: 2000 }
+      responses:
+        '204': { description: Recorded. }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /worker/assets/{id}/image:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      operationId: getWorkerImage
+      tags: [Worker]
+      summary: The unedited 1600-pixel WebP preview, upright. All models read this image.
+      description: >-
+        The stored `preview` variant, as is: WebP, EXIF orientation already applied (upright), sRGB,
+        metadata stripped, 1600 px on the long side, never enlarged (a smaller photo comes at its
+        own size), edits ignored. Its pixel size comes from the WebP header; face boxes are
+        fractions of it. Allowed only while this worker holds a running job with this `asset_id`;
+        otherwise 403. 404 `preview_not_ready` if the preview is gone (retry the job later), 404
+        `not_found` if the photo is gone (the job is gone too). Sent with `Cache-Control: no-store`.
+      x-required-role: worker
+      security: [{ workerToken: [] }]
+      responses:
+        '200': { description: The image., content: { image/webp: { schema: { type: string, contentMediaType: image/webp } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /worker/face-embeddings:
+    get:
+      operationId: getFaceEmbeddings
+      tags: [Worker]
+      summary: Embeddings of all faces without a decision, in ID order, for grouping.
+      description: >-
+        Binary, to spare the NAS: each record is 2,056 bytes, an int64 face ID and 512 float32 values,
+        all little-endian. An empty body means the end; a short page does not. Page with `after_id`
+        set to the last ID received. Faces are those with no decision (`none` or `suggested`), of
+        the active face model, on photos that are not hidden. Allowed only while this worker holds
+        a running cluster_faces job; otherwise 403.
+      x-required-role: worker
+      security: [{ workerToken: [] }]
+      parameters:
+        - { name: after_id, in: query, schema: { type: integer, format: int64, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 5000, default: 2000 } }
+      responses:
+        '200': { description: Records., content: { application/octet-stream: { schema: { type: string, contentMediaType: application/octet-stream } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Invalid' }
+
+components:
+  securitySchemes:
+    userSession:
+      type: http
+      scheme: bearer
+      description: Opaque session token from `login`. The server stores only its SHA-256.
+    workerToken:
+      type: http
+      scheme: bearer
+      description: Opaque token from `createWorker`. Valid only on `/worker/*`; session tokens are not.
+
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/Id' } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+    RevisionQuery: { name: revision, in: query, required: true, schema: { $ref: '#/components/schemas/Revision' } }
+
+  responses:
+    AssetDetail:
+      description: The photo.
+      content: { application/json: { schema: { $ref: '#/components/schemas/AssetDetail' } } }
+    JobAccepted:
+      description: Queued.
+      content: { application/json: { schema: { type: object, required: [job_id], properties: { job_id: { $ref: '#/components/schemas/Id' } } } } }
+    FileBatchAccepted:
+      description: Queued as a batch run by a job.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [job_id, batch_id]
+            properties:
+              job_id: { $ref: '#/components/schemas/Id' }
+              batch_id: { $ref: '#/components/schemas/Id' }
+    ChangeDone:
+      description: Done; `change_id` undoes it.
+      content: { application/json: { schema: { type: object, required: [change_id], properties: { change_id: { $ref: '#/components/schemas/Id' } } } } }
+    Unauthenticated:
+      description: '`unauthenticated` (no valid token) or, on login and password change, `invalid_credentials`.'
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: '`forbidden`: your role or ownership does not allow this.'
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: '`not_found`, or a more exact code named in the operation.'
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Conflict:
+      description: '`revision_conflict`, or another code named in the operation.'
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Invalid:
+      description: '`validation_failed`, or a more exact code named in the operation.'
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    TooLarge:
+      description: '`payload_too_large`: the request body is over the limit (see Request size).'
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    TooMany:
+      description: '`account_locked`. Retry-After gives the seconds to wait.'
+      headers: { Retry-After: { schema: { type: integer } } }
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  schemas:
+    # ---- Basics
+    Id: { type: integer, format: int64, minimum: 1 }
+    Revision: { type: integer, minimum: 1 }
+    Language:
+      type: string
+      enum: [en, he]
+      description: >-
+        Language of a description. People may write in either. AI descriptions are English only for
+        now; `he` for AI is kept for later.
+    Visibility: { type: string, enum: [private, shared], default: private, description: Of a saved view. Sets have no visibility. }
+    Decision: { type: string, enum: [confirm, reject] }
+    Provider: { type: string, enum: [local, gemini], default: local }
+    NewPassword: { type: string, minLength: 10, maxLength: 200 }
+    Latitude: { type: number, minimum: -90, maximum: 90 }
+    Longitude: { type: number, minimum: -180, maximum: 180 }
+    LocalDateTime:
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$'
+      description: Wall-clock time without a zone. Parts finer than the precision are zero (January, day 1, 00:00).
+      examples: ['2014-07-19T00:00:00']
+    DatePrecision: { type: string, enum: [year, month, day, minute, second] }
+    FileName:
+      type: string
+      minLength: 1
+      maxLength: 255
+      pattern: '^[^/\\:*?"<>|\u0000-\u001f]*[^/\\:*?"<>|\u0000-\u001f. ]$'
+      description: One name, not a path. At most 255 UTF-8 bytes. Also excludes what Windows cannot store.
+    BBox:
+      type: array
+      description: '[west, south, east, north] in degrees. West greater than east crosses the date line.'
+      prefixItems:
+        - { $ref: '#/components/schemas/Longitude' }
+        - { $ref: '#/components/schemas/Latitude' }
+        - { $ref: '#/components/schemas/Longitude' }
+        - { $ref: '#/components/schemas/Latitude' }
+      minItems: 4
+      maxItems: 4
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - validation_failed
+            - invalid_cursor
+            - selection_too_large
+            - unauthenticated
+            - invalid_credentials
+            - account_locked
+            - forbidden
+            - not_found
+            - preview_not_ready
+            - image_unreadable
+            - file_missing
+            - revision_conflict
+            - conflict
+            - already_exists
+            - already_running
+            - already_closed
+            - nothing_to_undo
+            - person_merged
+            - person_in_use
+            - model_mismatch
+            - library_read_only
+            - library_unavailable
+            - local_file
+            - output_unavailable
+            - gemini_disabled
+            - lease_lost
+            - payload_too_large
+            - internal_error
+            - unavailable
+        message: { type: string, description: English text for developers; clients translate by code. }
+        details: { type: object, description: 'For example current_revision, or fields with their problems.' }
+
+    # ---- Accounts
+    User:
+      type: object
+      required: [id, username, display_name, role, is_active]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        username: { type: string }
+        display_name: { type: string }
+        role: { type: string, enum: [admin, member] }
+        is_active: { type: boolean }
+
+    # ---- Assets
+    AssetSort:
+      type: string
+      enum: [taken_desc, taken_asc, added_desc, name_asc, set_order]
+      default: taken_desc
+      description: Ties are broken by ID; undated photos come last. set_order needs the set_id filter and cannot be saved in a view.
+    AssetFilter:
+      type: object
+      additionalProperties: false
+      description: >-
+        All given conditions must hold. An empty filter means the whole library. `undated`,
+        `favourite` and `unreadable` are conditions only when true; false means the same as leaving
+        them out. `has_location` works both ways. `missing` is different: false, the default, leaves
+        out photos whose files are all gone.
+      properties:
+        taken_from: { type: string, format: date }
+        taken_to: { type: string, format: date, description: Inclusive. }
+        undated: { type: boolean, description: 'True: only photos without a date. False: no condition.' }
+        folder_id: { $ref: '#/components/schemas/Id', description: 'Photos with a file in this folder, in either root (see Two roots).' }
+        include_subfolders: { type: boolean, default: true }
+        set_id: { $ref: '#/components/schemas/Id' }
+        tag_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: Has all of these tags (rejected ones do not count). }
+        person_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: Shows all of these people. }
+        include_suggested_people: { type: boolean, default: false, description: Also accept names that nobody has confirmed. }
+        place_id: { $ref: '#/components/schemas/Id', description: This place or any place inside it. }
+        bbox: { $ref: '#/components/schemas/BBox' }
+        has_location: { type: boolean, description: 'True: only photos with a location. False: only photos without one.' }
+        favourite: { type: boolean, description: 'True: only my favourites. False: no condition.' }
+        min_rating: { type: integer, minimum: 1, maximum: 5, description: My rating. }
+        camera_model:
+          type: string
+          maxLength: 100
+          description: >-
+            The whole model name, ignoring case only (`canon eos 80d` finds `Canon EOS 80D`); not a
+            part of it. Take the value from `AssetDetail.camera.model`.
+        unreadable:
+          type: boolean
+          description: >-
+            True: only photos with a `read_error`, whose image cannot be decoded. False: no condition.
+            To try them again after a server update, call reprocessAssets for make_previews with this
+            filter.
+        versions:
+          type: string
+          enum: [latest, all]
+          default: latest
+          description: >-
+            `latest`: hidden files and photos (see Hidden originals) are left out; every other
+            condition, including `folder_id` and `missing`, looks only at the visible files.
+            `all`: every file counts. Admin only (403 `forbidden` for members), for checking the
+            import; a saved view cannot store it (422).
+        missing: { type: boolean, default: false, description: True for only photos whose files are all gone. Otherwise these are left out. }
+    AssetSelection:
+      description: Photos by ID, or every photo that matches a filter (at least one condition).
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [asset_ids]
+          properties: { asset_ids: { type: array, minItems: 1, maxItems: 1000, items: { $ref: '#/components/schemas/Id' } } }
+        - type: object
+          additionalProperties: false
+          required: [filter]
+          properties: { filter: { $ref: '#/components/schemas/AssetFilter' } }
+    AssetSummary:
+      type: object
+      required: [id, asset_type, width, height, taken_at, taken_precision, edit_version, previews_ready, read_error, is_favourite, rating]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        asset_type: { type: string, description: 'Now always "image". Clients must tolerate new values.' }
+        width: { type: [integer, 'null'], description: 'As displayed, before edits.' }
+        height: { type: [integer, 'null'] }
+        taken_at: { type: [string, 'null'], description: LocalDateTime. }
+        taken_precision: { type: [string, 'null'], description: DatePrecision. }
+        edit_version: { type: integer, description: 0 if not edited. Use it in image URLs. }
+        previews_ready: { type: boolean }
+        read_error:
+          type: [string, 'null']
+          enum: [corrupt_image, image_too_large, null]
+          description: >-
+            Not null if no previews can be made: the file is damaged or not an image it claims to be
+            (`corrupt_image`), or has more pixels than the server decodes (`image_too_large`). Show a
+            placeholder instead of waiting for previews.
+        is_favourite: { type: boolean }
+        rating: { type: [integer, 'null'] }
+    AssetPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AssetSummary' } }
+        next_cursor: { type: [string, 'null'] }
+    AssetDetail:
+      allOf:
+        - { $ref: '#/components/schemas/AssetSummary' }
+        - type: object
+          required: [revision, content_hash, byte_size, mime_type, camera, taken_source, location, location_suggestions, files, tags, faces, descriptions, relations, set_ids]
+          properties:
+            revision: { $ref: '#/components/schemas/Revision', description: For date and location changes. }
+            content_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+            byte_size: { type: integer, format: int64 }
+            mime_type: { type: string }
+            camera:
+              type: object
+              properties:
+                make: { type: [string, 'null'] }
+                model: { type: [string, 'null'] }
+                lens: { type: [string, 'null'] }
+                iso: { type: [integer, 'null'] }
+                f_number: { type: [number, 'null'] }
+                exposure_seconds: { type: [number, 'null'] }
+                focal_length_mm: { type: [number, 'null'] }
+            taken_source: { type: [string, 'null'], enum: [exif, xmp, file_name, folder, human, null] }
+            location:
+              description: Null if unknown.
+              oneOf:
+                - { type: 'null' }
+                - type: object
+                  required: [lat, lon, is_approximate, source, place]
+                  properties:
+                    lat: { $ref: '#/components/schemas/Latitude' }
+                    lon: { $ref: '#/components/schemas/Longitude' }
+                    is_approximate: { type: boolean, description: True if only the place is known. }
+                    source: { type: string, enum: [exif_gps, xmp, nearby_photos, folder_name, human] }
+                    place: { oneOf: [{ $ref: '#/components/schemas/Place' }, { type: 'null' }] }
+            location_suggestions: { type: array, items: { $ref: '#/components/schemas/LocationSuggestion' } }
+            files: { type: array, items: { $ref: '#/components/schemas/AssetFile' } }
+            tags: { type: array, items: { $ref: '#/components/schemas/AssetTag' }, description: Without rejected ones. }
+            faces: { type: array, items: { $ref: '#/components/schemas/Face' } }
+            descriptions: { type: array, items: { $ref: '#/components/schemas/Description' }, description: The family's first; without rejected ones. }
+            relations:
+              type: object
+              description: Derived means made from a photo that still exists. Replaced means an outside program overwrote the file.
+              required: [derived_from_id, derivation_kind, derived_ids, replaces_id, replaced_by_ids]
+              properties:
+                derived_from_id: { type: [integer, 'null'], format: int64 }
+                derivation_kind:
+                  type: [string, 'null']
+                  enum: [earlier_edit, external_edit, generative, null]
+                  description: >-
+                    `earlier_edit`: an earlier edit whose original is kept as a hidden `[Originals]`
+                    copy. `external_edit` and `generative`: made with `createDerivedAsset`. Clients
+                    show every kind with a generic label such as "Edited from", never the enum value.
+                derived_ids: { type: array, items: { $ref: '#/components/schemas/Id' } }
+                replaces_id: { type: [integer, 'null'], format: int64 }
+                replaced_by_ids: { type: array, items: { $ref: '#/components/schemas/Id' } }
+            set_ids: { type: array, items: { $ref: '#/components/schemas/Id' }, description: Sets that contain this photo. }
+    AssetFile:
+      type: object
+      required: [id, root, folder_id, file_name, relative_path, status, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        root:
+          type: string
+          enum: [library, local]
+          description: >-
+            `library`: in the NAS photo library. `local`: created by the app and stored on the
+            server's own disk, not on the NAS; during this stage label it "Saved on this PC". A local
+            file is never hidden and is never moved by `moveFiles`. See Two roots.
+        folder_id: { $ref: '#/components/schemas/Id', description: 'For a local file, the library folder it mirrors.' }
+        file_name: { type: string }
+        relative_path: { type: string, description: 'For display only. The same form in both roots.' }
+        status: { type: string, enum: [present, missing] }
+        revision: { $ref: '#/components/schemas/Revision' }
+    MyAssetState:
+      type: object
+      additionalProperties: false
+      required: [rating, is_favourite]
+      properties:
+        rating: { type: [integer, 'null'], minimum: 1, maximum: 5 }
+        is_favourite: { type: boolean }
+    Description:
+      type: object
+      required: [id, source, language, body, status, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        source: { type: string, enum: [ai, human] }
+        model: { oneOf: [{ $ref: '#/components/schemas/ModelRef' }, { type: 'null' }] }
+        language: { $ref: '#/components/schemas/Language' }
+        body: { type: string }
+        status: { type: string, enum: [auto, confirmed, rejected] }
+        decided_by: { type: [integer, 'null'], format: int64 }
+        revision: { $ref: '#/components/schemas/Revision' }
+    BulkResult:
+      type: object
+      description: From undoChange, `matched` counts the rows the edit changed, `changed` those put back and `skipped` those changed since.
+      required: [matched, changed, skipped]
+      properties:
+        matched: { type: integer }
+        changed: { type: integer, description: 'In a dry run, how many would change.' }
+        skipped: { type: integer, description: 'Already done, or protected by a decision or GPS.' }
+        change_id:
+          type: [integer, 'null']
+          format: int64
+          description: >-
+            For undoChange. Returned by bulkSetTags, bulkSetLocation and changeSetItems; null in a
+            dry run, when nothing changed, and from undoChange.
+
+    # ---- Files
+    Folder:
+      type: object
+      description: >-
+        Counts include only present, visible files: missing files and everything in hidden folders
+        are left out. The totals count files, so a photo with two copies counts twice, as two files,
+        like a file manager would; `asset_count` counts photos. Local files (see Two roots) count
+        in `asset_count`, because they are shown in this folder, and in the `total_local_*` fields;
+        `total_file_count` and `total_bytes` count library files only, so they match the NAS.
+      required: [id, parent_id, name, relative_path, folder_count, asset_count, total_file_count, total_bytes, total_local_file_count, total_local_bytes]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        parent_id: { type: [integer, 'null'], format: int64 }
+        name: { type: string }
+        relative_path: { type: string, description: For display only. }
+        folder_count: { type: integer, description: Visible direct subfolders. }
+        asset_count: { type: integer, description: 'Photos with a file directly in this folder, in either root, each once.' }
+        total_file_count: { type: integer, description: Library files in this folder and all visible folders below it. }
+        total_bytes: { type: integer, format: int64, description: 'The size of those files on the NAS, in bytes.' }
+        total_local_file_count: { type: integer, description: 'Local files ("Saved on this PC") in this folder and all visible folders below it.' }
+        total_local_bytes: { type: integer, format: int64, description: 'The size of those local files, in bytes.' }
+    FileOperation:
+      type: object
+      required: [id, operation, status, batch_id, undoes_id, source_root, dest_root, dest_path, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        operation:
+          type: string
+          enum: [move_file, create_file, create_folder, delete_folder]
+          description: '`delete_folder` only undoes a `create_folder`; `dest_path` is the folder removed.'
+        status: { type: string, enum: [pending, done, failed] }
+        batch_id: { type: [integer, 'null'], format: int64, description: Null only for create_file (derived photos are never undone). }
+        undoes_id: { type: [integer, 'null'], format: int64, description: The operation this one reverses. }
+        file_id: { type: [integer, 'null'], format: int64 }
+        source_path: { type: [string, 'null'] }
+        source_root: { type: [string, 'null'], enum: [library, local, null], description: 'Null when there is no source_path.' }
+        dest_path: { type: string }
+        dest_root:
+          type: string
+          enum: [library, local]
+          description: >-
+            `local` only for `create_file` of a derived file while the NAS is read-only. Moves and
+            folder operations are in the library.
+        error_code:
+          type: [string, 'null']
+          enum: [destination_exists, source_missing, source_changed, io_error, folder_not_empty, folder_missing, null]
+          description: >-
+            Set when `status` is failed. `destination_exists`: something already has that name and
+            was left alone. `source_missing`: the file is no longer where the library had it; the next
+            scan finds it. `source_changed`: the file or its record changed after the request was
+            checked (for an undo: it was moved or changed since); read it again and retry.
+            `io_error`: the NAS refused or the operation failed. `folder_not_empty`: the folder to
+            remove holds something, on the NAS or in the library. `folder_missing`: the folder to move
+            back into no longer exists. Nothing was changed in each case.
+        requested_by: { $ref: '#/components/schemas/Id' }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+    FileBatch:
+      type: object
+      required: [id, action, undoes_id, job_id, requested_by, created_at, counts, undoable]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        action:
+          type: string
+          enum: [move, create_folder, undo]
+          description: '`move` also covers renames. An `undo` of an `undo` batch is a redo.'
+        undoes_id: { type: [integer, 'null'], format: int64 }
+        job_id: { type: [integer, 'null'], format: int64, description: 'Null for create_folder, and once the job is cleaned up.' }
+        requested_by: { $ref: '#/components/schemas/Id' }
+        created_at: { type: string, format: date-time }
+        counts:
+          type: object
+          required: [files, folders, pending, done, failed, undone]
+          properties:
+            files: { type: integer, description: File operations in the batch. }
+            folders: { type: integer, description: Folder operations in the batch. }
+            pending: { type: integer }
+            done: { type: integer }
+            failed: { type: integer }
+            undone: { type: integer, description: Done operations that a done operation of a later batch reversed. }
+        undoable:
+          type: boolean
+          description: Some done operation is not undone yet, and neither this batch nor an undo of it is queued or running.
+
+    # ---- Tags, sets, views
+    TagKind:
+      type: string
+      enum: [general, object, scene, season, time_of_day, event]
+      default: general
+      description: >-
+        `season` and `time_of_day` come from the date, and `event` from folder names, by rule (see
+        docs/architecture.md); `object` and `scene` from the AI. People may use every kind.
+    Tag:
+      type: object
+      required: [id, name, kind, asset_count, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        kind: { $ref: '#/components/schemas/TagKind' }
+        asset_count: { type: integer }
+        revision: { $ref: '#/components/schemas/Revision' }
+    AssetTag:
+      type: object
+      required: [tag_id, name, kind, source, status]
+      properties:
+        tag_id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        kind: { $ref: '#/components/schemas/TagKind' }
+        source:
+          type: string
+          enum: [rule, metadata, ai, human]
+          description: >-
+            Who first added it. A `rule` tag with status `auto` follows the photo's date and folder and
+            may disappear when they change; once confirmed or rejected it stays.
+        status: { type: string, enum: [auto, confirmed, rejected] }
+        confidence: { type: [number, 'null'] }
+        decided_by: { type: [integer, 'null'], format: int64 }
+    Set:
+      type: object
+      description: Every set is shared. `owner_id` is who created it; it gives no extra rights.
+      required: [id, owner_id, name, description, cover_asset_id, asset_count, updated_at, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        owner_id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        description: { type: string }
+        cover_asset_id: { type: [integer, 'null'], format: int64 }
+        asset_count: { type: integer }
+        updated_at: { type: string, format: date-time }
+        revision: { $ref: '#/components/schemas/Revision' }
+    SavedView:
+      type: object
+      required: [id, owner_id, name, visibility, filter, sort, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        owner_id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        visibility: { $ref: '#/components/schemas/Visibility' }
+        filter: { $ref: '#/components/schemas/AssetFilter' }
+        sort: { $ref: '#/components/schemas/AssetSort' }
+        revision: { $ref: '#/components/schemas/Revision' }
+
+    # ---- People
+    Person:
+      type: object
+      required: [id, name, cover_face_id, confirmed_count, suggested_count, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        cover_face_id: { type: [integer, 'null'], format: int64, description: 'The chosen cover face, or else the confirmed face with the highest detection score; null without confirmed faces.' }
+        confirmed_count: { type: integer, description: Confirmed faces. }
+        suggested_count: { type: integer, description: Faces waiting for confirmation. }
+        revision: { $ref: '#/components/schemas/Revision' }
+    PersonStatus: { type: string, enum: [none, suggested, confirmed, ignored, not_a_face] }
+    Box:
+      type: object
+      additionalProperties: false
+      required: [x, y, w, h]
+      description: Fractions (0 to 1) of the upright, unedited image.
+      properties:
+        x: { type: number, minimum: 0, maximum: 1 }
+        y: { type: number, minimum: 0, maximum: 1 }
+        w: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        h: { type: number, exclusiveMinimum: 0, maximum: 1 }
+    Face:
+      type: object
+      required: [id, asset_id, box, person_id, person_status, match_score, cluster_id, decided_by, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        asset_id: { $ref: '#/components/schemas/Id' }
+        box: { $ref: '#/components/schemas/Box' }
+        person_id: { type: [integer, 'null'], format: int64 }
+        person_name: { type: [string, 'null'] }
+        person_status: { $ref: '#/components/schemas/PersonStatus' }
+        match_score: { type: [number, 'null'] }
+        cluster_id: { type: [integer, 'null'], format: int64 }
+        decided_by: { type: [integer, 'null'], format: int64 }
+        revision: { $ref: '#/components/schemas/Revision' }
+
+    # ---- Places
+    Place:
+      type: object
+      required: [id, kind, name, name_he, context, lat, lon, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        kind: { type: string, enum: [country, region, city, custom] }
+        name: { type: string }
+        name_he: { type: [string, 'null'] }
+        context: { type: string, description: 'Names of the places around it, for example "Haifa District, Israel".' }
+        lat: { $ref: '#/components/schemas/Latitude' }
+        lon: { $ref: '#/components/schemas/Longitude' }
+        revision: { $ref: '#/components/schemas/Revision' }
+    LocationInput:
+      description: >-
+        `place`: somewhere in that place. `point`: an exact position; the server finds the nearest place.
+        `unknown`: the known position is wrong and nothing better is known.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, place_id]
+          properties: { type: { const: place }, place_id: { $ref: '#/components/schemas/Id' } }
+        - type: object
+          additionalProperties: false
+          required: [type, lat, lon]
+          properties: { type: { const: point }, lat: { $ref: '#/components/schemas/Latitude' }, lon: { $ref: '#/components/schemas/Longitude' } }
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties: { type: { const: unknown } }
+    LocationSuggestion:
+      type: object
+      required: [id, asset_id, place, source, confidence, evidence_asset_ids]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        asset_id: { $ref: '#/components/schemas/Id' }
+        taken_at: { type: [string, 'null'], description: LocalDateTime. }
+        place: { $ref: '#/components/schemas/Place' }
+        source: { type: string, enum: [nearby_photos, folder_name] }
+        confidence: { type: [number, 'null'] }
+        evidence_asset_ids:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/Id' }
+          description: Photos that support the suggestion, strongest first. May be empty, for example for `folder_name`.
+
+    # ---- Questions and facts
+    Question:
+      type: object
+      required: [id, origin, kind, asset_id, face_id, question, status, answer, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        origin: { type: string, enum: [ai, user], description: Who asked. }
+        kind: { type: string, enum: [person, place, date, open] }
+        asset_id: { $ref: '#/components/schemas/Id' }
+        face_id: { type: [integer, 'null'], format: int64 }
+        question: { type: string }
+        status: { type: string, enum: [open, answered, dismissed] }
+        answer: { type: [string, 'null'], description: Readable form of the answer. }
+        asked_by: { type: [integer, 'null'], format: int64 }
+        answered_by: { type: [integer, 'null'], format: int64 }
+        answer_model: { oneOf: [{ $ref: '#/components/schemas/ModelRef' }, { type: 'null' }] }
+        created_at: { type: string, format: date-time }
+    Fact:
+      type: object
+      required: [id, statement, person_id, place_id, asset_id, confirmed_by, updated_at, revision]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        statement: { type: string }
+        person_id: { type: [integer, 'null'], format: int64 }
+        place_id: { type: [integer, 'null'], format: int64 }
+        asset_id: { type: [integer, 'null'], format: int64 }
+        confirmed_by: { $ref: '#/components/schemas/Id' }
+        updated_at: { type: string, format: date-time }
+        revision: { $ref: '#/components/schemas/Revision' }
+
+    # ---- Editing
+    Adjustment: { type: number, minimum: -100, maximum: 100, default: 0 }
+    EditOperations:
+      type: array
+      maxItems: 50
+      description: Applied in order, to the upright image.
+      items:
+        oneOf:
+          - type: object
+            additionalProperties: false
+            required: [op, degrees]
+            properties: { op: { const: rotate }, degrees: { type: integer, enum: [90, 180, 270], description: Clockwise. } }
+          - type: object
+            additionalProperties: false
+            required: [op, axis]
+            properties: { op: { const: flip }, axis: { type: string, enum: [horizontal, vertical] } }
+          - type: object
+            additionalProperties: false
+            required: [op, degrees]
+            description: Turns clockwise around the centre, then cuts to the largest upright rectangle of the same shape.
+            properties: { op: { const: straighten }, degrees: { type: number, minimum: -45, maximum: 45 } }
+          - type: object
+            additionalProperties: false
+            required: [op, box]
+            properties: { op: { const: crop }, box: { $ref: '#/components/schemas/Box', description: Fractions of the image as the earlier operations left it. } }
+          - type: object
+            additionalProperties: false
+            required: [op]
+            properties:
+              op: { const: light }
+              exposure: { type: number, minimum: -5, maximum: 5, default: 0, description: Stops. }
+              contrast: { $ref: '#/components/schemas/Adjustment' }
+              bands:
+                type: array
+                minItems: 9
+                maxItems: 9
+                description: Light EQ. Brightness change for nine tone ranges, darkest first.
+                items: { $ref: '#/components/schemas/Adjustment' }
+          - type: object
+            additionalProperties: false
+            required: [op]
+            properties:
+              op: { const: color }
+              temperature: { $ref: '#/components/schemas/Adjustment' }
+              tint: { $ref: '#/components/schemas/Adjustment' }
+              saturation: { $ref: '#/components/schemas/Adjustment' }
+              vibrance: { $ref: '#/components/schemas/Adjustment' }
+    EditVersion:
+      type: object
+      required: [version, operations, created_by, created_at]
+      properties:
+        version: { type: integer, minimum: 1 }
+        operations: { $ref: '#/components/schemas/EditOperations' }
+        created_by: { $ref: '#/components/schemas/Id' }
+        created_at: { type: string, format: date-time }
+
+    # ---- System
+    Status:
+      type: object
+      required: [worker_online, worker_last_seen_at, library_available, library_writable, map_available, gemini_enabled, open_questions]
+      properties:
+        worker_online: { type: boolean, description: 'False: new faces, captions, answers and meaning-based search wait.' }
+        worker_last_seen_at: { type: [string, 'null'], format: date-time }
+        library_available: { type: boolean, description: 'False: the NAS photo library cannot be read; previews, the screen cache and local files still work.' }
+        library_writable:
+          type: boolean
+          description: >-
+            False (now, until NAS writes are approved): the NAS is a read-only file source. Photos
+            are read from it, but the app writes nothing to it: moves, renames and new folders are
+            switched off (409 `library_read_only`), and derived files and `.xmp` sidecars are saved
+            on the server's own disk instead (local output mode; files with `root: local`, "Saved
+            on this PC"). Viewing, tagging, editing and everything else work as usual. True: the app
+            may write to the NAS; moves are on, and new derived files and sidecars go beside the
+            photos on the NAS.
+        map_available: { type: boolean, description: 'True while the map file <data_dir>/map.pmtiles exists.' }
+        gemini_enabled: { type: boolean }
+        open_questions: { type: integer, description: Questions from the app waiting for an answer. }
+    Settings:
+      type: object
+      required: [gemini_enabled, revision]
+      properties:
+        gemini_enabled: { type: boolean }
+        updated_by: { type: [integer, 'null'], format: int64 }
+        updated_at: { type: string, format: date-time }
+        revision: { $ref: '#/components/schemas/Revision' }
+    Scan:
+      type: object
+      required: [id, status, folder_id, files_seen, files_added, files_changed, files_moved, files_missing, files_failed, started_at, finished_at]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        status: { type: string, enum: [running, completed, failed, cancelled] }
+        folder_id: { type: [integer, 'null'], format: int64 }
+        files_seen: { type: integer }
+        files_added: { type: integer }
+        files_changed: { type: integer }
+        files_moved: { type: integer }
+        files_missing: { type: integer }
+        files_failed: { type: integer }
+        error: { type: [string, 'null'], description: 'For example library_unavailable or too_many_missing.' }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+    JobType:
+      type: string
+      enum: [move_files, undo_file_batch, extract_metadata, make_previews, derive_tags, write_xmp, suggest_people, suggest_places, scan_library, embed_text, answer_question, detect_faces, embed_image, cluster_faces, describe_image]
+    JobStatus: { type: string, enum: [queued, running, done, failed, cancelled] }
+    Job:
+      type: object
+      required: [id, job_type, status, attempts, max_attempts, created_at]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        job_type: { $ref: '#/components/schemas/JobType' }
+        status: { $ref: '#/components/schemas/JobStatus' }
+        asset_id: { type: [integer, 'null'], format: int64 }
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        progress: { oneOf: [{ $ref: '#/components/schemas/JobProgress' }, { type: 'null' }] }
+        error_code: { type: [string, 'null'] }
+        error_message: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+    JobProgress:
+      type: object
+      required: [done, total]
+      properties:
+        done: { type: integer }
+        total: { type: integer }
+        failed: { type: integer }
+    WorkerInfo:
+      type: object
+      required: [id, name, job_types, last_seen_at, revoked_at]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        job_types: { type: array, items: { $ref: '#/components/schemas/WorkerJobType' } }
+        last_seen_at: { type: [string, 'null'], format: date-time }
+        revoked_at: { type: [string, 'null'], format: date-time }
+
+    # ---- Worker protocol
+    WorkerJobType: { type: string, enum: [embed_text, answer_question, detect_faces, embed_image, cluster_faces, describe_image] }
+    ModelRef:
+      type: object
+      additionalProperties: false
+      required: [provider, name, version]
+      description: >-
+        Names one `ai_models` row. Compared exactly. Phase 4 uses `local` / `buffalo_l` /
+        `fp32-det640-1` (faces) and `local` / `siglip2-base-patch16-224` / `fp32-1` (search); the
+        recipe each version stands for is in docs/architecture.md, "AI worker".
+      properties:
+        provider: { $ref: '#/components/schemas/Provider' }
+        name: { type: string, minLength: 1, maxLength: 100, examples: [buffalo_l, siglip2-base-patch16-224] }
+        version: { type: string, minLength: 1, maxLength: 100, description: 'Weights, precision, preprocessing and prompt revision, for example "fp32-1". Change it whenever results could differ.' }
+    WorkerJob:
+      type: object
+      required: [id, lease_token, lease_expires_at, lease_seconds, attempt, input]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        lease_token: { type: string, format: uuid }
+        lease_expires_at: { type: string, format: date-time }
+        lease_seconds: { type: integer }
+        attempt: { type: integer, minimum: 1 }
+        input:
+          oneOf:
+            - type: object
+              required: [job_type, asset_id]
+              description: Read the image with `getWorkerImage`.
+              properties: { job_type: { type: string, enum: [detect_faces, embed_image] }, asset_id: { $ref: '#/components/schemas/Id' } }
+            - type: object
+              required: [job_type, asset_id, provider, languages, context]
+              properties:
+                job_type: { const: describe_image }
+                asset_id: { $ref: '#/components/schemas/Id' }
+                provider: { $ref: '#/components/schemas/Provider' }
+                languages:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/Language' }
+                  description: Languages to write descriptions in. Now always `["en"]`.
+                context: { $ref: '#/components/schemas/WorkerContext' }
+            - type: object
+              required: [job_type, asset_id, question_id, question, context]
+              description: Always answered by a local model.
+              properties:
+                job_type: { const: answer_question }
+                asset_id: { $ref: '#/components/schemas/Id' }
+                question_id: { $ref: '#/components/schemas/Id' }
+                question: { type: string }
+                context: { $ref: '#/components/schemas/WorkerContext' }
+            - type: object
+              required: [job_type, text]
+              properties:
+                job_type: { const: embed_text }
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 500
+                  description: >-
+                    The search key, `mm_search_key(query)`: NFKC, lower case, Hebrew points removed,
+                    trimmed. Embed exactly this text with the recipe of the model version; the result
+                    is stored under this key.
+            - type: object
+              required: [job_type, face_count]
+              properties:
+                job_type: { const: cluster_faces }
+                face_count: { type: integer, minimum: 0, description: 'Faces `getFaceEmbeddings` would return at the time of the claim; for progress only.' }
+    WorkerContext:
+      type: object
+      description: >-
+        What people have confirmed about the photo. The server leaves every list empty and every value
+        null when the provider is gemini; the worker must also never add any of this to a Gemini request.
+      required: [people, place, taken_at, facts]
+      properties:
+        people: { type: array, items: { type: string } }
+        place: { type: [string, 'null'] }
+        taken_at: { type: [string, 'null'] }
+        facts: { type: array, maxItems: 20, items: { type: string } }
+    JobResult:
+      description: Its job_type must match the job.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [job_type, model, faces]
+          properties:
+            job_type: { const: detect_faces }
+            model: { $ref: '#/components/schemas/ModelRef' }
+            faces:
+              type: array
+              maxItems: 300
+              items:
+                type: object
+                additionalProperties: false
+                required: [box, detection_score, embedding]
+                properties:
+                  box: { $ref: '#/components/schemas/Box', description: 'Fractions of the image from getWorkerImage, clamped by the worker so that x + w and y + h are at most 1.' }
+                  detection_score: { type: number, minimum: 0, maximum: 1 }
+                  embedding: { type: array, minItems: 512, maxItems: 512, items: { type: number }, description: 'The recognition embedding as float32 values written as JSON numbers, unit length (L2).' }
+              description: >-
+                Every face the recipe keeps, highest detection score first; empty when there are
+                none (that is a result too: the photo's undecided faces without a rejection are removed).
+        - type: object
+          additionalProperties: false
+          required: [job_type, model, embedding]
+          properties:
+            job_type: { type: string, enum: [embed_image, embed_text] }
+            model: { $ref: '#/components/schemas/ModelRef', description: The same for images and text; they must share one vector space. }
+            embedding: { type: array, minItems: 768, maxItems: 768, items: { type: number }, description: 'float32 values written as JSON numbers, unit length (L2).' }
+        - type: object
+          additionalProperties: false
+          required: [job_type, model, descriptions, tags]
+          properties:
+            job_type: { const: describe_image }
+            model: { $ref: '#/components/schemas/ModelRef' }
+            descriptions:
+              type: array
+              description: At most one per language the job asked for; any other language is 422 `validation_failed`.
+              items:
+                type: object
+                additionalProperties: false
+                required: [language, body]
+                properties: { language: { $ref: '#/components/schemas/Language' }, body: { type: string, minLength: 1, maxLength: 5000 } }
+            tags:
+              type: array
+              maxItems: 50
+              items:
+                type: object
+                additionalProperties: false
+                required: [name, kind]
+                properties:
+                  name: { type: string, minLength: 1, maxLength: 100 }
+                  kind: { type: string, enum: [object, scene, event] }
+                  confidence: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        - type: object
+          additionalProperties: false
+          required: [job_type, model, answer]
+          properties:
+            job_type: { const: answer_question }
+            model: { $ref: '#/components/schemas/ModelRef' }
+            answer: { type: string, minLength: 1, maxLength: 5000 }
+        - type: object
+          additionalProperties: false
+          required: [job_type, model, clusters]
+          properties:
+            job_type: { const: cluster_faces }
+            model: { $ref: '#/components/schemas/ModelRef', description: The face model whose embeddings were grouped. }
+            clusters:
+              type: array
+              maxItems: 100000
+              description: >-
+                Groups of two or more, each face in at most one group, faces that belong to no group
+                left out. Faces decided, deleted or moved to another model in the meantime are
+                ignored, and a group left with fewer than two is dropped. Replaces every earlier group.
+              items: { type: array, minItems: 2, maxItems: 100000, items: { $ref: '#/components/schemas/Id' } }
+
+    # ---- WebSocket messages (docs/events.md)
+    EventAuth:
+      type: object
+      additionalProperties: false
+      required: [type, token]
+      properties: { type: { const: auth }, token: { type: string } }
+    Event:
+      type: object
+      required: [type, at, data]
+      properties:
+        type: { type: string }
+        at: { type: string, format: date-time }
+        data: { type: object }
+      oneOf:
+        - { properties: { type: { const: ready }, data: { $ref: '#/components/schemas/Status' } } }
+        - { properties: { type: { const: resync }, data: { $ref: '#/components/schemas/ResyncEvent' } } }
+        - { properties: { type: { const: asset.changed }, data: { $ref: '#/components/schemas/AssetChangedEvent' } } }
+        - { properties: { type: { const: set.changed }, data: { $ref: '#/components/schemas/SetChangedEvent' } } }
+        - { properties: { type: { const: person.changed }, data: { $ref: '#/components/schemas/PersonChangedEvent' } } }
+        - { properties: { type: { const: face_clusters.changed }, data: { $ref: '#/components/schemas/FaceClustersChangedEvent' } } }
+        - { properties: { type: { const: question.changed }, data: { $ref: '#/components/schemas/Question' } } }
+        - { properties: { type: { const: job.changed }, data: { $ref: '#/components/schemas/Job' } } }
+        - { properties: { type: { const: scan.changed }, data: { $ref: '#/components/schemas/Scan' } } }
+        - { properties: { type: { const: status.changed }, data: { $ref: '#/components/schemas/Status' } } }
+    ResyncEvent:
+      type: object
+      required: [reason]
+      properties: { reason: { type: string, enum: [bulk_change, scan, merge, events_lost] } }
+    AssetChangedEvent:
+      type: object
+      required: [asset_ids, aspects]
+      properties:
+        asset_ids: { type: array, minItems: 1, maxItems: 200, items: { $ref: '#/components/schemas/Id' } }
+        aspects:
+          type: array
+          minItems: 1
+          items: { type: string, enum: [date, location, tags, faces, description, edits, files, previews, metadata] }
+    SetChangedEvent:
+      type: object
+      required: [set_id, change]
+      properties:
+        set_id: { $ref: '#/components/schemas/Id' }
+        change: { type: string, enum: [details, items, deleted, restored], description: '`restored`: a deletion was undone.' }
+    PersonChangedEvent:
+      type: object
+      required: [person_id, merged_into_id]
+      properties:
+        person_id: { $ref: '#/components/schemas/Id' }
+        merged_into_id: { type: [integer, 'null'], format: int64 }
+        deleted: { type: boolean, default: false, description: 'True: removed with deletePerson; drop it.' }
+    FaceClustersChangedEvent:
+      type: object
+      required: [cluster_count]
+      description: All groups were replaced; earlier cluster IDs are gone. Fetch listFaceClusters again.
+      properties:
+        cluster_count: { type: integer, minimum: 0 }

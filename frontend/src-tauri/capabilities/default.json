@@ -1,0 +1,27 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The app's windows may call only its own network, credential and screensaver commands.",
+  "windows": [
+    "main",
+    "saver-*"
+  ],
+  "permissions": [
+    "allow-set-server",
+    "allow-api-request",
+    "allow-api-cancel",
+    "allow-ws-connect",
+    "allow-ws-send",
+    "allow-ws-close",
+    "allow-token-get",
+    "allow-token-set",
+    "allow-token-delete",
+    "allow-launch-mode",
+    "allow-saver-exit",
+    "allow-saver-settings-get",
+    "allow-saver-settings-set",
+    "allow-saver-status",
+    "allow-saver-install",
+    "allow-saver-remove"
+  ]
+}

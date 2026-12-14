@@ -1,0 +1,54 @@
+[project]
+name = "mediamanager-backend"
+version = "0.1.0"
+description = "Family NAS photo manager: API, job runner and library tools."
+requires-python = ">=3.12"
+# Only packages that run on a CPU without AVX (QNAP TS-253D). No AI model packages on the NAS.
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "sqlalchemy[asyncio]>=2.0.30",
+  "asyncpg>=0.29",
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "argon2-cffi>=23.1",
+  "pyvips>=2.2",
+  "pillow>=10.4",
+  "blake3>=0.4",
+  "watchdog>=4.0",
+]
+
+[project.optional-dependencies]
+# Windows and macOS development: libvips from PyPI. The Linux image uses the system libvips.
+binary = ["pyvips[binary]>=2.2"]
+dev = ["pytest>=8.2", "pytest-asyncio>=0.24", "httpx>=0.27", "ruff>=0.5", "pyyaml>=6"]
+
+# There is no [build-system]: the backend is run from the repository root, not installed.
+
+[tool.pytest.ini_options]
+# Run from the repository root: `python -m pytest backend`. The root of imports is the repository.
+pythonpath = [".."]
+testpaths = ["core/tests", "api/tests", "sync/tests", "ai/tests", "editor/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+addopts = "-q -ra --strict-markers"
+filterwarnings = ["ignore::DeprecationWarning:pyvips.*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = [".."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S608"]
+ignore = ["B008"]  # FastAPI uses Depends() and Query() in defaults
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S608", "E501", "ASYNC109", "ASYNC110", "F821"]
+# Query text is built only from constants in this code; every value goes through parameters.
+"api/**" = ["S608"]
+"core/jobs.py" = ["S608"]
+"core/events.py" = ["S608"]
+"core/cli.py" = ["S608"]
+"core/scans.py" = ["S608"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-editors-set-default"
+description = "Enables the editors_set_default command without any pre-configured scope."
+commands.allow = ["editors_set_default"]
+
+[[permission]]
+identifier = "deny-editors-set-default"
+description = "Denies the editors_set_default command without any pre-configured scope."
+commands.deny = ["editors_set_default"]

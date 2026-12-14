@@ -1,0 +1,82 @@
+# Family photo manager on the QNAP TS-253D (4 GB RAM, no AVX).
+#   cp .env.example .env     (edit it; .env is never committed)
+#   docker compose -f compose.yaml up -d --build      (run from this folder)
+# Only the API is published. PostgreSQL has no published port and sits on an internal network.
+
+name: mediamanager
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-mediamanager}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"   # the image locale en_US.utf8 is what Hebrew search needs
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=20
+      - -c
+      - jit=off
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [backend]            # no `ports:` on purpose
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 200
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d $${POSTGRES_DB:-mediamanager} -h 127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # Use letters and digits in POSTGRES_PASSWORD: it goes into this URL.
+      MM_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-mediamanager}
+      MM_LIBRARY_WRITABLE: "false"   # stays false until the user approves writes to the NAS
+      MM_JOB_CONCURRENCY: ${MM_JOB_CONCURRENCY:-2}
+      MM_SCAN_SCHEDULE_ENABLED: ${MM_SCAN_SCHEDULE_ENABLED:-true}
+      MM_SCAN_INTERVAL_MINUTES: ${MM_SCAN_INTERVAL_MINUTES:-360}
+      MM_CORS_ORIGINS: ${MM_CORS_ORIGINS:-["tauri://localhost","http://tauri.localhost","https://tauri.localhost"]}
+    ports:
+      - "${MM_API_PORT:-8765}:8080"
+    volumes:
+      - ${MM_LIBRARY_HOST_PATH:?set MM_LIBRARY_HOST_PATH in .env}:/library:ro   # read-only mount
+      - appdata:/data                                                          # previews, map, logs
+    networks: [backend, default]
+    user: "10001:10001"
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 200
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  backend:
+    internal: true                 # no route to the outside, so the database cannot be reached from it
+  default: {}
+
+volumes:
+  pgdata:
+  appdata:

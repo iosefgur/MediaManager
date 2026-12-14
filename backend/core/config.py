@@ -1,0 +1,48 @@
+"""Settings from environment variables with the prefix MM_. No file inside the repository is read."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="MM_", env_file=None, extra="ignore")
+
+    # Fixed by backend/INTERFACES.md.
+    database_url: str = Field(repr=False)
+    library_root: Path
+    library_writable: bool = False
+    data_dir: Path  # previews, map file, logs
+    first_year: int = 1997
+    last_year: int | None = None  # None: no upper limit, 2027 and later are included
+    scan_max_missing: int = 1000
+
+    # Server.
+    host: str = "0.0.0.0"  # noqa: S104 - inside a container; compose decides what is published
+    port: int = 8080
+    cors_origins: list[str] = [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "http://localhost:1420",
+    ]
+    session_days: int = 90
+    max_body_bytes: int = Field(1_048_576, ge=1024)  # larger request bodies get 413
+    map_file: str = "map.pmtiles"  # inside data_dir
+
+    # Job runner: small on purpose (4 GB of RAM, no AVX).
+    job_concurrency: int = Field(2, ge=1, le=8)
+    job_poll_seconds: float = Field(5.0, gt=0)
+    job_stop_grace_seconds: float = Field(10.0, ge=0)
+    scan_schedule_enabled: bool = False
+    scan_interval_minutes: int = Field(360, ge=5)
+    watch_enabled: bool = True  # watch the library for changes (a hint; the scan decides)
+    watch_polling: bool = False  # true only for network shares; a local disk uses inotify
+
+    # Previews. libvips streams, so its limit can be high; Pillow decodes whole images into memory.
+    preview_max_pixels: int = 300_000_000
+    preview_max_pixels_fallback: int = 64_000_000
+    enqueue_ai_jobs: bool = True  # after previews: detect_faces, embed_image, describe_image
