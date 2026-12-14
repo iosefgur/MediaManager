@@ -381,3 +381,9 @@ body.saver, body.saver #root { background: #000; cursor: none; }
 .keys dt { flex: none; min-inline-size: 11em; }
 .keys dd { margin: 0; color: var(--muted); }
 kbd { font-family: Consolas, monospace; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-size: 0.88em; }
+
+/* Way out of full screen: top end corner, fades when idle; the viewer and slideshow have their own controls. */
+.fs-exit { position: fixed; inset-block-start: 6px; inset-inline-end: 6px; z-index: 40; inline-size: 28px; block-size: 28px; padding: 0; line-height: 1; border-radius: 6px; opacity: 0.75; transition: opacity 0.25s; }
+.fs-exit.idle { opacity: 0; }
+.fs-exit.idle:focus-visible, .fs-exit:hover { opacity: 1; }
+body:has(.viewer, .slideshow) .fs-exit { display: none; }

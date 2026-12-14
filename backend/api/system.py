@@ -137,7 +137,9 @@ async def get_job_summary(user: User, engine: Engine) -> dict:
                 "SELECT t.job_type, t.executor,"
                 " count(*) FILTER (WHERE j.status = 'queued') AS queued,"
                 " count(*) FILTER (WHERE j.status = 'running') AS running,"
-                " count(*) FILTER (WHERE j.status = 'failed') AS failed"
+                " count(*) FILTER (WHERE j.status = 'failed' AND NOT EXISTS ("
+                "  SELECT 1 FROM jobs n WHERE n.job_type = j.job_type"
+                "  AND n.dedupe_key = j.dedupe_key AND n.id > j.id)) AS failed"
                 " FROM job_types t LEFT JOIN jobs j ON j.job_type = t.job_type"
                 " GROUP BY t.job_type, t.executor ORDER BY t.job_type"
             )
@@ -162,6 +164,9 @@ async def list_jobs(
                 text(
                     f"SELECT {JOB_COLUMNS} FROM jobs WHERE id < :after"
                     " AND (CAST(:status AS text) IS NULL OR status = :status)"
+                    " AND (CAST(:status AS text) IS DISTINCT FROM 'failed' OR NOT EXISTS ("
+                    "  SELECT 1 FROM jobs n WHERE n.job_type = jobs.job_type"
+                    "  AND n.dedupe_key = jobs.dedupe_key AND n.id > jobs.id))"
                     " AND (CAST(:jt AS text) IS NULL OR job_type = :jt)"
                     " ORDER BY id DESC LIMIT :lim"
                 ),

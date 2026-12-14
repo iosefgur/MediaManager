@@ -329,7 +329,11 @@ export function Grid(props: Props) {
         }
         break;
       case 'Escape':
-        sel.clear();
+        // With a selection Esc only clears it; otherwise it reaches the window (leaves full screen).
+        if (sel.ids.size > 0) {
+          sel.clear();
+          e.stopPropagation();
+        }
         break;
       default:
     }

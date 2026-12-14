@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 
 import { t } from './i18n/strings';
 import { Header } from './components/Header';
@@ -23,7 +23,7 @@ function typing(target: EventTarget | null): boolean {
 }
 
 /** Keys that work everywhere: sidebar, full screen, the shortcut list. */
-function useWindowKeys(): void {
+export function useWindowKeys(): void {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.defaultPrevented) return;
@@ -33,8 +33,14 @@ function useWindowKeys(): void {
         void ui.toggleFullscreen();
         return;
       }
-      if (typing(e.target) || e.altKey || e.metaKey) return;
       const inViewer = !!document.querySelector('[data-testid="viewer"], .slideshow');
+      // Dialogs, menus and popovers stop Esc themselves; the viewer and slideshow handle their own.
+      if (e.key === 'Escape' && !inViewer && ui.fullscreen && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        void ui.toggleFullscreen();
+        return;
+      }
+      if (typing(e.target) || e.altKey || e.metaKey) return;
       if (!inViewer && (e.key === 'F9' || ((e.key === 'b' || e.key === 'B') && e.ctrlKey))) {
         e.preventDefault();
         ui.toggleSidebar();
@@ -57,6 +63,42 @@ function useWindowKeys(): void {
       document.removeEventListener('fullscreenchange', onFs);
     };
   }, []);
+}
+
+/** Small way out of full screen that fades when the mouse rests; hidden by CSS while the viewer has its own button. */
+export function FullscreenExit() {
+  const fullscreen = useUi((s) => s.fullscreen);
+  const [awake, setAwake] = useState(true);
+  useEffect(() => {
+    if (!fullscreen) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wake = () => {
+      setAwake(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => setAwake(false), 2500);
+    };
+    wake();
+    window.addEventListener('mousemove', wake);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('mousemove', wake);
+    };
+  }, [fullscreen]);
+  if (!fullscreen) return null;
+  const label = t('exitFullscreen');
+  return (
+    <button
+      type="button"
+      className={`fs-exit${awake ? '' : ' idle'}`}
+      data-testid="fullscreen-exit"
+      aria-label={label}
+      aria-keyshortcuts="F11 Escape"
+      title={t('exitFullscreenHint')}
+      onClick={() => void useUi.getState().toggleFullscreen()}
+    >
+      ⤡
+    </button>
+  );
 }
 
 export function App() {
@@ -108,6 +150,7 @@ export function App() {
       <Settings />
       <ShortcutsDialog />
       <ContextMenu />
+      <FullscreenExit />
       <Toasts />
     </div>
   );

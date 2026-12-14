@@ -1242,7 +1242,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** How much background work is left, per job type. */
+        /**
+         * How much background work is left, per job type.
+         * @description `failed` counts only failed jobs that have no newer job with the same `job_type` and `dedupe_key` (a job queued again replaces its old failure).
+         */
         get: operations["getJobSummary"];
         put?: never;
         post?: never;
@@ -4914,6 +4917,7 @@ export interface operations {
     listJobs: {
         parameters: {
             query?: {
+                /** @description `status=failed` leaves out failed jobs that have a newer job with the same `job_type` and `dedupe_key`. */
                 status?: components["schemas"]["JobStatus"];
                 job_type?: components["schemas"]["JobType"];
                 cursor?: components["parameters"]["Cursor"];

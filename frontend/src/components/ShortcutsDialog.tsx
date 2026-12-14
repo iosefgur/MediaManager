@@ -10,7 +10,7 @@ export const GROUPS: { title: StringKey; rows: Row[] }[] = [
     title: 'keysWindow',
     rows: [
       ['Ctrl+B / F9', 'keySidebar'],
-      ['F11', 'keyFullscreen'],
+      ['F11 / Esc', 'keyFullscreen'],
       ['/ or Ctrl+F', 'keySearch'],
       ['Alt+← / Alt+→', 'keyHistory'],
       ['?', 'keyHelp'],

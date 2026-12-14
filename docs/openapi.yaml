@@ -2035,6 +2035,9 @@ paths:
       operationId: getJobSummary
       tags: [System]
       summary: How much background work is left, per job type.
+      description: >-
+        `failed` counts only failed jobs that have no newer job with the same `job_type` and
+        `dedupe_key` (a job queued again replaces its old failure).
       x-required-role: member
       responses:
         '200':
@@ -2064,7 +2067,12 @@ paths:
       summary: Background jobs, newest first. Finished jobs are removed after 7 days, failed ones after 90.
       x-required-role: admin
       parameters:
-        - { name: status, in: query, schema: { $ref: '#/components/schemas/JobStatus' } }
+        - name: status
+          in: query
+          description: >-
+            `status=failed` leaves out failed jobs that have a newer job with the same `job_type` and
+            `dedupe_key`.
+          schema: { $ref: '#/components/schemas/JobStatus' }
         - { name: job_type, in: query, schema: { $ref: '#/components/schemas/JobType' } }
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/Limit' }

@@ -360,7 +360,8 @@ export function Viewer({ items, startId, hasMore, loadMore, onPatch, onClose, on
           zoom.current?.toggleActual();
           break;
         case 'Escape':
-          onClose(id);
+          if (useUi.getState().fullscreen) void useUi.getState().toggleFullscreen();
+          else onClose(id);
           break;
         case '+':
         case '=':
@@ -624,7 +625,7 @@ export function Viewer({ items, startId, hasMore, loadMore, onPatch, onClose, on
           <button type="button" className="ico" data-testid="viewer-info" title={`${t('info')} (I)`} aria-pressed={showInfo} aria-keyshortcuts="I" onClick={() => setShowInfo((v) => !v)} aria-label={t('toggleInfo')}>
             ⓘ
           </button>
-          <button type="button" data-testid="viewer-fullscreen" aria-pressed={fullscreen} aria-keyshortcuts="F11" title={`${t('fullscreen')} (F11)`} onClick={() => void useUi.getState().toggleFullscreen()}>
+          <button type="button" data-testid="viewer-fullscreen" aria-pressed={fullscreen} aria-keyshortcuts="F11" aria-label={fullscreen ? t('exitFullscreen') : t('fullscreen')} title={fullscreen ? t('exitFullscreenHint') : `${t('fullscreen')} (F11)`} onClick={() => void useUi.getState().toggleFullscreen()}>
             ⛶
           </button>
         </header>

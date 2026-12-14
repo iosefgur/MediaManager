@@ -97,6 +97,11 @@ async def test_job_summary_list_and_retry(client, users, engine, settings):
     r = await client.post(f"/jobs/{failed}/retry", headers=admin)
     assert r.status_code == 202 and r.json()["job_id"] != failed
     assert (await client.post(f"/jobs/{r.json()['job_id']}/retry", headers=admin)).json()["code"] == "conflict"
+    # the failed job now has a newer job with the same key: it no longer counts
+    rows = {x["job_type"]: x for x in (await client.get("/jobs/summary", headers=member)).json()["items"]}
+    assert rows["make_previews"]["failed"] == 0 and rows["write_xmp"]["failed"] == 1
+    listed = (await client.get("/jobs", headers=admin, params={"status": "failed"})).json()["items"]
+    assert [j["id"] for j in listed] == [write]
     assert (await client.post("/jobs/99999/retry", headers=admin)).status_code == 404
     ro = await client.post(f"/jobs/{write}/retry", headers=admin)  # the library is read-only
     assert (ro.status_code, ro.json()["code"]) == (409, "library_read_only")
