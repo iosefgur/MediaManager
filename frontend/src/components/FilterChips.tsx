@@ -2,6 +2,7 @@ import { usePersonNames } from '../data/personNames';
 import { useTagNames } from '../data/tagNames';
 import { t } from '../i18n/strings';
 import { useBrowse } from '../state/browse';
+import { useGroupCounts } from '../state/faceGroups';
 
 const NO_TAGS: number[] = [];
 
@@ -23,7 +24,13 @@ export function useFilterChips(): Chip[] {
   const personIds = filter.person_ids ?? NO_TAGS;
   const personName = usePersonNames(personIds);
 
+  const groupId = filter.face_cluster_id;
+  const groupCount = useGroupCounts((s) => (groupId === undefined ? undefined : s.counts[groupId]));
+
   const chips: Chip[] = [];
+  if (groupId !== undefined) {
+    chips.push({ id: 'group', text: groupCount === undefined ? t('groupChipPlain') : t('groupChip', { count: groupCount }), remove: () => unset('face_cluster_id') });
+  }
   if (filter.taken_from || filter.taken_to) {
     chips.push({ id: 'dates', text: `${filter.taken_from ?? '…'} – ${filter.taken_to ?? '…'}`, remove: () => unset('taken_from', 'taken_to') });
   }

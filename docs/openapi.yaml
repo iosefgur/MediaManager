@@ -244,6 +244,7 @@ paths:
       responses:
         '200': { description: One page., content: { application/json: { schema: { $ref: '#/components/schemas/AssetPage' } } } }
         '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Invalid' }
   /assets/timeline:
     post:
@@ -282,6 +283,7 @@ paths:
                         cover_asset_id: { $ref: '#/components/schemas/Id' }
                   undated_count: { type: integer }
         '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Invalid' }
   /assets/{id}:
     parameters: [{ $ref: '#/components/parameters/Id' }]
@@ -658,6 +660,7 @@ paths:
                           items: { type: string, enum: [meaning, tag, person, place, description, file_name] }
                   semantic_status: { type: string, enum: [used, worker_offline, timeout, not_ready] }
         '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Invalid' }
 
   # ---------------------------------------------------------------- Files
@@ -1084,7 +1087,9 @@ paths:
       operationId: createSavedView
       tags: [Sets]
       summary: Save a filter under a name.
-      description: A shared view runs with the rights of the person who opens it.
+      description: >-
+        A shared view runs with the rights of the person who opens it. A filter with `versions: all`
+        or `face_cluster_id` is 422 `validation_failed`, here and in `updateSavedView`.
       x-required-role: member
       requestBody:
         required: true
@@ -1587,6 +1592,7 @@ paths:
                         sample_asset_id: { $ref: '#/components/schemas/Id', description: The newest photo. }
                   without_location: { type: integer, description: Photos that match the filter but have no location. }
         '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Invalid' }
   /map/tiles.pmtiles:
     get:
@@ -2129,6 +2135,7 @@ paths:
         '202': { description: Queued., content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } } }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/Invalid' }
   /settings:
@@ -2619,7 +2626,8 @@ components:
         All given conditions must hold. An empty filter means the whole library. `undated`,
         `favourite` and `unreadable` are conditions only when true; false means the same as leaving
         them out. `has_location` works both ways. `missing` is different: false, the default, leaves
-        out photos whose files are all gone.
+        out photos whose files are all gone. An unknown or deleted `set_id`, or an unknown or replaced
+        `face_cluster_id`, is 404 `not_found` in every operation that runs the filter.
       properties:
         taken_from: { type: string, format: date }
         taken_to: { type: string, format: date, description: Inclusive. }
@@ -2630,6 +2638,14 @@ components:
         tag_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: Has all of these tags (rejected ones do not count). }
         person_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: Shows all of these people. }
         include_suggested_people: { type: boolean, default: false, description: Also accept names that nobody has confirmed. }
+        face_cluster_id:
+          $ref: '#/components/schemas/Id'
+          description: >-
+            Photos with at least one undecided face (`decided_by` is null, as `listFaceClusters`
+            counts) in this group of unnamed faces (active face model). Each photo comes once, so the
+            photo count can be lower than `face_count`. A group that still exists but has no undecided
+            faces left matches nothing. Regrouping replaces every group (`face_clusters.changed`), and
+            old IDs are then 404, also between two pages. A saved view cannot store it (422).
         place_id: { $ref: '#/components/schemas/Id', description: This place or any place inside it. }
         bbox: { $ref: '#/components/schemas/BBox' }
         has_location: { type: boolean, description: 'True: only photos with a location. False: only photos without one.' }
@@ -2658,7 +2674,11 @@ components:
             import; a saved view cannot store it (422).
         missing: { type: boolean, default: false, description: True for only photos whose files are all gone. Otherwise these are left out. }
     AssetSelection:
-      description: Photos by ID, or every photo that matches a filter (at least one condition).
+      description: >-
+        Photos by ID, or every photo that matches a filter (at least one condition;
+        `face_cluster_id` counts as one). The filter is evaluated again for each request. If its face
+        group was replaced since the `dry_run` or since the photos were listed, the request fails with
+        404 `not_found` and changes nothing; it never falls back to another group.
       oneOf:
         - type: object
           additionalProperties: false

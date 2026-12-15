@@ -657,7 +657,7 @@ export interface paths {
         put?: never;
         /**
          * Save a filter under a name.
-         * @description A shared view runs with the rights of the person who opens it.
+         * @description A shared view runs with the rights of the person who opens it. A filter with `versions: all` or `face_cluster_id` is 422 `validation_failed`, here and in `updateSavedView`.
          */
         post: operations["createSavedView"];
         delete?: never;
@@ -1589,7 +1589,7 @@ export interface components {
          * @enum {string}
          */
         AssetSort: "taken_desc" | "taken_asc" | "added_desc" | "name_asc" | "set_order";
-        /** @description All given conditions must hold. An empty filter means the whole library. `undated`, `favourite` and `unreadable` are conditions only when true; false means the same as leaving them out. `has_location` works both ways. `missing` is different: false, the default, leaves out photos whose files are all gone. */
+        /** @description All given conditions must hold. An empty filter means the whole library. `undated`, `favourite` and `unreadable` are conditions only when true; false means the same as leaving them out. `has_location` works both ways. `missing` is different: false, the default, leaves out photos whose files are all gone. An unknown or deleted `set_id`, or an unknown or replaced `face_cluster_id`, is 404 `not_found` in every operation that runs the filter. */
         AssetFilter: {
             /** Format: date */
             taken_from?: string;
@@ -1614,6 +1614,8 @@ export interface components {
              * @default false
              */
             include_suggested_people?: boolean;
+            /** @description Photos with at least one undecided face (`decided_by` is null, as `listFaceClusters` counts) in this group of unnamed faces (active face model). Each photo comes once, so the photo count can be lower than `face_count`. A group that still exists but has no undecided faces left matches nothing. Regrouping replaces every group (`face_clusters.changed`), and old IDs are then 404, also between two pages. A saved view cannot store it (422). */
+            face_cluster_id?: components["schemas"]["Id"];
             /** @description This place or any place inside it. */
             place_id?: components["schemas"]["Id"];
             bbox?: components["schemas"]["BBox"];
@@ -1639,7 +1641,7 @@ export interface components {
              */
             missing?: boolean;
         };
-        /** @description Photos by ID, or every photo that matches a filter (at least one condition). */
+        /** @description Photos by ID, or every photo that matches a filter (at least one condition; `face_cluster_id` counts as one). The filter is evaluated again for each request. If its face group was replaced since the `dry_run` or since the photos were listed, the request fails with 404 `not_found` and changes nothing; it never falls back to another group. */
         AssetSelection: {
             asset_ids: components["schemas"]["Id"][];
         } | {
@@ -2696,6 +2698,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
             422: components["responses"]["Invalid"];
         };
     };
@@ -2734,6 +2737,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
             422: components["responses"]["Invalid"];
         };
     };
@@ -3141,6 +3145,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
             422: components["responses"]["Invalid"];
         };
     };
@@ -4301,6 +4306,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
             422: components["responses"]["Invalid"];
         };
     };
@@ -4993,6 +4999,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["Invalid"];
         };

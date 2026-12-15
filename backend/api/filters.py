@@ -32,6 +32,7 @@ class AssetFilter(BaseModel):
     tag_ids: Annotated[list[Id], Field(max_length=20)] | None = None
     person_ids: Annotated[list[Id], Field(max_length=20)] | None = None
     include_suggested_people: bool = False
+    face_cluster_id: Id | None = None
     place_id: Id | None = None
     bbox: list[float] | None = None
     has_location: bool | None = None
@@ -117,6 +118,27 @@ async def check_set_visible(conn: AsyncConnection, set_id: int, user_id: int) ->
         raise ApiError(404, "not_found", "no such set")
 
 
+async def check_face_cluster(conn: AsyncConnection, cluster_id: int, *, lock: bool = False) -> None:
+    """A group of the active face model; regrouping replaces every group, so old IDs are 404.
+
+    `lock` reads the row FOR SHARE: a regrouping (DELETE FROM face_clusters) then waits until this
+    transaction ends, so the photos collected next belong to the group that was checked. Nothing
+    here takes another lock that regrouping holds, so the two cannot deadlock.
+    """
+    row = (
+        await conn.execute(
+            text(
+                "SELECT 1 FROM face_clusters WHERE id = :id AND model_id ="
+                " (SELECT id FROM ai_models WHERE kind = 'face' AND is_active)"
+                + (" FOR SHARE" if lock else "")
+            ),
+            {"id": cluster_id},
+        )
+    ).first()
+    if row is None:
+        raise ApiError(404, "not_found", "no such group; groups are replaced by regrouping")
+
+
 async def _people_groups(conn: AsyncConnection, ids: list[int]) -> list[list[int]]:
     """For each person: their id, the person they were merged into and everybody merged into that."""
     rows = await conn.execute(
@@ -143,7 +165,12 @@ async def _people_groups(conn: AsyncConnection, ids: list[int]) -> list[list[int
 
 
 async def build_where(
-    conn: AsyncConnection, f: AssetFilter, user: CurrentUser, *, ordered_by_set: bool = False
+    conn: AsyncConnection,
+    f: AssetFilter,
+    user: CurrentUser,
+    *,
+    ordered_by_set: bool = False,
+    lock_cluster: bool = False,
 ) -> tuple[list[str], dict]:
     """WHERE conditions (joined with AND) and their parameters. `a` is the assets table.
 
@@ -211,6 +238,14 @@ async def build_where(
                 f" AND fc.person_status = ANY(CAST(:person_status AS text[])))"
             )
             p[f"pg{n}"] = group
+    if f.face_cluster_id is not None:
+        await check_face_cluster(conn, f.face_cluster_id, lock=lock_cluster)
+        where.append(
+            "EXISTS (SELECT 1 FROM faces fcl WHERE fcl.cluster_id = :face_cluster_id"
+            " AND fcl.asset_id = a.id AND fcl.decided_by IS NULL AND fcl.model_id ="
+            " (SELECT id FROM ai_models WHERE kind = 'face' AND is_active))"
+        )
+        p["face_cluster_id"] = f.face_cluster_id
     if f.place_id is not None:
         where.append(
             "a.place_id IN (WITH RECURSIVE t(id) AS (SELECT CAST(:place_id AS bigint)"

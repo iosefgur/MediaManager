@@ -4,6 +4,7 @@ import { api, call } from '../api/client';
 import { errorMessage } from '../api/errors';
 import type { AssetSummary } from '../api/types';
 import { browsePage, duplicatesPage, searchPage, similarPage, type SemanticStatus } from '../data/queries';
+import { useGroupGuard } from '../data/groupGuard';
 import { usePager } from '../data/pager';
 import { t, type StringKey } from '../i18n/strings';
 import { filterKey } from '../lib/filter';
@@ -67,6 +68,7 @@ export function Library() {
     [key],
   );
   const pager = usePager(key, fetchPage, epoch);
+  const groupGone = useGroupGuard(pager.error);
   const { patch, items } = pager;
 
   useEffect(() => {
@@ -325,7 +327,7 @@ export function Library() {
           </button>
         </div>
       )}
-      {pager.error ? (
+      {pager.error && !groupGone ? (
         <div className="error-box" role="alert">
           <p>{errorMessage(pager.error)}</p>
           <button type="button" onClick={pager.reload}>

@@ -21,6 +21,9 @@
   --event: #c4a5ff;
   --rule: #5eead4;
   --scrim: rgba(0, 0, 0, 0.55);
+  --scroll-thumb: #7d7d86;
+  --scroll-thumb-hover: #a8a8b2;
+  --scroll-track: #1d1d20;
   --radius: 6px;
   --bar-h: 40px;
   color-scheme: dark;
@@ -45,6 +48,9 @@
   --event: #6d28d9;
   --rule: #0f766e;
   --scrim: rgba(0, 0, 0, 0.35);
+  --scroll-thumb: #76767e;
+  --scroll-thumb-hover: #55555d;
+  --scroll-track: #e2e2e6;
   color-scheme: light;
 }
 @media (prefers-color-scheme: light) {
@@ -66,11 +72,33 @@
     --event: #6d28d9;
     --rule: #0f766e;
     --scrim: rgba(0, 0, 0, 0.35);
+    --scroll-thumb: #76767e;
+    --scroll-thumb-hover: #55555d;
+    --scroll-track: #e2e2e6;
     color-scheme: light;
   }
 }
 
 * { box-sizing: border-box; }
+/* Scroll bars: ::-webkit-scrollbar (WebView2/Chromium). scrollbar-color/width are deliberately not used anywhere, because they
+   switch this styling off. 12 px everywhere, 18 px for the photo grid; the thumb is at least 64 px long so it can be grabbed in
+   a list of thousands. Forced colours keep the system bar. */
+:root { --sb-thumb: #c4c4cc; --sb-hover: var(--accent); --sb-track: #1d1d20; --sb-line: #4a4a52; }
+:root[data-theme='light'] { --sb-thumb: #3f3f47; --sb-track: #e2e2e6; --sb-line: #9a9aa2; }
+@media (prefers-color-scheme: light) {
+  :root[data-theme='auto'] { --sb-thumb: #3f3f47; --sb-track: #e2e2e6; --sb-line: #9a9aa2; }
+}
+/* The viewer is dark in every theme. */
+.info-drawer, .filmstrip { --sb-thumb: #c4c4cc; --sb-hover: #6aa5ff; --sb-track: #26262a; --sb-line: #4a4a52; }
+@media not (forced-colors: active) {
+  ::-webkit-scrollbar { inline-size: 12px; block-size: 12px; background: var(--sb-track); }
+  ::-webkit-scrollbar-track { background: var(--sb-track); border: 1px solid var(--sb-line); }
+  ::-webkit-scrollbar-thumb { background: var(--sb-thumb); border: 2px solid transparent; background-clip: padding-box; border-radius: 999px; min-block-size: 64px; min-inline-size: 64px; }
+  ::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active { background: var(--sb-hover); background-clip: padding-box; }
+  ::-webkit-scrollbar-corner { background: var(--sb-track); }
+  .grid-scroll::-webkit-scrollbar { inline-size: 18px; block-size: 18px; }
+  .grid-scroll::-webkit-scrollbar-thumb { border-width: 3px; }
+}
 html, body, #root { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--text); }
 h1, h2, h3, h4 { margin: 0 0 0.4em; }
@@ -218,7 +246,7 @@ main:focus { outline: none; }
 
 /* Grid: no borders or cards, small gaps. File details only on hover, selection or the keyboard cursor. */
 .grid-wrap { flex: 1; min-block-size: 0; position: relative; display: flex; flex-direction: column; }
-.grid-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding-inline: 4px; padding-block-end: 60px; contain: strict; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.grid-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding-inline: 4px; padding-block-end: 60px; contain: strict; }
 .grid-scroll:focus-visible { outline-offset: -3px; }
 .empty { position: absolute; inset-inline: 0; text-align: center; padding: 40px; color: var(--muted); }
 .row-header h3 { margin: 0; padding-block: 16px 4px; padding-inline: 4px; font-size: 0.92em; font-weight: 600; color: var(--muted); }
@@ -284,7 +312,7 @@ main:focus { outline: none; }
 .nav.prev { inset-inline-start: 10px; }
 .nav.next { inset-inline-end: 10px; }
 :dir(rtl) .nav { transform: translateY(-50%) scaleX(-1); }
-.filmstrip { position: absolute; inset-inline: 0; inset-block-end: 0; display: flex; gap: 3px; padding: 8px; overflow-x: auto; background: linear-gradient(transparent, rgba(0, 0, 0, 0.75)); scrollbar-width: thin; }
+.filmstrip { position: absolute; inset-inline: 0; inset-block-end: 0; display: flex; gap: 3px; padding: 8px; overflow-x: auto; background: linear-gradient(transparent, rgba(0, 0, 0, 0.75)); }
 .film-item { flex: none; inline-size: 84px; block-size: 56px; padding: 0 !important; border: 2px solid transparent !important; border-radius: 3px !important; overflow: hidden; position: relative; opacity: 0.75; }
 .film-item.current { border-color: var(--accent) !important; opacity: 1; }
 .film-item .thumb-img, .film-item .thumb-ph { inline-size: 100%; block-size: 100%; }
@@ -441,3 +469,6 @@ kbd { font-family: Consolas, monospace; background: var(--panel-2); border: 1px 
 .fs-exit.idle { opacity: 0; }
 .fs-exit.idle:focus-visible, .fs-exit:hover { opacity: 1; }
 body:has(.viewer, .slideshow) .fs-exit { display: none; }
+
+/* Long lists of groups: cards off screen cost almost nothing */
+.group-list > li { content-visibility: auto; contain-intrinsic-size: auto 72px; }

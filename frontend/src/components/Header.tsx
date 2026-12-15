@@ -4,6 +4,7 @@ import { t } from '../i18n/strings';
 import { applyTheme, loadPrefs, savePrefs, type Prefs } from '../platform/prefs';
 import { useBrowse } from '../state/browse';
 import { showMenuAt, type MenuItem } from '../state/contextMenu';
+import { useGroupCounts } from '../state/faceGroups';
 import { goBack, goForward, useNav } from '../state/nav';
 import { folderTrail, useNames } from '../state/names';
 import { useSession } from '../state/session';
@@ -19,6 +20,9 @@ function Breadcrumb() {
   const mode = useBrowse((s) => s.mode);
   const setId = useBrowse((s) => s.filter.set_id);
   const folderId = useBrowse((s) => s.filter.folder_id);
+  const groupId = useBrowse((s) => s.filter.face_cluster_id);
+  const groupCount = useGroupCounts((s) => (groupId === undefined ? undefined : s.counts[groupId]));
+  const unsetFilter = useBrowse((s) => s.unsetFilter);
   const setSearch = useBrowse((s) => s.setSearch);
   const setMode = useBrowse((s) => s.setMode);
   const closeSet = useBrowse((s) => s.closeSet);
@@ -34,7 +38,10 @@ function Breadcrumb() {
     text = t('similarTitle');
     leave = { label: t('similarLeave'), run: () => setMode('browse') };
   } else if (mode === 'duplicates') text = t('duplicatesTitle');
-  else if (setId !== undefined) {
+  else if (groupId !== undefined) {
+    text = groupCount === undefined ? t('groupChipPlain') : t('groupChip', { count: groupCount });
+    leave = { label: t('groupLeave'), run: () => unsetFilter('face_cluster_id') };
+  } else if (setId !== undefined) {
     text = sets[setId] ?? t('tabSets');
     leave = { label: t('leaveSet'), run: closeSet };
   } else if (folderId !== undefined) {

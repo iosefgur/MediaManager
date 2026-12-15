@@ -23,6 +23,8 @@ interface LiveState {
   peopleEpoch: number;
   /** Bumped when every group of unnamed faces was replaced. */
   clustersEpoch: number;
+  /** Bumped only by the `face_clusters.changed` event: every group ID known before is now invalid. */
+  groupsReplaced: number;
 }
 
 export const useLive = create<LiveState>(() => ({
@@ -37,6 +39,7 @@ export const useLive = create<LiveState>(() => ({
   setsEpoch: 0,
   peopleEpoch: 0,
   clustersEpoch: 0,
+  groupsReplaced: 0,
 }));
 
 type Listener = (ids: number[], aspects: string[]) => void;
@@ -82,7 +85,7 @@ export function handleEvent(event: ApiEvent): void {
       useLive.setState((s) => ({ peopleEpoch: s.peopleEpoch + 1 }));
       break;
     case 'face_clusters.changed':
-      useLive.setState((s) => ({ clustersEpoch: s.clustersEpoch + 1, peopleEpoch: s.peopleEpoch + 1 }));
+      useLive.setState((s) => ({ clustersEpoch: s.clustersEpoch + 1, peopleEpoch: s.peopleEpoch + 1, groupsReplaced: s.groupsReplaced + 1 }));
       break;
     case 'scan.changed':
       useLive.setState({ scan: data as Scan });

@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 
 import { api, call } from '../api/client';
 import { errorMessage } from '../api/errors';
@@ -18,6 +18,26 @@ export function FaceThumb({ faceId, revision, label }: { faceId: number; revisio
       {failed ? '?' : ''}
     </span>
   );
+}
+
+/** Like FaceThumb, but the crop is requested only once the element is near the screen (long lists). */
+export function LazyFaceThumb({ faceId, revision, label }: { faceId: number; revision: number; label: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [seen, setSeen] = useState(typeof IntersectionObserver === 'undefined');
+  useEffect(() => {
+    const el = ref.current;
+    if (seen || !el) return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        setSeen(true);
+        io.disconnect();
+      }
+    }, { rootMargin: '200px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [seen]);
+  if (seen) return <FaceThumb faceId={faceId} revision={revision} label={label} />;
+  return <span ref={ref} className="face-img ph" role="img" aria-label={label} />;
 }
 
 /** One text field in a dialog: add or rename a person. */

@@ -3,6 +3,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, call } from '../api/client';
 import { ApiError, errorMessage, isAbort } from '../api/errors';
 import type { Face, Person } from '../api/types';
+/** One group of unnamed faces, as `listFaceClusters` returns it. */
+interface FaceCluster {
+  id: number;
+  face_count: number;
+  sample_face_ids: number[];
+}
 import { decideFaces } from '../data/people';
 import { personNames } from '../data/personNames';
 import { useRemote } from '../data/useRemote';
@@ -10,10 +16,12 @@ import { t } from '../i18n/strings';
 import { canMergePeople } from '../lib/permissions';
 import { useBrowse } from '../state/browse';
 import { useLive } from '../state/events';
+import { showMenu, type MenuItem, menuKey } from '../state/contextMenu';
+import { beginDecision, endDecision } from '../state/faceGroups';
 import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
-import { FaceThumb, NameDialog, PersonPicker } from './FaceParts';
+import { FaceThumb, LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
 
 type View = 'people' | 'groups' | 'suggestions';
 const VIEWS: View[] = ['people', 'groups', 'suggestions'];
@@ -169,6 +177,9 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
   }
 
   async function decide(action: 'confirm' | 'ignore', personId?: number) {
+    // Named or ignored from the main window's view of this group: the regrouping that follows must not drop it.
+    const shownHere = useBrowse.getState().filter.face_cluster_id === id;
+    if (shownHere) beginDecision(id);
     try {
       await call(
         api.POST('/face-clusters/{id}/decision', {
@@ -176,16 +187,23 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
           body: { action, ...(personId !== undefined ? { person_id: personId } : {}), exclude_face_ids: [...left] },
         }),
       );
+      if (shownHere && useBrowse.getState().filter.face_cluster_id === id) {
+        if (action === 'confirm' && personId !== undefined) useBrowse.getState().showPerson(personId);
+        else useBrowse.getState().showAll();
+      }
       onChanged();
       onBack();
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         toast(t('groupGone'));
+        if (shownHere) useBrowse.getState().dropGroup(false);
         onChanged();
         onBack();
         return;
       }
       throw e;
+    } finally {
+      if (shownHere) endDecision();
     }
   }
 
@@ -204,6 +222,9 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
       </div>
       <p className="meta">{t('peopleFaces', { count })}</p>
       <div className="row wrap">
+        <button type="button" data-testid="group-show" onClick={() => useBrowse.getState().showGroup(id, count)}>
+          {t('peopleShowPhotos')}
+        </button>
         <button type="button" className="primary" data-testid="group-name" onClick={() => setNaming(true)}>
           {t('groupName')}
         </button>
@@ -254,12 +275,57 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
   );
 }
 
+const GROUP_PAGE = 50;
+
+/** Groups of unnamed faces, 50 at a time (often 900 or more). A new grouping starts over. */
+function useGroups(epoch: number) {
+  const [items, setItems] = useState<FaceCluster[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [n, setN] = useState(0);
+  const controller = useRef<AbortController | null>(null);
+
+  const fetchPage = useCallback((from: string | null) => {
+    controller.current?.abort();
+    const c = new AbortController();
+    controller.current = c;
+    setLoading(true);
+    call(api.GET('/face-clusters', { params: { query: { limit: GROUP_PAGE, ...(from ? { cursor: from } : {}) } }, signal: c.signal }))
+      .then((page) => {
+        setItems((old) => {
+          if (!from || !old) return page.items;
+          const seen = new Set(old.map((g) => g.id));
+          return [...old, ...page.items.filter((g) => !seen.has(g.id))];
+        });
+        setCursor(page.next_cursor);
+      })
+      .catch((e) => {
+        if (isAbort(e)) return;
+        // The groups were replaced between two pages: start again from the first.
+        if (from && e instanceof ApiError && e.status === 404) fetchPage(null);
+      })
+      .finally(() => {
+        if (!c.signal.aborted) setLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    fetchPage(null);
+    return () => controller.current?.abort();
+  }, [fetchPage, epoch, n]);
+
+  return { items, loading, hasMore: cursor !== null, loadMore: () => cursor && fetchPage(cursor), reload: () => setN((x) => x + 1) };
+}
+
 function GroupsView({ onNamed }: { onNamed: () => void }) {
   const epoch = useLive((s) => s.clustersEpoch);
-  const groups = useRemote(async (signal) => (await call(api.GET('/face-clusters', { params: { query: { limit: 50 } }, signal }))).items, [epoch]);
+  const groups = useGroups(epoch);
   const [open, setOpen] = useState<{ id: number; count: number } | null>(null);
-  // The group last opened stays marked after going back.
+  // The group last opened stays marked after going back; the group shown in the main window is marked too.
   const [lastGroup, setLastGroup] = useState<number | null>(null);
+  const shownGroup = useBrowse((s) => s.filter.face_cluster_id);
+  const marked = shownGroup ?? lastGroup;
+  const showGroup = useBrowse((s) => s.showGroup);
   const back = useCallback(() => setOpen(null), []);
   // A new grouping makes any open group's ID invalid.
   const first = useRef(true);
@@ -269,27 +335,35 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
   }, [epoch]);
 
   if (open) return <GroupDetail id={open.id} count={open.count} onBack={back} onChanged={() => { groups.reload(); onNamed(); }} />;
+  const openGroup = (g: FaceCluster) => {
+    setLastGroup(g.id);
+    setOpen({ id: g.id, count: g.face_count });
+  };
+  const menu = (g: FaceCluster): MenuItem[] => [
+    { id: 'group-show', label: t('peopleShowPhotos'), onSelect: () => showGroup(g.id, g.face_count) },
+    { id: 'group-open', label: t('peopleOpenItem'), onSelect: () => openGroup(g) },
+  ];
   return (
     <div data-testid="groups-view">
-      {groups.data?.length === 0 && <p className="hint">{t('groupsNone')}</p>}
+      {groups.items?.length === 0 && <p className="hint">{t('groupsNone')}</p>}
       <ul className="plain group-list">
-        {groups.data?.map((g) => (
+        {groups.items?.map((g) => (
           <li key={g.id}>
             <button
               type="button"
-              className={`group-card${g.id === lastGroup ? ' current' : ''}`}
+              className={`group-card${g.id === marked ? ' current' : ''}`}
               data-testid="group-card"
               data-cluster-id={g.id}
-              aria-current={g.id === lastGroup ? 'true' : undefined}
+              data-shown={g.id === shownGroup ? 'true' : undefined}
+              aria-current={g.id === marked ? 'true' : undefined}
               aria-label={t('groupOpen', { count: g.face_count })}
-              onClick={() => {
-                setLastGroup(g.id);
-                setOpen({ id: g.id, count: g.face_count });
-              }}
+              onClick={() => openGroup(g)}
+              onContextMenu={(e) => showMenu(e, menu(g))}
+              onKeyDown={(e) => menuKey(e, menu(g))}
             >
               <span className="group-samples" aria-hidden="true">
                 {g.sample_face_ids.slice(0, 4).map((fid) => (
-                  <FaceThumb key={fid} faceId={fid} revision={0} label="" />
+                  <LazyFaceThumb key={fid} faceId={fid} revision={0} label="" />
                 ))}
               </span>
               <span className="count">{g.face_count}</span>
@@ -297,6 +371,11 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
           </li>
         ))}
       </ul>
+      {groups.hasMore && (
+        <button type="button" data-testid="groups-more" disabled={groups.loading} onClick={groups.loadMore}>
+          {t('groupsLoadMore')}
+        </button>
+      )}
     </div>
   );
 }
@@ -306,7 +385,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
 function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: () => void; onChanged: () => void }) {
   const me = useSession((s) => s.user);
   const epoch = useLive((s) => s.peopleEpoch);
-  const patchFilter = useBrowse((s) => s.patchFilter);
+  const showPerson = useBrowse((s) => s.showPerson);
   const confirmed = useFaces({ person_id: person.id, status: 'confirmed' }, epoch);
   const suggested = useFaces({ person_id: person.id, status: 'suggested' }, epoch);
   const [dialog, setDialog] = useState<'rename' | 'remove' | 'merge' | null>(null);
@@ -359,7 +438,7 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
         {person.name}
       </h3>
       <div className="row wrap">
-        <button type="button" className="primary" data-testid="person-show" onClick={() => patchFilter({ person_ids: [person.id] })}>
+        <button type="button" className="primary" data-testid="person-show" onClick={() => showPerson(person.id)}>
           {t('peopleShowPhotos')}
         </button>
         <button type="button" data-testid="person-rename" onClick={() => setDialog('rename')}>
@@ -441,6 +520,13 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
   const epoch = useLive((s) => s.peopleEpoch);
   const people = useRemote(async (signal) => (await call(api.GET('/people', { signal }))).items, [epoch, reloadKey]);
   const [adding, setAdding] = useState(false);
+  const showPerson = useBrowse((s) => s.showPerson);
+  const shownId = useBrowse((s) => (s.filter.person_ids?.length === 1 ? s.filter.person_ids[0] : undefined));
+  const marked = shownId ?? lastId;
+  const menu = (p: Person): MenuItem[] => [
+    { id: 'person-show', label: t('peopleShowPhotos'), onSelect: () => showPerson(p.id) },
+    { id: 'person-open', label: t('peopleOpenItem'), onSelect: () => onOpen(p) },
+  ];
   useEffect(() => {
     people.data?.forEach((p) => personNames.set(p.id, p.name));
   }, [people.data]);
@@ -460,12 +546,15 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
           <li key={p.id}>
             <button
               type="button"
-              ref={p.id === lastId ? lastRow : undefined}
-              className={`person-row${p.id === lastId ? ' current' : ''}`}
+              ref={p.id === marked ? lastRow : undefined}
+              className={`person-row${p.id === marked ? ' current' : ''}`}
               data-testid="person-row"
               data-person-id={p.id}
-              aria-current={p.id === lastId ? 'true' : undefined}
+              data-shown={p.id === shownId ? 'true' : undefined}
+              aria-current={p.id === marked ? 'true' : undefined}
               onClick={() => onOpen(p)}
+              onContextMenu={(e) => showMenu(e, menu(p))}
+              onKeyDown={(e) => menuKey(e, menu(p))}
             >
               {p.cover_face_id !== null ? <FaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
               <span dir="auto" className="name">

@@ -16,6 +16,7 @@ export function SavedViews() {
   const applyView = useBrowse((s) => s.applyView);
   const views = useRemote(async () => (await call(api.GET('/saved-views'))).items, []);
   const [saving, setSaving] = useState(false);
+  const groupShown = useBrowse((s) => s.filter.face_cluster_id !== undefined);
 
   async function remove(v: Pick<SavedView, "id" | "revision">) {
     try {
@@ -28,9 +29,14 @@ export function SavedViews() {
 
   return (
     <div className="views-panel">
-      <button type="button" onClick={() => setSaving(true)}>
+      <button type="button" disabled={groupShown} aria-describedby={groupShown ? 'save-view-group-help' : undefined} onClick={() => setSaving(true)}>
         {t('saveView')}
       </button>
+      {groupShown && (
+        <p id="save-view-group-help" className="hint" data-testid="save-view-group-help">
+          {t('saveViewNotForGroup')}
+        </p>
+      )}
       {views.data?.length === 0 && <p className="hint">{t('noViews')}</p>}
       <ul className="plain">
         {views.data?.map((v) => (

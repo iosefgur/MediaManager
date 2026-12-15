@@ -338,6 +338,8 @@ def view_dict(row) -> dict:
 def _filter_json(f: AssetFilter) -> str:
     if f.versions != "latest":  # only the admin may ask for it, and a view cannot keep it
         raise ApiError(422, "validation_failed", "a saved view cannot use versions: all")
+    if f.face_cluster_id is not None:  # groups are replaced by regrouping
+        raise ApiError(422, "validation_failed", "a saved view cannot use face_cluster_id")
     return json.dumps(f.model_dump(mode="json", exclude_unset=True, exclude_none=True))
 
 

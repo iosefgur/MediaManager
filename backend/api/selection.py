@@ -59,7 +59,7 @@ async def resolve_selection(conn: AsyncConnection, sel: Selection, user: Current
             raise ApiError(404, "not_found", "unknown photo")
         return ids
     assert sel.filter is not None
-    where, p = await build_where(conn, sel.filter, user)
+    where, p = await build_where(conn, sel.filter, user, lock_cluster=True)
     p["lim"] = MAX_SELECTION + 1
     rows = await conn.execute(
         text(

@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 
 import type { AssetFilter, AssetSort } from '../api/types';
+import { t } from '../i18n/strings';
 import { DEFAULT_FILTER, normalizeFilter } from '../lib/filter';
+import { rememberGroupCount } from './faceGroups';
+import { toast } from './toast';
 
 export type BrowseMode = 'browse' | 'duplicates' | 'similar';
 
@@ -19,6 +22,12 @@ interface BrowseState {
   applyView: (filter: AssetFilter, sort: AssetSort) => void;
   /** Show one folder: drops every other filter, the set, the search and the duplicate or similar view; keeps the sort. */
   chooseFolder: (id: number, includeSubfolders?: boolean) => void;
+  /** Show one person's photos: like chooseFolder, drops every other filter, the set, the search and the duplicate or similar view. */
+  showPerson: (id: number) => void;
+  /** Show the photos of one group of unnamed faces, the same way. `count` (faces) is for the chip. */
+  showGroup: (id: number, count?: number) => void;
+  /** The shown group is gone (rebuilt): show all photos, with a short message when `notify`. */
+  dropGroup: (notify: boolean) => void;
   showAll: () => void;
   clearFilters: () => void;
   setSort: (sort: AssetSort) => void;
@@ -52,6 +61,29 @@ export const useBrowse = create<BrowseState>((set) => ({
       mode: 'browse',
       similarTo: null,
     })),
+  showPerson: (id) =>
+    set((s) => ({
+      filter: { ...DEFAULT_FILTER, person_ids: [id] },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      search: '',
+      mode: 'browse',
+      similarTo: null,
+    })),
+  showGroup: (id, count) => {
+    if (count !== undefined) rememberGroupCount(id, count);
+    set((s) => ({
+      filter: { ...DEFAULT_FILTER, face_cluster_id: id },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      search: '',
+      mode: 'browse',
+      similarTo: null,
+    }));
+  },
+  dropGroup: (notify) => {
+    if (useBrowse.getState().filter.face_cluster_id === undefined) return;
+    useBrowse.getState().showAll();
+    if (notify) toast(t('groupShownGone'));
+  },
   showAll: () =>
     set((s) => ({
       filter: { ...DEFAULT_FILTER },

@@ -64,3 +64,11 @@ export function showMenuAt(el: Element, items: MenuItem[], place: 'inside' | 'be
 }
 
 export const closeMenu = (): void => useContextMenu.getState().close();
+
+/** The Menu key or Shift+F10 on an element: show its menu below it. Returns true when it did. */
+export function menuKey(e: { key: string; shiftKey: boolean; currentTarget: Element; preventDefault: () => void }, items: MenuItem[]): boolean {
+  if (e.key !== 'ContextMenu' && !(e.key === 'F10' && e.shiftKey)) return false;
+  e.preventDefault();
+  showMenuAt(e.currentTarget, items);
+  return true;
+}
