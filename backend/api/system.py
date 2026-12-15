@@ -129,21 +129,32 @@ async def list_scan_issues(
 # ---- Jobs
 
 
+# Joins, not a correlated NOT EXISTS inside count(*) FILTER (that cannot become a join
+# and took minutes with many replaced failed jobs).
+JOB_SUMMARY_SQL = (
+    "SELECT t.job_type, t.executor, coalesce(c.queued, 0) AS queued,"
+    " coalesce(c.running, 0) AS running, coalesce(f.failed, 0) AS failed"
+    " FROM job_types t"
+    " LEFT JOIN (SELECT job_type,"
+    "  count(*) FILTER (WHERE status = 'queued') AS queued,"
+    "  count(*) FILTER (WHERE status = 'running') AS running"
+    "  FROM jobs WHERE status IN ('queued', 'running') GROUP BY job_type) c USING (job_type)"
+    " LEFT JOIN (SELECT j.job_type, count(*) AS failed FROM jobs j"
+    "  WHERE j.status = 'failed' AND NOT EXISTS ("
+    "   SELECT 1 FROM jobs n WHERE n.job_type = j.job_type"
+    "   AND n.dedupe_key = j.dedupe_key AND n.id > j.id)"
+    "  GROUP BY j.job_type) f USING (job_type)"
+    " ORDER BY t.job_type"
+)
+
+
 @router.get("/jobs/summary", operation_id="getJobSummary", **role("member"))
 async def get_job_summary(user: User, engine: Engine) -> dict:
-    async with engine.connect() as conn:
-        rows = await conn.execute(
-            text(
-                "SELECT t.job_type, t.executor,"
-                " count(*) FILTER (WHERE j.status = 'queued') AS queued,"
-                " count(*) FILTER (WHERE j.status = 'running') AS running,"
-                " count(*) FILTER (WHERE j.status = 'failed' AND NOT EXISTS ("
-                "  SELECT 1 FROM jobs n WHERE n.job_type = j.job_type"
-                "  AND n.dedupe_key = j.dedupe_key AND n.id > j.id)) AS failed"
-                " FROM job_types t LEFT JOIN jobs j ON j.job_type = t.job_type"
-                " GROUP BY t.job_type, t.executor ORDER BY t.job_type"
-            )
-        )
+    # begin(): the timeout is transaction-local (set_config(..., true)), so it never
+    # stays on the pooled connection.
+    async with engine.begin() as conn:
+        await conn.execute(text("SELECT set_config('statement_timeout', '10s', true)"))
+        rows = await conn.execute(text(JOB_SUMMARY_SQL))
         return {"items": [dict(r) for r in rows.mappings()]}
 
 
@@ -158,15 +169,21 @@ async def list_jobs(
 ) -> dict:
     fp = fingerprint("jobs", status, job_type)
     after = decode_cursor(cursor, fp, "none")
+    # a failed job that a newer job with the same key replaced is not listed
+    replaced_filter = (
+        " AND jobs.status = 'failed' AND NOT EXISTS ("
+        "  SELECT 1 FROM jobs n WHERE n.job_type = jobs.job_type"
+        "  AND n.dedupe_key = jobs.dedupe_key AND n.id > jobs.id)"
+        if status == "failed"
+        else ""
+    )
     async with engine.connect() as conn:
         rows = (
             await conn.execute(
                 text(
                     f"SELECT {JOB_COLUMNS} FROM jobs WHERE id < :after"
                     " AND (CAST(:status AS text) IS NULL OR status = :status)"
-                    " AND (CAST(:status AS text) IS DISTINCT FROM 'failed' OR NOT EXISTS ("
-                    "  SELECT 1 FROM jobs n WHERE n.job_type = jobs.job_type"
-                    "  AND n.dedupe_key = jobs.dedupe_key AND n.id > jobs.id))"
+                    f"{replaced_filter}"
                     " AND (CAST(:jt AS text) IS NULL OR job_type = :jt)"
                     " ORDER BY id DESC LIMIT :lim"
                 ),

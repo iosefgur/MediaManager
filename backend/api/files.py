@@ -39,7 +39,7 @@ def _folder_dict(r) -> dict:
     return {
         k: r[k]
         for k in ("id", "parent_id", "name", "relative_path", "folder_count", "asset_count",
-                  "total_file_count", "total_bytes")
+                  "total_file_count", "total_bytes", "total_local_file_count", "total_local_bytes")
     }
 
 
@@ -363,6 +363,7 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
     return {
         "id": row["id"], "parent_id": parent["id"], "name": name, "relative_path": row["relative_path"],
         "folder_count": 0, "asset_count": 0, "total_file_count": 0, "total_bytes": 0,
+        "total_local_file_count": 0, "total_local_bytes": 0,
         "batch_id": batch_id,
     }
 

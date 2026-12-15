@@ -643,6 +643,10 @@ async def test_create_folder(client, users, engine, ul, writable, settings):
     assert (f["name"], f["parent_id"], f["relative_path"], f["folder_count"], f["asset_count"],
             f["total_file_count"], f["total_bytes"]) == ("05 Trip", year, "2030/05 Trip", 0, 0, 0, 0)
     assert (library / "2030" / "05 Trip").is_dir()
+    import yaml
+    from pathlib import Path
+    spec = yaml.safe_load((Path(__file__).parents[3] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
+    assert set(spec["components"]["schemas"]["Folder"]["required"]) <= set(f)
     in_db = await row(engine, "SELECT id, parent_id FROM folders WHERE id = :i", i=f["id"])
     assert in_db["parent_id"] == year
     # one batch with one done operation, which the batch list shows as undoable

@@ -107,6 +107,34 @@ async def test_job_summary_list_and_retry(client, users, engine, settings):
     assert (ro.status_code, ro.json()["code"]) == (409, "library_read_only")
 
 
+async def test_many_replaced_failed_jobs_use_joins(client, users, engine):
+    from backend.api.system import JOB_SUMMARY_SQL
+
+    admin, member = users["root"][1], users["ann"][1]
+    async with engine.begin() as conn:
+        # 3000 keys: a failed job and a newer failed job with the same key
+        await conn.execute(text(
+            "INSERT INTO jobs (job_type, dedupe_key, priority, max_attempts, status, finished_at)"
+            " SELECT 'make_previews', 'asset:' || (g % 3000), 0, 3, 'failed', now()"
+            " FROM generate_series(1, 6000) g ORDER BY g"
+        ))
+        lone = (await conn.execute(text(
+            "INSERT INTO jobs (job_type, dedupe_key, priority, max_attempts, status, finished_at)"
+            " VALUES ('derive_tags', 'asset:lone', 0, 3, 'failed', now()) RETURNING id"
+        ))).scalar_one()
+        await conn.execute(text("ANALYZE jobs"))
+    # keys repeat only twice, so the older 3000 are replaced and the newer 3000 still count
+    rows = {r["job_type"]: r for r in (await client.get("/jobs/summary", headers=member)).json()["items"]}
+    assert rows["make_previews"]["failed"] == 3000 and rows["derive_tags"]["failed"] == 1
+    page = (await client.get("/jobs", headers=admin, params={"status": "failed", "limit": 500})).json()
+    assert len(page["items"]) == 500 and page["next_cursor"]
+    only = (await client.get("/jobs", headers=admin, params={"status": "failed", "job_type": "derive_tags"})).json()
+    assert [j["id"] for j in only["items"]] == [lone]
+    async with engine.connect() as conn:
+        plan = "\n".join(r[0] for r in await conn.execute(text("EXPLAIN " + JOB_SUMMARY_SQL)))
+    assert "SubPlan" not in plan
+
+
 # ---- WebSocket
 
 

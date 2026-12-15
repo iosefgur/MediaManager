@@ -218,6 +218,19 @@ async def test_folders_list_totals_and_hide_hidden_ones(client, users, hl):
     assert names == sorted(names, key=str.lower)
 
 
+async def test_folders_list_has_every_required_key_of_the_schema(client, users, hl):
+    import yaml
+    from pathlib import Path
+
+    spec = yaml.safe_load((Path(__file__).parents[3] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
+    required = set(spec["components"]["schemas"]["Folder"]["required"])
+    items = (await client.get("/folders", headers=H(users, "ann"))).json()["items"]
+    assert items
+    for f in items:
+        assert required <= set(f), required - set(f)
+        assert isinstance(f["total_local_file_count"], int) and isinstance(f["total_local_bytes"], int)
+
+
 async def test_a_folder_total_counts_a_photo_with_two_copies_twice(client, users, hl):
     ann = H(users, "ann")
     top = next(f for f in (await client.get("/folders", headers=ann)).json()["items"] if f["name"] == "HidTest")
