@@ -60,3 +60,10 @@ export function baseName(path: string): string {
 export function formatMonthYear(y: number, m: number): string {
   return new Intl.DateTimeFormat(LOCALE, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.UTC(y, m - 1, 1));
 }
+
+/** "Jun" for a period like "2019-06". */
+export function formatMonthShort(period: string): string {
+  const p = parts(`${period}-01`);
+  if (!p) return period;
+  return new Intl.DateTimeFormat(LOCALE, { month: 'short', timeZone: 'UTC' }).format(Date.UTC(p.y, p.m - 1, 1));
+}

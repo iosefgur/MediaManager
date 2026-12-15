@@ -39,6 +39,9 @@ interface Props {
   startId: number;
   hasMore: boolean;
   loadMore: () => void;
+  /** Photos precede the first loaded one; `loadPrev` reads the page before it. */
+  hasPrev?: boolean;
+  loadPrev?: () => void;
   onPatch: (id: number, patch: Partial<AssetSummary>) => void;
   onClose: (lastId: number) => void;
   /** The photo on screen changed (for the navigation history). */
@@ -57,7 +60,7 @@ function typing(target: EventTarget | null): boolean {
 export const IDLE_MS = 2000;
 const ROTATIONS = [0, 90, 180, 270] as const;
 
-export function Viewer({ items, startId, hasMore, loadMore, onPatch, onClose, onNavigate, onSlideshow }: Props) {
+export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loadPrev, onPatch, onClose, onNavigate, onSlideshow }: Props) {
   const canEditFiles = canChangeFiles(useSession((s) => s.user));
   const [id, setId] = useState(startId);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
@@ -294,13 +297,33 @@ export function Viewer({ items, startId, hasMore, loadMore, onPatch, onClose, on
     if (hasMore && index >= items.length - 5) loadMore();
   }, [index, items.length, hasMore, loadMore]);
 
+  // Near the first loaded photo, get the page before it.
+  useEffect(() => {
+    if (hasPrev && index <= 4) loadPrev?.();
+  }, [index, hasPrev, loadPrev, items.length]);
+
+  // A step back past the first loaded photo waits for the page before it, then goes on.
+  const stepBack = useRef(false);
   const go = useCallback(
     (to: number) => {
+      if (to < 0 && hasPrev && items.length > 0 && items[0]!.id === id) {
+        stepBack.current = true;
+        loadPrev?.();
+        return;
+      }
       const target = items[Math.max(0, Math.min(items.length - 1, to))];
       if (target && target.id !== id) setId(target.id);
     },
-    [items, id],
+    [items, id, hasPrev, loadPrev],
   );
+  useEffect(() => {
+    if (!stepBack.current) return;
+    const at = items.findIndex((i) => i.id === id);
+    if (at > 0) {
+      stepBack.current = false;
+      setId(items[at - 1]!.id);
+    } else if (!hasPrev) stepBack.current = false;
+  }, [items, id, hasPrev]);
 
   const saveState = useCallback(
     async (patch: { rating?: number | null; is_favourite?: boolean }) => {
@@ -479,7 +502,7 @@ export function Viewer({ items, startId, hasMore, loadMore, onPatch, onClose, on
   function viewerMenu(): MenuItem[] {
     const ui = useUi.getState();
     return [
-      { id: 'v-prev', label: t('viewerPrev'), hint: '←', disabled: index <= 0, onSelect: () => go(index - 1) },
+      { id: 'v-prev', label: t('viewerPrev'), hint: '←', disabled: index <= 0 && !hasPrev, onSelect: () => go(index - 1) },
       { id: 'v-next', label: t('viewerNext'), hint: '→', disabled: index >= items.length - 1 && !hasMore, onSelect: () => go(index + 1) },
       { id: 'v-sep1', separator: true },
       {
@@ -629,7 +652,7 @@ export function Viewer({ items, startId, hasMore, loadMore, onPatch, onClose, on
             ⛶
           </button>
         </header>
-        <button type="button" className="nav prev" onClick={() => go(index - 1)} disabled={index <= 0} aria-label={t('viewerPrev')}>
+        <button type="button" className="nav prev" onClick={() => go(index - 1)} disabled={index <= 0 && !hasPrev} aria-label={t('viewerPrev')}>
           ‹
         </button>
         <button type="button" className="nav next" onClick={() => go(index + 1)} disabled={index >= items.length - 1 && !hasMore} aria-label={t('viewerNext')}>

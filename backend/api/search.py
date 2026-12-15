@@ -236,7 +236,7 @@ async def list_similar_assets(
             ).first()
         )
         if own is None:
-            return {"items": [], "next_cursor": None}
+            return {"items": [], "next_cursor": None, "prev_cursor": None}
         where, p = await build_where(conn, AssetFilter(), user)
         where.append("a.id <> :self")
         nearest = await _nearest(
@@ -245,4 +245,5 @@ async def list_similar_assets(
             model_id, limit, {"self": id},
         )
         summaries = await _summaries(conn, [i for i, _ in nearest], user.id)
-    return {"items": [summaries[i] for i, _ in nearest if i in summaries], "next_cursor": None}
+    return {"items": [summaries[i] for i, _ in nearest if i in summaries],
+            "next_cursor": None, "prev_cursor": None}

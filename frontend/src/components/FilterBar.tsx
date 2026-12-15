@@ -5,7 +5,15 @@ import { isNarrowed } from '../lib/filter';
 import { useBrowse } from '../state/browse';
 import { TagPicker } from './TagPicker';
 
-const SORTS: AssetSort[] = ['taken_desc', 'taken_asc', 'added_desc', 'name_asc'];
+/** Why the sort cannot be chosen in this view, or undefined when it can. */
+export function sortDisabledReason(mode: string, search: string): string | undefined {
+  if (mode === 'similar') return t('reasonSortSimilar');
+  if (mode === 'duplicates') return t('reasonSortDuplicates');
+  if (search) return t('reasonSortSearch');
+  return undefined;
+}
+
+export const SORTS: AssetSort[] = ['taken_desc', 'taken_asc', 'added_desc', 'name_asc'];
 
 const NO_TAGS: number[] = [];
 
@@ -23,6 +31,8 @@ export function FilterBar() {
   const setMode = useBrowse((s) => s.setMode);
   const tagIds = filter.tag_ids ?? NO_TAGS;
   const inSet = filter.set_id !== undefined;
+  const search = useBrowse((s) => s.search);
+  const sortReason = sortDisabledReason(mode, search);
 
   const nameOf = useTagNames(tagIds);
 
@@ -68,15 +78,20 @@ export function FilterBar() {
             <option value="false">{t('gpsNo')}</option>
           </select>
         </label>
-        <label className={on(sort !== 'taken_desc')}>
+        <label className={on(sort !== 'taken_desc' && !sortReason)} title={sortReason}>
           {t('sort')}
-          <select value={sort} onChange={(e) => setSort(e.target.value as AssetSort)}>
+          <select value={sort} disabled={!!sortReason} aria-describedby={sortReason ? 'sort-reason' : undefined} onChange={(e) => setSort(e.target.value as AssetSort)}>
             {(inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((s) => (
               <option key={s} value={s}>
                 {t(`sort_${s}` as StringKey)}
               </option>
             ))}
           </select>
+          {sortReason && (
+            <span id="sort-reason" className="hint">
+              {sortReason}
+            </span>
+          )}
         </label>
         <div className="checks">
           <label className={`check${on(!!filter.favourite, true)}`}>

@@ -23,9 +23,9 @@ import { handleEvent, useLive } from '../state/events';
 import { beginDecision, endDecision, useGroupCounts } from '../state/faceGroups';
 import { useToasts } from '../state/toast';
 
-const people = [{ id: 1, name: 'Sam', cover_face_id: null, confirmed_count: 2, suggested_count: 0, revision: 1 }];
+const people = [{ id: 1, name: 'Sam', cover_face_id: null, confirmed_count: 2, suggested_count: 0, photo_count: 5, revision: 1 }];
 const groupPage = (ids: number[], next: string | null) => ({
-  data: { items: ids.map((id) => ({ id, face_count: id + 1, sample_face_ids: [] })), next_cursor: next },
+  data: { items: ids.map((id) => ({ id, face_count: id + 1, photo_count: id * 2, sample_face_ids: [] })), next_cursor: next },
   response: { ok: true },
 });
 
@@ -135,7 +135,7 @@ describe('people panel', () => {
     cards[0]!.focus();
     await userEvent.keyboard('{ContextMenu}');
     const items = useContextMenu.getState().items;
-    expect(items.map((i) => i.label)).toEqual(['Show photos', 'Open']);
+    expect(items.map((i) => i.label)).toEqual(['Show photos (14)', 'Open']);
     act(() => items[0]!.onSelect!());
     expect(useBrowse.getState().filter.face_cluster_id).toBe(7);
     expect(useGroupCounts.getState().counts[7]).toBe(8);

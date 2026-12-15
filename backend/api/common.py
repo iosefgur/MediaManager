@@ -38,15 +38,27 @@ def fingerprint(*parts: Any) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def encode_cursor(fp: str, key: Any, last_id: int) -> str:
+def encode_cursor(fp: str, key: Any, last_id: int, direction: str = "f") -> str:
+    """`direction` b means "the page before this row"; forward cursors stay as they were."""
     if isinstance(key, datetime):
         key = key.isoformat()
-    raw = json.dumps({"f": fp, "k": key, "i": last_id}, separators=(",", ":"))
+    body: dict = {"f": fp, "k": key, "i": last_id}
+    if direction == "b":
+        body["d"] = "b"
+    raw = json.dumps(body, separators=(",", ":"))
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
 def decode_cursor(cursor: str | None, fp: str, kind: str = "int") -> tuple[Any, int] | None:
     """`kind` is the type of the sort key: int, text, timestamp, timestamptz or none."""
+    got = decode_cursor_dir(cursor, fp, kind)
+    return None if got is None else (got[0], got[1])
+
+
+def decode_cursor_dir(
+    cursor: str | None, fp: str, kind: str = "int"
+) -> tuple[Any, int, str] | None:
+    """Like `decode_cursor`, with the direction: "f" (also for cursors made without one) or "b"."""
     if cursor is None:
         return None
     bad = ApiError(422, "invalid_cursor", "the cursor is not valid for these parameters")
@@ -56,6 +68,9 @@ def decode_cursor(cursor: str | None, fp: str, kind: str = "int") -> tuple[Any, 
         if data["f"] != fp or isinstance(last_id, bool) or not isinstance(last_id, int):
             raise bad
         if last_id < 0:
+            raise bad
+        direction = data.get("d", "f")
+        if direction not in ("f", "b"):
             raise bad
         if key is not None:
             if kind in ("timestamp", "timestamptz"):
@@ -70,7 +85,7 @@ def decode_cursor(cursor: str | None, fp: str, kind: str = "int") -> tuple[Any, 
         raise
     except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError) as exc:
         raise bad from exc
-    return key, last_id
+    return key, last_id, direction
 
 
 async def audit(

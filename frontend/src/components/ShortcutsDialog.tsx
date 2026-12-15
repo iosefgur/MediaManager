@@ -13,6 +13,7 @@ export const GROUPS: { title: StringKey; rows: Row[] }[] = [
       ['F11 / Esc', 'keyFullscreen'],
       ['/ or Ctrl+F', 'keySearch'],
       ['Alt+← / Alt+→', 'keyHistory'],
+      ['Alt+Home', 'keyAllPhotos'],
       ['?', 'keyHelp'],
       ['Menu / Shift+F10', 'keyContext'],
     ],
@@ -20,7 +21,8 @@ export const GROUPS: { title: StringKey; rows: Row[] }[] = [
   {
     title: 'keysBrowse',
     rows: [
-      ['← → ↑ ↓ Home End PgUp PgDn', 'keyMove'],
+      ['← → ↑ ↓ PgUp PgDn', 'keyMove'],
+      ['Home / End', 'keyListNav'],
       ['Enter', 'keyOpen'],
       ['Space / Ctrl+A / Esc', 'keySelect'],
       ['Ctrl+wheel', 'keySize'],
@@ -36,6 +38,17 @@ export const GROUPS: { title: StringKey; rows: Row[] }[] = [
       ['Enter / Space', 'keyTreeChoose'],
       ['Home / End', 'keyTreeEnds'],
     ],
+  },
+  {
+    title: 'keysDates',
+    rows: [
+      ['↑ ↓ Home End', 'keyDateStrip'],
+      ['→ ← Enter', 'keyDateStripMonths'],
+    ],
+  },
+  {
+    title: 'keysFaces',
+    rows: [['← → ↑ ↓ Enter', 'keyFaces']],
   },
   {
     title: 'keysViewer',

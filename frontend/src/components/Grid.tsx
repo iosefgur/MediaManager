@@ -8,7 +8,9 @@ import { t } from '../i18n/strings';
 import { formatDay } from '../lib/format';
 import { buildRows, columnsFor, dayOf, moveVertical, rowIndexOf, type Row } from '../lib/gridRows';
 import { anchoredTop, buildJustifiedRows } from '../lib/justified';
+import { captureAnchor, restoreAnchor, type Anchor } from '../lib/keepPosition';
 import { wheelThumb } from '../lib/thumbSize';
+import { setEdges } from '../state/listNav';
 import { useSelection } from '../state/selection';
 import { setTopDay } from '../state/topDay';
 import { Thumb } from './Thumb';
@@ -31,6 +33,13 @@ interface Props {
   loading: boolean;
   hasMore: boolean;
   loadMore: () => void;
+  /** The loaded photos do not start at the top of the list; photos above are read when the view nears the first one. */
+  hasPrev?: boolean;
+  loadPrev?: () => void;
+  /** Photos were added above the first one: keep what is on screen where it is. */
+  prepended?: { tick: number; count: number };
+  /** Home and End: return true when the real start or end of the list was asked for (not only the loaded part). */
+  onEdge?: (edge: 'top' | 'end', extend: boolean) => boolean;
   onOpen: (index: number) => void;
   /** Set order: Alt+arrows and dragging move photos. */
   reorderable?: boolean;
@@ -39,6 +48,8 @@ interface Props {
   showCopies?: boolean;
   /** Ctrl+wheel asks for another thumbnail size. */
   onCellChange?: (cell: number) => void;
+  /** Shown next to the scroll bar (the date strip). */
+  strip?: React.ReactNode;
   /** Lets the page read and set the scroll position (for the navigation history). */
   apiRef?: React.MutableRefObject<GridApi | null>;
 }
@@ -48,6 +59,10 @@ export interface GridApi {
   setScroll: (top: number) => void;
   /** True when the list is long enough to scroll to `top`. */
   canReach: (top: number) => boolean;
+  /** Bring the photo at `index` into view; false if it is not loaded. */
+  scrollToIndex: (index: number, align?: 'auto' | 'start' | 'center') => boolean;
+  /** Scroll by almost one screen. */
+  page: (direction: 1 | -1) => void;
 }
 
 const Cell = memo(function Cell(props: {
@@ -92,7 +107,7 @@ const Cell = memo(function Cell(props: {
 });
 
 export function Grid(props: Props) {
-  const { items, cell, layout, grouped, loading, hasMore, loadMore, onOpen, reorderable, onMove, emptyText, showCopies, onCellChange, apiRef, onContext, onEdit } = props;
+  const { items, cell, layout, grouped, loading, hasMore, loadMore, hasPrev = false, loadPrev, prepended, onEdge, onOpen, reorderable, onMove, emptyText, showCopies, onCellChange, apiRef, onContext, onEdit, strip } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(900);
   const square = layout === 'square';
@@ -128,19 +143,39 @@ export function Grid(props: Props) {
   });
   useEffect(() => virtualizer.measure(), [size, rows, virtualizer]);
 
+  // The grid's own handles for the page: read and set the scroll position, and bring a photo into view.
+  const hasPrevRef = useRef(hasPrev);
+  hasPrevRef.current = hasPrev;
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
   useEffect(() => {
     if (!apiRef) return;
     apiRef.current = {
-      getScroll: () => scroller.current?.scrollTop ?? 0,
+      // A window that does not start at the top of the list has no position that could be restored later.
+      getScroll: () => (hasPrevRef.current ? 0 : (scroller.current?.scrollTop ?? 0)),
       setScroll: (top) => {
         if (scroller.current) scroller.current.scrollTop = top;
       },
       canReach: (top) => !!scroller.current && scroller.current.scrollHeight - scroller.current.clientHeight >= top,
+      scrollToIndex: (index, align = 'auto') => {
+        const r = rowIndexOf(rowsRef.current, index);
+        if (r < 0) return false;
+        if (index === 0 && r <= 1 && align !== 'auto') {
+          if (scroller.current) scroller.current.scrollTop = 0;
+          return true;
+        }
+        virtualizer.scrollToIndex(r, { align });
+        return true;
+      },
+      page: (direction) => {
+        const el = scroller.current;
+        if (el) el.scrollTop += direction * Math.max(60, el.clientHeight - 60);
+      },
     };
     return () => {
       apiRef.current = null;
     };
-  }, [apiRef]);
+  }, [apiRef, virtualizer]);
 
   // Ctrl+wheel: another thumbnail size, keeping the row under the pointer where it was.
   const carry = useRef(0);
@@ -182,6 +217,41 @@ export function Grid(props: Props) {
   const topDay = grouped && topRow ? (topRow.kind === 'header' ? topRow.day : items[topRow.start] ? dayOf(items[topRow.start]!) : null) : null;
   useEffect(() => setTopDay(topDay), [topDay]);
   useEffect(() => () => setTopDay(null), []);
+
+  // Photos added above the first one: put the photo that was at the top of the view back where it was.
+  const keep = useRef<Anchor | null>(null);
+  const seenTick = useRef(prepended?.tick ?? 0);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    if (prepended && prepended.tick !== seenTick.current) {
+      seenTick.current = prepended.tick;
+      const was = keep.current;
+      const top = was ? restoreAnchor(rows, items, was, size, GAP, HEADER_HEIGHT) : null;
+      if (top !== null) {
+        el.scrollTop = top;
+        // The height of the list follows after the next render.
+        requestAnimationFrame(() => {
+          el.scrollTop = top;
+        });
+      }
+    }
+    // Only a window that can grow upwards needs an anchor.
+    keep.current = hasPrev ? captureAnchor(rows, items, el.scrollTop, size, GAP, HEADER_HEIGHT) : null;
+  });
+
+  // Where the view is, for the title bar's buttons.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    setEdges(offset <= 1 && !hasPrev, !hasMore && offset + el.clientHeight >= el.scrollHeight - 2);
+  }, [offset, hasPrev, hasMore, rows]);
+  useEffect(() => () => setEdges(true, true), []);
+
+  // Near the first loaded photo with more above: read the page before it.
+  useEffect(() => {
+    if (hasPrev && !loading && loadPrev && rows.length > 0 && firstVisible <= 3) loadPrev();
+  }, [hasPrev, loading, loadPrev, rows.length, firstVisible]);
 
   // Thumbnails about one screen ahead in the direction of scrolling are fetched quietly, behind
   // everything on screen, and dropped when the person scrolls elsewhere.
@@ -294,11 +364,11 @@ export function Grid(props: Props) {
         break;
       case 'Home':
         e.preventDefault();
-        move(0, e.shiftKey);
+        if (!onEdge?.('top', e.shiftKey)) move(0, e.shiftKey);
         break;
       case 'End':
         e.preventDefault();
-        move(items.length - 1, e.shiftKey);
+        if (!onEdge?.('end', e.shiftKey)) move(items.length - 1, e.shiftKey);
         break;
       case 'PageDown':
         e.preventDefault();
@@ -471,6 +541,7 @@ export function Grid(props: Props) {
         </div>
         {hasMore && loading && items.length > 0 && <p className="loading-more">{t('loadMore')}</p>}
       </div>
+      {strip}
     </div>
   );
 }

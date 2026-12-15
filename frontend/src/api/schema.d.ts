@@ -127,7 +127,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Browse photos with a filter. This changes nothing; it is a POST because filters are large. */
+        /**
+         * Browse photos with a filter. This changes nothing; it is a POST because filters are large.
+         * @description Without `start` or `cursor` the page begins at the top of the list. `start` begins it elsewhere in the same list (same photos, same order). From any page, pass `next_cursor` or `prev_cursor` back as `cursor` to read the page after or before it; the cursor knows its direction. `items` are always in the order of `sort`, also on a page read backwards.
+         *
+         *     A cursor belongs to the filter, the sort and the user, not to `start` or `limit`: send the same `filter` and `sort` (else 422 `invalid_cursor`), leave `start` out, and change `limit` freely. `start` together with a `cursor` is 422 `validation_failed`. Photos can move or appear between two requests, so drop repeated IDs.
+         */
         post: operations["queryAssets"];
         delete?: never;
         options?: never;
@@ -144,7 +149,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Photo counts per year, month or day for a filter, used to size the scroll bar. Changes nothing. */
+        /**
+         * Photo counts per year, month or day for a filter, used to size the scroll bar. Changes nothing.
+         * @description The bucket counts plus `undated_count` are the number of photos `queryAssets` lists for the same filter, whatever the filter (also `set_id`, `person_ids` and `face_cluster_id`), the sort and `group_by`. Use this sum as the total of a list. Each photo is counted once.
+         */
         post: operations["getTimeline"];
         delete?: never;
         options?: never;
@@ -219,7 +227,7 @@ export interface paths {
         };
         /**
          * Photos that look like this one, best first. Works while the AI worker is off.
-         * @description One page only. `items` is empty if this photo has no embedding yet. Hidden photos are never returned (an original would otherwise be the best match for its edited photo).
+         * @description One page only, with both cursors null and no total; every photo is more or less similar, so show "best N". `items` is empty if this photo has no embedding yet. Hidden photos are never returned (an original would otherwise be the best match for its edited photo).
          */
         get: operations["listSimilarAssets"];
         put?: never;
@@ -408,7 +416,8 @@ export interface paths {
          *     - `not_ready`: no photo has an embedding of the active search model yet.
          *
          *     The search never waits longer than 3 seconds for the worker, and never fails because of it.
-         *     Results are ranked, so there is one page only.
+         *     Results are ranked, so there is one page only and no total: show the number of items, as
+         *     "best N" when it equals `limit`.
          */
         post: operations["searchAssets"];
         delete?: never;
@@ -529,7 +538,7 @@ export interface paths {
         };
         /**
          * Photos that exist as two or more identical visible files in the library. Report only; nothing is deleted.
-         * @description Only present, visible library files are counted and listed; hidden files and local files (see Two roots) are not. A local file is the app's own output, not a copy in the library.
+         * @description Only present, visible library files are counted and listed; hidden files and local files (see Two roots) are not. A local file is the app's own output, not a copy in the library. There is no total: show the number loaded, with "+" while `next_cursor` is not null.
          */
         get: operations["listDuplicates"];
         put?: never;
@@ -1569,7 +1578,7 @@ export interface components {
         ];
         Error: {
             /** @enum {string} */
-            code: "validation_failed" | "invalid_cursor" | "selection_too_large" | "unauthenticated" | "invalid_credentials" | "account_locked" | "forbidden" | "not_found" | "preview_not_ready" | "image_unreadable" | "file_missing" | "revision_conflict" | "conflict" | "already_exists" | "already_running" | "already_closed" | "nothing_to_undo" | "person_merged" | "person_in_use" | "model_mismatch" | "library_read_only" | "library_unavailable" | "local_file" | "output_unavailable" | "gemini_disabled" | "lease_lost" | "payload_too_large" | "internal_error" | "unavailable";
+            code: "validation_failed" | "invalid_cursor" | "selection_too_large" | "unauthenticated" | "invalid_credentials" | "account_locked" | "forbidden" | "not_found" | "asset_not_in_list" | "preview_not_ready" | "image_unreadable" | "file_missing" | "revision_conflict" | "conflict" | "already_exists" | "already_running" | "already_closed" | "nothing_to_undo" | "person_merged" | "person_in_use" | "model_mismatch" | "library_read_only" | "library_unavailable" | "local_file" | "output_unavailable" | "gemini_disabled" | "lease_lost" | "payload_too_large" | "internal_error" | "unavailable";
             /** @description English text for developers; clients translate by code. */
             message: string;
             /** @description For example current_revision, or fields with their problems. */
@@ -1589,6 +1598,20 @@ export interface components {
          * @enum {string}
          */
         AssetSort: "taken_desc" | "taken_asc" | "added_desc" | "name_asc" | "set_order";
+        /** @description Where the first page begins; give exactly one form. `period` and `at: undated` need a sort by date (`taken_desc` or `taken_asc`), else 422 `validation_failed`; `asset_id` and `at: end` work with every sort, including `set_order`. If no photo lies at or after a `period` or `at: undated`, the answer is the last page, as for `at: end`; so it is empty only if the whole list is. */
+        AssetStart: {
+            /** @description A year, month or day, as in the `getTimeline` buckets. Begins at the first photo, in the order of `sort`, that is in this period or comes after it: with `taken_desc` the newest photo of the period, or else the next older one; with `taken_asc` the oldest, or else the next newer one. With no dated photo left, the undated ones follow. A date that does not exist is 422 `validation_failed`. */
+            period: string;
+        } | {
+            /** @description Begins at this photo, which is the first item. 404 `asset_not_in_list` if the filter does not list it, whatever the reason (unknown, hidden, missing, not matching). 404 `not_found` still means the set or face group of the filter is gone. */
+            asset_id: components["schemas"]["Id"];
+        } | {
+            /**
+             * @description `undated`: begins at the first photo without a date; these come last in both date sorts. `end`: the last `limit` photos of the list.
+             * @enum {string}
+             */
+            at: "undated" | "end";
+        };
         /** @description All given conditions must hold. An empty filter means the whole library. `undated`, `favourite` and `unreadable` are conditions only when true; false means the same as leaving them out. `has_location` works both ways. `missing` is different: false, the default, leaves out photos whose files are all gone. An unknown or deleted `set_id`, or an unknown or replaced `face_cluster_id`, is 404 `not_found` in every operation that runs the filter. */
         AssetFilter: {
             /** Format: date */
@@ -1669,9 +1692,13 @@ export interface components {
             is_favourite: boolean;
             rating: number | null;
         };
+        /** @description A null cursor means nothing lies in that direction. A cursor that is not null can still give an empty page if photos left the list. An empty page has both cursors null and says nothing about the opposite direction. */
         AssetPage: {
             items: components["schemas"]["AssetSummary"][];
+            /** @description For the page after the last item. */
             next_cursor: string | null;
+            /** @description For the page before the first item. */
+            prev_cursor: string | null;
         };
         AssetDetail: components["schemas"]["AssetSummary"] & {
             /** @description For date and location changes. */
@@ -1935,6 +1962,8 @@ export interface components {
             confirmed_count: number;
             /** @description Faces waiting for confirmation. */
             suggested_count: number;
+            /** @description Photos that `queryAssets` lists for the filter `person_ids` = [this person] and nothing else: confirmed faces only, each photo once, without photos whose files are all missing. */
+            photo_count: number;
             revision: components["schemas"]["Revision"];
         };
         /** @enum {string} */
@@ -2681,6 +2710,8 @@ export interface operations {
                 "application/json": {
                     filter?: components["schemas"]["AssetFilter"];
                     sort?: components["schemas"]["AssetSort"];
+                    start?: components["schemas"]["AssetStart"];
+                    /** @description `next_cursor` or `prev_cursor` of an earlier page. */
                     cursor?: string | null;
                     /** @default 200 */
                     limit?: number;
@@ -4061,6 +4092,8 @@ export interface operations {
                             id: components["schemas"]["Id"];
                             /** @description Faces without a decision. */
                             face_count: number;
+                            /** @description Photos that `queryAssets` lists for the filter `face_cluster_id` = this group and nothing else. Can be 0 if the files are all missing. */
+                            photo_count: number;
                             sample_face_ids: components["schemas"]["Id"][];
                         }[];
                         next_cursor: string | null;

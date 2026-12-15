@@ -354,6 +354,17 @@ Not undoable in this version, so the client asks before doing them: deleting a t
 
 **View history (client only).** Folder, filter, sort, timeline position and selected photo form a back/forward history (Alt+Left/Alt+Right and the mouse back/forward buttons). It changes nothing on the server and needs no contract.
 
+## Photo lists: positions and counts
+
+**Both directions** (`queryAssets`, openapi.yaml `AssetStart`, `AssetPage`). The cursor holds the direction besides the fingerprint (filter, sort, user), sort key and ID; a cursor without a direction, made before this change, reads forwards. `start` and `limit` are not in the fingerprint.
+
+- *Backwards:* the opposite of the sort, including the nulls (`taken_desc` becomes `taken_at ASC NULLS FIRST, id ASC`), `limit` + 1 rows, then reversed. Before a dated photo come only dated ones; before an undated photo come the undated ones on the near side of its ID and every dated one.
+- *`start`:* `asset_id` reads the photo's sort key with the conditions of the filter (no row: 404 `asset_not_in_list`) and begins at that key and ID, inclusive. `period` is the interval [from, to): `taken_desc` begins at `taken_at < to`, `taken_asc` at `taken_at >= from`, and the undated follow in both. `at: undated` begins at `taken_at IS NULL`. `at: end` is a backwards read without a cursor; it also answers a `period` or `undated` start that finds nothing.
+- *The opposite cursor:* after a `start`, one row read the other way decides whether it is null. On a page read with a cursor it is set without a check, because the client came from there. Without `start` and `cursor`, `prev_cursor` is null.
+- *No migration:* `assets_timeline` (`taken_at DESC NULLS LAST, id DESC`) read in either direction serves `taken_desc`. The other sorts sort the matching photos for each page, as they did before, and a start in the middle does not change that.
+
+**Photo counts** (`Person.photo_count`, `photo_count` of a face group) must equal the filter's result, so they use the filter's conditions, not those of the face counts next to them. The differences: `count(DISTINCT asset_id)`; the photo needs a visible file that is present (the face counts also include photos whose files are all missing); and `person_ids` does not look at the face model, while `face_cluster_id` does. Count them in the query that already groups the faces (`faces_person`, `faces_cluster`), never with one filter query per person or group. A test compares each count with the filter's timeline sum. They are as old as the response; the title of an open list uses the timeline sum.
+
 ## Other decisions
 
 - **Rows for claims, columns for the answer.** `asset_dates` and `asset_locations` keep every claim with its source; `assets` holds the winner for fast filters. This also makes a bulk place assignment undoable.

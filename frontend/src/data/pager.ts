@@ -1,127 +1,262 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { isAbort } from '../api/errors';
-import type { AssetSummary } from '../api/types';
+import { ApiError, isAbort } from '../api/errors';
+import type { AssetStart, AssetSummary } from '../api/types';
+
+export type PageStart = AssetStart;
 
 export interface Page {
   items: AssetSummary[];
+  /** For the page after the last item; null when nothing follows. */
   next: string | null;
+  /** For the page before the first item; null when nothing precedes (always null for ranked lists). */
+  prev: string | null;
 }
-export type FetchPage = (cursor: string | null, signal: AbortSignal) => Promise<Page>;
+/** `cursor` goes to one side of a page already read; `start` begins a new window elsewhere. Never both. */
+export type FetchPage = (cursor: string | null, signal: AbortSignal, start?: PageStart) => Promise<Page>;
 
 export interface Pager {
   items: AssetSummary[];
   loading: boolean;
   error: unknown;
+  /** Something follows the last loaded photo (true until the first page is in). */
   hasMore: boolean;
+  /** The photos belong to the current query and nothing is loading (false for one render after the query changes). */
+  ready: boolean;
+  /** Something precedes the first loaded photo: the loaded window does not start at the top of the list. */
+  hasPrev: boolean;
   loadMore: () => void;
+  loadPrev: () => void;
+  /** Replace the window by the page at `start` (the top of the list without it). False if cancelled. Rejects on an error. */
+  jump: (start?: PageStart) => Promise<boolean>;
+  /** Read forward until the end of the list or `cap` photos. */
+  loadAll: (cap?: number) => Promise<void>;
+  /** Counts up each time photos were added above the first one; `count` is how many (for keeping positions). */
+  prepended: { tick: number; count: number };
   patch: (id: number, patch: Partial<AssetSummary>) => void;
   setItems: (update: (items: AssetSummary[]) => AssetSummary[]) => void;
   reload: () => void;
 }
 
 const RELOAD_CAP = 5000;
+export const LOAD_ALL_CAP = 5000;
+
+interface Win {
+  items: AssetSummary[];
+  next: string | null;
+  prev: string | null;
+  loaded: boolean;
+}
+const EMPTY: Win = { items: [], next: null, prev: null, loaded: false };
+
+/** Items of `more` that `have` does not hold yet, each once. */
+function fresh(have: Iterable<AssetSummary>, more: AssetSummary[]): AssetSummary[] {
+  const seen = new Set<number>();
+  for (const i of have) seen.add(i.id);
+  const out: AssetSummary[] = [];
+  for (const i of more) {
+    if (seen.has(i.id)) continue;
+    seen.add(i.id);
+    out.push(i);
+  }
+  return out;
+}
 
 /**
- * Cursor paging for one query. `key` identifies the query; a new key starts over and cancels the
- * old requests. `refreshToken` reloads quietly: the old photos stay until the new ones are ready.
+ * Cursor paging for one query, in both directions. `key` identifies the query; a new key starts over and
+ * cancels the old requests. `refreshToken` reloads quietly: the old photos stay until the new ones are
+ * ready, and the window keeps its first photo.
  */
 export function usePager(key: string, fetchPage: FetchPage, refreshToken: number): Pager {
-  const [items, setItemsState] = useState<AssetSummary[]>([]);
+  const [win, setWin] = useState<Win>(EMPTY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
   const [manual, setManual] = useState(0);
+  const [prepended, setPrepended] = useState({ tick: 0, count: 0 });
 
+  const winRef = useRef<Win>(EMPTY);
   const fetchRef = useRef(fetchPage);
   fetchRef.current = fetchPage;
   const controller = useRef<AbortController | null>(null);
+  const pending = useRef<Promise<unknown> | null>(null);
   const busy = useRef(false);
   const lastKey = useRef<string | null>(null);
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
+
+  const commit = useCallback((next: Win | ((w: Win) => Win)) => {
+    winRef.current = typeof next === 'function' ? next(winRef.current) : next;
+    setWin(winRef.current);
+  }, []);
+
+  /** Start an exclusive operation. A new one cancels the running one. */
+  const begin = useCallback(() => {
+    controller.current?.abort();
+    const c = new AbortController();
+    controller.current = c;
+    busy.current = true;
+    setLoading(true);
+    return c;
+  }, []);
+  const finish = useCallback((c: AbortController) => {
+    if (controller.current === c) {
+      busy.current = false;
+      pending.current = null;
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    const fresh = lastKey.current !== key;
+    const isNew = lastKey.current !== key;
     lastKey.current = key;
-    const wanted = fresh ? 0 : Math.min(itemsRef.current.length, RELOAD_CAP);
-    controller.current?.abort();
-    const mine = new AbortController();
-    controller.current = mine;
-    busy.current = true;
-    setLoading(true);
+    const before = winRef.current;
+    const wanted = isNew ? 0 : Math.min(before.items.length, RELOAD_CAP);
+    let resumeAt = !isNew && before.prev !== null ? (before.items[0]?.id ?? null) : null;
+    const mine = begin();
     setError(null);
-    if (fresh) {
-      setItemsState([]);
-      setCursor(null);
-      setDone(false);
-    }
-    void (async () => {
+    if (isNew) commit(EMPTY);
+    const job = (async () => {
       try {
-        const collected: AssetSummary[] = [];
-        let next: string | null = null;
-        let finished = false;
-        do {
-          const page = await fetchRef.current(next, mine.signal);
-          collected.push(...page.items);
-          next = page.next;
-          finished = next === null;
-          // On a quiet reload, show the first page at once only when starting fresh.
-          if (fresh) break;
-        } while (!finished && collected.length < wanted);
+        let page: Page;
+        try {
+          page = await fetchRef.current(null, mine.signal, resumeAt !== null ? { asset_id: resumeAt } : undefined);
+        } catch (e) {
+          // The first photo of the window left the list: read from the top instead.
+          if (resumeAt === null || !(e instanceof ApiError) || e.code !== 'asset_not_in_list') throw e;
+          resumeAt = null;
+          page = await fetchRef.current(null, mine.signal);
+        }
+        const collected = fresh([], page.items);
+        let next = page.next;
+        // A quiet reload reads on until it has as many photos as were on screen.
+        while (!isNew && next !== null && collected.length < wanted) {
+          const more = await fetchRef.current(next, mine.signal);
+          collected.push(...fresh(collected, more.items));
+          next = more.next;
+        }
         if (mine.signal.aborted) return;
-        setItemsState(collected);
-        setCursor(next);
-        setDone(finished);
+        commit({ items: collected, next, prev: page.prev, loaded: true });
       } catch (e) {
         if (!isAbort(e) && !mine.signal.aborted) setError(e);
       } finally {
-        if (controller.current === mine) {
-          busy.current = false;
-          setLoading(false);
-        }
+        finish(mine);
       }
     })();
+    pending.current = job;
     return () => mine.abort();
-  }, [key, refreshToken, manual]);
+  }, [key, refreshToken, manual, begin, finish, commit]);
 
-  const loadMore = useCallback(() => {
-    if (busy.current || done || cursor === null) return;
-    const mine = new AbortController();
-    controller.current = mine;
-    busy.current = true;
-    setLoading(true);
-    void (async () => {
+  const loadMoreAsync = useCallback(async () => {
+    const w = winRef.current;
+    if (busy.current || !w.loaded || w.next === null) return;
+    const mine = begin();
+    const job = (async () => {
       try {
-        const page = await fetchRef.current(cursor, mine.signal);
+        const page = await fetchRef.current(w.next, mine.signal);
         if (mine.signal.aborted) return;
-        setItemsState((old) => {
-          const seen = new Set(old.map((i) => i.id));
-          return [...old, ...page.items.filter((i) => !seen.has(i.id))];
-        });
-        setCursor(page.next);
-        setDone(page.next === null);
+        commit((old) => ({ ...old, items: [...old.items, ...fresh(old.items, page.items)], next: page.next }));
       } catch (e) {
         if (!isAbort(e) && !mine.signal.aborted) setError(e);
       } finally {
-        if (controller.current === mine) {
-          busy.current = false;
-          setLoading(false);
-        }
+        finish(mine);
       }
     })();
-  }, [cursor, done]);
+    pending.current = job;
+    await job;
+  }, [begin, finish, commit]);
 
-  const patch = useCallback((id: number, change: Partial<AssetSummary>) => {
-    setItemsState((old) => old.map((i) => (i.id === id ? { ...i, ...change } : i)));
-  }, []);
+  const loadPrevAsync = useCallback(async () => {
+    const w = winRef.current;
+    if (busy.current || !w.loaded || w.prev === null) return;
+    const mine = begin();
+    const job = (async () => {
+      try {
+        const page = await fetchRef.current(w.prev, mine.signal);
+        if (mine.signal.aborted) return;
+        const added = fresh(winRef.current.items, page.items);
+        commit((old) => ({ ...old, items: [...added, ...old.items], prev: page.prev }));
+        if (added.length > 0) setPrepended((p) => ({ tick: p.tick + 1, count: added.length }));
+      } catch (e) {
+        if (!isAbort(e) && !mine.signal.aborted) setError(e);
+      } finally {
+        finish(mine);
+      }
+    })();
+    pending.current = job;
+    await job;
+  }, [begin, finish, commit]);
 
-  const setItems = useCallback((update: (items: AssetSummary[]) => AssetSummary[]) => {
-    setItemsState(update);
-  }, []);
+  const loadMore = useCallback(() => void loadMoreAsync(), [loadMoreAsync]);
+  const loadPrev = useCallback(() => void loadPrevAsync(), [loadPrevAsync]);
+
+  const jump = useCallback(
+    async (start?: PageStart) => {
+      const mine = begin();
+      const job = (async () => {
+        try {
+          const page = await fetchRef.current(null, mine.signal, start);
+          if (mine.signal.aborted) return false;
+          setError(null);
+          commit({ items: fresh([], page.items), next: page.next, prev: page.prev, loaded: true });
+          return true;
+        } catch (e) {
+          if (isAbort(e) || mine.signal.aborted) return false;
+          throw e;
+        } finally {
+          finish(mine);
+        }
+      })();
+      pending.current = job;
+      return job;
+    },
+    [begin, finish, commit],
+  );
+
+  const loadAll = useCallback(
+    async (cap = LOAD_ALL_CAP) => {
+      // Take turns with whatever is loading, then keep reading forward.
+      for (let guard = 0; guard < 1000; guard++) {
+        if (busy.current && pending.current) {
+          await pending.current.catch(() => undefined);
+          continue;
+        }
+        const w = winRef.current;
+        if (!w.loaded || w.next === null || w.items.length >= cap) return;
+        await loadMoreAsync();
+        if (winRef.current.next === w.next) return; // no progress: an error or a cancel
+      }
+    },
+    [loadMoreAsync],
+  );
+
+  const patch = useCallback(
+    (id: number, change: Partial<AssetSummary>) => {
+      commit((w) => ({ ...w, items: w.items.map((i) => (i.id === id ? { ...i, ...change } : i)) }));
+    },
+    [commit],
+  );
+
+  const setItems = useCallback(
+    (update: (items: AssetSummary[]) => AssetSummary[]) => {
+      commit((w) => ({ ...w, items: update(w.items) }));
+    },
+    [commit],
+  );
 
   const reload = useCallback(() => setManual((n) => n + 1), []);
 
-  return { items, loading, error, hasMore: !done, loadMore, patch, setItems, reload };
+  return {
+    items: win.items,
+    loading,
+    error,
+    ready: !loading && lastKey.current === key && win.loaded,
+    hasMore: !win.loaded || win.next !== null,
+    hasPrev: win.loaded && win.prev !== null,
+    loadMore,
+    loadPrev,
+    jump,
+    loadAll,
+    prepended,
+    patch,
+    setItems,
+    reload,
+  };
 }

@@ -28,6 +28,9 @@ export function useFilterChips(): Chip[] {
   const groupCount = useGroupCounts((s) => (groupId === undefined ? undefined : s.counts[groupId]));
 
   const chips: Chip[] = [];
+  // Similar photos and duplicates ignore the filters: their chips would only mislead. The filters stay set and come back with the normal view.
+  if (mode === 'similar') return chips;
+  if (mode === 'duplicates') return [{ id: 'dups', text: t('duplicatesTitle'), remove: () => setMode('browse') }];
   if (groupId !== undefined) {
     chips.push({ id: 'group', text: groupCount === undefined ? t('groupChipPlain') : t('groupChip', { count: groupCount }), remove: () => unset('face_cluster_id') });
   }
@@ -42,7 +45,6 @@ export function useFilterChips(): Chip[] {
   if (filter.unreadable) chips.push({ id: 'unreadable', text: t('unreadableOnly'), remove: () => unset('unreadable') });
   for (const id of tagIds) chips.push({ id: `tag${id}`, text: nameOf(id), remove: () => patch({ tag_ids: tagIds.filter((x) => x !== id) }) });
   for (const id of personIds) chips.push({ id: `person${id}`, text: personName(id), remove: () => patch({ person_ids: personIds.filter((x) => x !== id) }) });
-  if (mode === 'duplicates') chips.push({ id: 'dups', text: t('duplicatesTitle'), remove: () => setMode('browse') });
   return chips;
 }
 

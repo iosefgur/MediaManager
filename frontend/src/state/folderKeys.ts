@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 
+import { useBrowse } from './browse';
 import { stepFolder } from './folders';
 import { useUi } from './ui';
 
@@ -15,7 +16,8 @@ function covered(): boolean {
 }
 
 /**
- * Alt+Down and Alt+Up choose the next and previous folder in the tree; G goes to the current folder in the tree.
+ * Alt+Down and Alt+Up choose the next and previous folder in the tree; G goes to the current folder in the tree;
+ * Alt+Home shows all photos.
  * Returns true when the key was ours.
  */
 export function onFolderKey(e: KeyboardEvent): boolean {
@@ -23,6 +25,11 @@ export function onFolderKey(e: KeyboardEvent): boolean {
   if (e.altKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
     e.preventDefault();
     void stepFolder(e.key === 'ArrowDown' ? 1 : -1);
+    return true;
+  }
+  if (e.altKey && !e.shiftKey && e.key === 'Home') {
+    e.preventDefault();
+    useBrowse.getState().showAll();
     return true;
   }
   if (!e.altKey && !e.shiftKey && (e.key === 'g' || e.key === 'G')) {

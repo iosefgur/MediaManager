@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, call } from '../api/client';
 import { ApiError, errorMessage, isAbort } from '../api/errors';
@@ -7,6 +7,8 @@ import type { Face, Person } from '../api/types';
 interface FaceCluster {
   id: number;
   face_count: number;
+  /** Photos listed for the group (can be 0 when the files are all missing). */
+  photo_count: number;
   sample_face_ids: number[];
 }
 import { decideFaces } from '../data/people';
@@ -18,10 +20,12 @@ import { useBrowse } from '../state/browse';
 import { useLive } from '../state/events';
 import { showMenu, type MenuItem, menuKey } from '../state/contextMenu';
 import { beginDecision, endDecision } from '../state/faceGroups';
+import { useFaceFocus, useReveal, type RevealScope } from '../state/listNav';
+import { useSelection } from '../state/selection';
 import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
-import { FaceThumb, LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
+import { LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
 
 type View = 'people' | 'groups' | 'suggestions';
 const VIEWS: View[] = ['people', 'groups', 'suggestions'];
@@ -84,17 +88,146 @@ function WorkerNote() {
   );
 }
 
-function FaceGrid({ faces, children, loading, hasMore, loadMore }: { faces: Face[]; children: (f: Face, i: number) => React.ReactNode; loading: boolean; hasMore: boolean; loadMore: () => void }) {
+const REVEAL_DELAY_MS = 250;
+const ALL_SCOPE: RevealScope = { all: true };
+const PickCtx = createContext<{ chosenHere: boolean } | null>(null);
+
+/**
+ * The crop of one face. In a list that leads to photos it is a button: it shows the face's photo in the
+ * main window (Enter or a double click opens it). Without such a list it is just the picture.
+ */
+function FacePick({ face, index }: { face: Face; index: number }) {
+  const ctx = useContext(PickCtx);
+  const chosen = useFaceFocus((s) => s.chosen === face.id);
+  const thumb = <LazyFaceThumb faceId={face.id} revision={face.revision} label={t('faceCrop', { n: index + 1 })} />;
+  if (!ctx) return thumb;
+  return (
+    <button
+      type="button"
+      className={`face-pick${chosen ? ' chosen' : ''}`}
+      data-testid="face-pick"
+      data-face-pick={face.id}
+      aria-pressed={chosen}
+      aria-label={t('faceShowPhoto', { n: index + 1 })}
+      title={t('faceOpenPhoto', { n: index + 1 })}
+      tabIndex={chosen || (!ctx.chosenHere && index === 0) ? 0 : -1}
+    >
+      {thumb}
+    </button>
+  );
+}
+
+/** The nearest face above or below, by position on screen. */
+function neighbourFace(list: HTMLElement, from: HTMLElement, direction: 1 | -1): HTMLElement | null {
+  const r = from.getBoundingClientRect();
+  const buttons = [...list.querySelectorAll<HTMLElement>('button.face-pick')];
+  let best: HTMLElement | null = null;
+  let bestScore = Infinity;
+  for (const b of buttons) {
+    const q = b.getBoundingClientRect();
+    const dy = (q.top - r.top) * direction;
+    if (dy <= 2) continue;
+    const score = dy * 1000 + Math.abs(q.left - r.left);
+    if (score < bestScore) {
+      best = b;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function FaceGrid({ faces, children, loading, hasMore, loadMore, scope }: { faces: Face[]; children: (f: Face, i: number) => React.ReactNode; loading: boolean; hasMore: boolean; loadMore: () => void; scope?: RevealScope }) {
+  const list = useRef<HTMLUListElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const chosenId = useFaceFocus((s) => s.chosen);
+  const chosenHere = faces.some((f) => f.id === chosenId);
+  const byId = (id: number) => faces.find((f) => f.id === id);
+
+  // Leaving the list ends the pending follow and the mark.
+  const latest = useRef(faces);
+  latest.current = faces;
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current);
+      if (latest.current.some((f) => f.id === useFaceFocus.getState().chosen)) useFaceFocus.getState().choose(null);
+    },
+    [],
+  );
+
+  // A photo selected in the main window marks its face here and brings it into view.
+  const selected = useSelection((s) => s.ids);
+  useEffect(() => {
+    if (!scope || selected.size !== 1) return;
+    const [assetId] = [...selected];
+    const focus = useFaceFocus.getState();
+    if (focus.asset === assetId) return;
+    const face = faces.find((f) => f.asset_id === assetId);
+    if (!face) return;
+    focus.choose(face.id, face.asset_id);
+    requestAnimationFrame(() => list.current?.querySelector<HTMLElement>(`[data-face-pick="${face.id}"]`)?.scrollIntoView?.({ block: 'nearest' }));
+  }, [selected, faces, scope]);
+
+  function show(face: Face, open: boolean, immediate: boolean) {
+    if (!scope) return;
+    useFaceFocus.getState().choose(face.id, face.asset_id);
+    clearTimeout(timer.current);
+    const go = () => useReveal.getState().reveal(face.asset_id, scope, open);
+    if (immediate) go();
+    else timer.current = setTimeout(go, REVEAL_DELAY_MS);
+  }
+  const faceOf = (el: EventTarget | null) => {
+    const b = (el as HTMLElement | null)?.closest<HTMLElement>('[data-face-pick]');
+    return b ? byId(Number(b.dataset['facePick'])) : undefined;
+  };
+
+  function onClick(e: React.MouseEvent) {
+    const face = faceOf(e.target);
+    if (face) show(face, false, true);
+  }
+  function onDoubleClick(e: React.MouseEvent) {
+    const face = faceOf(e.target);
+    if (face) show(face, true, true);
+  }
+  function onKeyDown(e: React.KeyboardEvent) {
+    const button = (e.target as HTMLElement).closest<HTMLElement>('button.face-pick');
+    const face = faceOf(e.target);
+    if (!button || !face || !list.current) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      show(face, true, true);
+      return;
+    }
+    const rtl = getComputedStyle(list.current).direction === 'rtl';
+    const index = faces.findIndex((f) => f.id === face.id);
+    let target: Face | undefined;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') target = faces[index + ((e.key === 'ArrowRight') === !rtl ? 1 : -1)];
+    else if (e.key === 'Home') target = faces[0];
+    else if (e.key === 'End') target = faces[faces.length - 1];
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const near = neighbourFace(list.current, button, e.key === 'ArrowDown' ? 1 : -1);
+      target = near ? byId(Number(near.dataset['facePick'])) : undefined;
+    } else return;
+    e.preventDefault();
+    if (!target) return;
+    show(target, false, false);
+    // The focused face is the tab stop now; wait for the new tab stop to render before moving the focus.
+    requestAnimationFrame(() => list.current?.querySelector<HTMLElement>(`[data-face-pick="${target!.id}"]`)?.focus());
+  }
+
   return (
     <>
       {faces.length === 0 && !loading && <p className="hint">{t('peopleNoFaces')}</p>}
-      <ul className="plain face-grid">
-        {faces.map((f, i) => (
-          <li key={f.id} className="face-cell" data-testid="face-cell" data-face-id={f.id}>
-            {children(f, i)}
-          </li>
-        ))}
-      </ul>
+      <PickCtx.Provider value={scope ? { chosenHere } : null}>
+        {/* The keys and clicks are handled for the face buttons inside (event delegation). */}
+        {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
+        <ul ref={list} className="plain face-grid" aria-label={scope ? t('facesLabel') : undefined} onClick={scope ? onClick : undefined} onDoubleClick={scope ? onDoubleClick : undefined} onKeyDown={scope ? onKeyDown : undefined}>
+          {faces.map((f, i) => (
+            <li key={f.id} className={`face-cell${f.id === chosenId && scope ? ' chosen' : ''}`} data-testid="face-cell" data-face-id={f.id}>
+              {children(f, i)}
+            </li>
+          ))}
+        </ul>
+      </PickCtx.Provider>
       {hasMore && (
         <button type="button" disabled={loading} onClick={loadMore}>
           {t('loadMore')}
@@ -121,7 +254,7 @@ function SuggestionCell({ face, index, onDone }: { face: Face; index: number; on
   }
   return (
     <>
-      <FaceThumb faceId={face.id} revision={face.revision} label={t('faceCrop', { n: index + 1 })} />
+      <FacePick face={face} index={index} />
       <span dir="auto" className="face-name">
         {t('faceSuggestedAs', { name })}
       </span>
@@ -143,7 +276,7 @@ function SuggestionsView() {
   return (
     <div data-testid="suggestions-view">
       {faces.items.length === 0 && !faces.loading && <p className="hint">{t('suggestionsNone')}</p>}
-      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore}>
+      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={ALL_SCOPE}>
         {(f, i) => <SuggestionCell face={f} index={i} onDone={faces.reload} />}
       </FaceGrid>
     </div>
@@ -152,7 +285,7 @@ function SuggestionsView() {
 
 // ---- groups --------------------------------------------------------------------------------
 
-function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: number; onBack: () => void; onChanged: () => void }) {
+function GroupDetail({ id, count, photos, onBack, onChanged }: { id: number; count: number; photos: number; onBack: () => void; onChanged: () => void }) {
   const epoch = useLive((s) => s.clustersEpoch);
   const faces = useFaces({ cluster_id: id, status: 'none' }, epoch);
   const [left, setLeft] = useState<Set<number>>(new Set());
@@ -160,6 +293,7 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
   const [single, setSingle] = useState<Face | null>(null);
   const [ignoring, setIgnoring] = useState(false);
   const gone = faces.error instanceof ApiError && faces.error.status === 404;
+  const groupScope = useMemo<RevealScope>(() => ({ group: id }), [id]);
 
   useEffect(() => {
     if (gone) {
@@ -222,8 +356,8 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
       </div>
       <p className="meta">{t('peopleFaces', { count })}</p>
       <div className="row wrap">
-        <button type="button" data-testid="group-show" onClick={() => useBrowse.getState().showGroup(id, count)}>
-          {t('peopleShowPhotos')}
+        <button type="button" data-testid="group-show" disabled={photos === 0} onClick={() => useBrowse.getState().showGroup(id, count)}>
+          {t('peopleShowPhotosN', { count: photos })}
         </button>
         <button type="button" className="primary" data-testid="group-name" onClick={() => setNaming(true)}>
           {t('groupName')}
@@ -232,10 +366,10 @@ function GroupDetail({ id, count, onBack, onChanged }: { id: number; count: numb
           {t('groupIgnore')}
         </button>
       </div>
-      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore}>
+      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={groupScope}>
         {(f, i) => (
           <>
-            <FaceThumb faceId={f.id} revision={f.revision} label={t('faceCrop', { n: i + 1 })} />
+            <FacePick face={f} index={i} />
             <span className="face-actions">
               <button type="button" className="link" aria-pressed={left.has(f.id)} data-testid="face-leave" onClick={() => toggle(f.id)}>
                 {left.has(f.id) ? t('groupInclude') : t('groupKeep')}
@@ -320,7 +454,7 @@ function useGroups(epoch: number) {
 function GroupsView({ onNamed }: { onNamed: () => void }) {
   const epoch = useLive((s) => s.clustersEpoch);
   const groups = useGroups(epoch);
-  const [open, setOpen] = useState<{ id: number; count: number } | null>(null);
+  const [open, setOpen] = useState<{ id: number; count: number; photos: number } | null>(null);
   // The group last opened stays marked after going back; the group shown in the main window is marked too.
   const [lastGroup, setLastGroup] = useState<number | null>(null);
   const shownGroup = useBrowse((s) => s.filter.face_cluster_id);
@@ -334,13 +468,13 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     else setOpen(null);
   }, [epoch]);
 
-  if (open) return <GroupDetail id={open.id} count={open.count} onBack={back} onChanged={() => { groups.reload(); onNamed(); }} />;
+  if (open) return <GroupDetail id={open.id} count={open.count} photos={open.photos} onBack={back} onChanged={() => { groups.reload(); onNamed(); }} />;
   const openGroup = (g: FaceCluster) => {
     setLastGroup(g.id);
-    setOpen({ id: g.id, count: g.face_count });
+    setOpen({ id: g.id, count: g.face_count, photos: g.photo_count });
   };
   const menu = (g: FaceCluster): MenuItem[] => [
-    { id: 'group-show', label: t('peopleShowPhotos'), onSelect: () => showGroup(g.id, g.face_count) },
+    { id: 'group-show', label: t('peopleShowPhotosN', { count: g.photo_count }), disabled: g.photo_count === 0, onSelect: () => showGroup(g.id, g.face_count) },
     { id: 'group-open', label: t('peopleOpenItem'), onSelect: () => openGroup(g) },
   ];
   return (
@@ -390,6 +524,7 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
   const suggested = useFaces({ person_id: person.id, status: 'suggested' }, epoch);
   const [dialog, setDialog] = useState<'rename' | 'remove' | 'merge' | null>(null);
   const [mergeInto, setMergeInto] = useState<Person | null>(null);
+  const personScope = useMemo<RevealScope>(() => ({ person: person.id }), [person.id]);
 
   async function rename(name: string) {
     await call(api.PATCH('/people/{id}', { params: { path: { id: person.id } }, body: { revision: person.revision, name } }));
@@ -438,8 +573,8 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
         {person.name}
       </h3>
       <div className="row wrap">
-        <button type="button" className="primary" data-testid="person-show" onClick={() => showPerson(person.id)}>
-          {t('peopleShowPhotos')}
+        <button type="button" className="primary" data-testid="person-show" disabled={person.photo_count === 0} onClick={() => showPerson(person.id)}>
+          {t('peopleShowPhotosN', { count: person.photo_count })}
         </button>
         <button type="button" data-testid="person-rename" onClick={() => setDialog('rename')}>
           {t('peopleRename')}
@@ -456,16 +591,16 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
       {suggested.items.length > 0 && (
         <>
           <h4>{t('peopleSuggestedFaces')}</h4>
-          <FaceGrid faces={suggested.items} loading={suggested.loading} hasMore={suggested.hasMore} loadMore={suggested.loadMore}>
+          <FaceGrid faces={suggested.items} loading={suggested.loading} hasMore={suggested.hasMore} loadMore={suggested.loadMore} scope={ALL_SCOPE}>
             {(f, i) => <SuggestionCell face={f} index={i} onDone={() => { suggested.reload(); confirmed.reload(); onChanged(); }} />}
           </FaceGrid>
         </>
       )}
       <h4>{t('peopleConfirmedFaces')}</h4>
-      <FaceGrid faces={confirmed.items} loading={confirmed.loading} hasMore={confirmed.hasMore} loadMore={confirmed.loadMore}>
+      <FaceGrid faces={confirmed.items} loading={confirmed.loading} hasMore={confirmed.hasMore} loadMore={confirmed.loadMore} scope={personScope}>
         {(f, i) => (
           <>
-            <FaceThumb faceId={f.id} revision={f.revision} label={t('faceCrop', { n: i + 1 })} />
+            <FacePick face={f} index={i} />
             <span className="face-actions">
               <button type="button" className="link" data-testid="face-clear" aria-label={`${t('faceClear')} (${t('faceCrop', { n: i + 1 })})`} onClick={() => void unname(f)}>
                 {t('faceClear')}
@@ -524,7 +659,7 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
   const shownId = useBrowse((s) => (s.filter.person_ids?.length === 1 ? s.filter.person_ids[0] : undefined));
   const marked = shownId ?? lastId;
   const menu = (p: Person): MenuItem[] => [
-    { id: 'person-show', label: t('peopleShowPhotos'), onSelect: () => showPerson(p.id) },
+    { id: 'person-show', label: t('peopleShowPhotosN', { count: p.photo_count }), disabled: p.photo_count === 0, onSelect: () => showPerson(p.id) },
     { id: 'person-open', label: t('peopleOpenItem'), onSelect: () => onOpen(p) },
   ];
   useEffect(() => {
@@ -556,7 +691,7 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
               onContextMenu={(e) => showMenu(e, menu(p))}
               onKeyDown={(e) => menuKey(e, menu(p))}
             >
-              {p.cover_face_id !== null ? <FaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
+              {p.cover_face_id !== null ? <LazyFaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
               <span dir="auto" className="name">
                 {p.name}
               </span>
@@ -597,6 +732,10 @@ export function PeoplePanel() {
   useEffect(() => {
     if (openId !== null) setLastId(openId);
   }, [openId]);
+  // No face is chosen once the list it was in is gone.
+  useEffect(() => {
+    useFaceFocus.getState().choose(null);
+  }, [view, openId]);
   const epoch = useLive((s) => s.peopleEpoch);
   const person = useRemote(
     async (signal) => (openId === null ? null : await call(api.GET('/people/{id}', { params: { path: { id: openId } }, signal }))),

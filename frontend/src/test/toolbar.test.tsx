@@ -8,8 +8,6 @@ const base = {
   filterCount: 0,
   filtersOpen: false,
   onToggleFilters: () => undefined,
-  count: 16,
-  more: false,
   slideshowSelected: 0,
   canSlideshow: true,
   onSlideshow: () => undefined,
@@ -18,13 +16,9 @@ const base = {
 };
 
 describe('library toolbar', () => {
-  it('labels the count as photos and marks an open-ended list', () => {
-    const { rerender } = render(<LibraryToolbar {...base} />);
-    expect(screen.getByTestId('library-count').textContent).toBe('16 photos');
-    rerender(<LibraryToolbar {...base} more />);
-    expect(screen.getByTestId('library-count').textContent).toBe('16+ photos');
-    rerender(<LibraryToolbar {...base} count={0} />);
-    expect(screen.getByTestId('library-count').textContent).toBe('');
+  it('has no count of its own: the title bar shows it', () => {
+    render(<LibraryToolbar {...base} />);
+    expect(screen.queryByTestId('library-count')).toBeNull();
   });
 
   it('shows the Filters label, and a badge with an accessible name only when filters are on', () => {

@@ -206,7 +206,7 @@ async def test_groups_list_and_decision(client, users, engine):
     assert me["confirmed_count"] == 2
     r = await client.post(f"/face-clusters/{small}/decision", headers=bob, json={"action": "ignore"})
     assert r.json()["changed"] == 2
-    assert (await client.get("/face-clusters", headers=bob)).json()["items"] == [{"id": big, "face_count": 2, "sample_face_ids": [bf[1], bf[0]]}]
+    assert (await client.get("/face-clusters", headers=bob)).json()["items"] == [{"id": big, "face_count": 2, "photo_count": 2, "sample_face_ids": [bf[1], bf[0]]}]
 
 
 async def test_merge_is_admin_only_and_checked(client, users, engine):

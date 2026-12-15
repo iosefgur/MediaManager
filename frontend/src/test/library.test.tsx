@@ -1,0 +1,240 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+type Body = { filter: { person_ids?: number[]; favourite?: boolean }; sort: string; cursor?: string; start?: Record<string, unknown>; limit: number };
+const post = vi.hoisted(() => vi.fn());
+const get = vi.hoisted(() => vi.fn());
+vi.mock('../api/client', async (orig) => ({ ...(await orig<object>()), api: { POST: post, GET: get, PUT: vi.fn() } }));
+vi.mock('../data/images', () => ({ thumbs: { cached: () => undefined, request: vi.fn(() => () => undefined) } }));
+vi.mock('../data/previews', () => ({ loadViewerImage: vi.fn(() => new Promise(() => undefined)) }));
+
+import type { AssetSummary } from '../api/types';
+import { Library } from '../components/Library';
+import { DEFAULT_FILTER } from '../lib/filter';
+import { useBrowse } from '../state/browse';
+import { useContextMenu } from '../state/contextMenu';
+import { listApi, useReveal } from '../state/listNav';
+import { useNav } from '../state/nav';
+import { useSelection } from '../state/selection';
+import { useToasts } from '../state/toast';
+
+class RO {
+  observe() {}
+  disconnect() {}
+  unobserve() {}
+}
+vi.stubGlobal('ResizeObserver', RO);
+
+const TOTAL = 1000;
+const SIZE = 200;
+const item = (id: number): AssetSummary =>
+  ({ id, asset_type: 'image', width: 10, height: 10, taken_at: '2024-01-01T00:00:00', taken_precision: 'day', edit_version: 0, previews_ready: true, read_error: null, is_favourite: false, rating: null }) as AssetSummary;
+
+const ok = (data: unknown) => Promise.resolve({ data, response: new Response('{}', { status: 200 }) });
+const fail = (status: number, code: string) => Promise.resolve({ error: { code, message: code }, response: new Response('{}', { status }) });
+
+/** Photos 1..1000, newest first. A person's photos are the multiples of 7, favourites the multiples of 10. */
+function visible(filter: Body['filter']): number[] {
+  return Array.from({ length: TOTAL }, (_, i) => i + 1).filter((id) => (!filter.person_ids || id % 7 === 0) && (!filter.favourite || id % 10 === 0));
+}
+
+let queries: Body[] = [];
+let oldServer = false;
+/** Pages before the first are never answered, so the window keeps a gap above it. */
+let holdPrev = false;
+function server(path: string, opts: { body: Body }) {
+  if (path === '/assets/timeline') return ok({ buckets: [{ period: '2024-01', count: 600 }, { period: '2023-05', count: 395 }], undated_count: 5 });
+  if (path !== '/assets/query') return ok({ items: [] });
+  const b = opts.body;
+  queries.push(b);
+  const list = visible(b.filter);
+  const at = (from: number, to: number) => {
+    const a = Math.max(0, from);
+    const page: Record<string, unknown> = { items: list.slice(a, to).map(item), next_cursor: to < list.length ? `n:${to}` : null };
+    if (!oldServer) page['prev_cursor'] = a > 0 ? `p:${a}` : null;
+    return ok(page);
+  };
+  if (b.cursor) {
+    const [dir, n] = b.cursor.split(':');
+    const i = Number(n);
+    if (dir === 'p' && holdPrev) return new Promise(() => undefined);
+    return dir === 'n' ? at(i, i + SIZE) : at(i - SIZE, i);
+  }
+  const s = b.start;
+  if (!s) return at(0, SIZE);
+  if ('asset_id' in s) {
+    const i = list.indexOf(s['asset_id'] as number);
+    return i < 0 ? fail(404, 'asset_not_in_list') : at(i, i + SIZE);
+  }
+  if ('at' in s && s['at'] === 'end') return at(list.length - SIZE, list.length);
+  return at(600, 600 + SIZE);
+}
+
+beforeEach(() => {
+  post.mockReset();
+  get.mockReset();
+  queries = [];
+  oldServer = false;
+  holdPrev = false;
+  post.mockImplementation(server);
+  get.mockResolvedValue({ data: { items: [] }, response: new Response('{}', { status: 200 }) });
+  useBrowse.setState({ filter: { ...DEFAULT_FILTER }, sort: 'taken_desc', search: '', mode: 'browse', similarTo: null });
+  useSelection.setState({ ids: new Set(), cursor: 0, anchor: null });
+  useReveal.setState({ request: null });
+  useToasts.setState({ toasts: [] });
+  useNav.setState({ viewerId: null, pendingScroll: null });
+});
+afterEach(() => {
+  document.body.innerHTML = '';
+});
+
+const selected = () => [...useSelection.getState().ids];
+/** Wait until the page has nothing loading: the first page is in and no request is outstanding. */
+async function settled(n: number) {
+  await waitFor(() => expect(queries.length).toBeGreaterThanOrEqual(n));
+  await waitFor(() => expect(screen.getByTestId('grid')).toBeInTheDocument());
+}
+
+describe('the library list', () => {
+  it('shows the number of photos from the timeline, once, in the title bar only', async () => {
+    render(<Library />);
+    await waitFor(() => expect(screen.getByTestId('library-count')).toHaveTextContent('1,000 photos'));
+    expect(screen.getAllByTestId('library-count')).toHaveLength(1);
+    expect(screen.getByTestId('library-toolbar')).not.toHaveTextContent('photos');
+    expect(queries[0]!.start).toBeUndefined();
+  });
+
+  it('goes to the real end and back to the real top, selecting the photo there', async () => {
+    holdPrev = true;
+    render(<Library />);
+    await settled(1);
+    await waitFor(() => expect(listApi.current).not.toBeNull());
+    await act(async () => listApi.current!.end());
+    await waitFor(() => expect(selected()).toEqual([1000]));
+    expect(queries.some((q) => (q.start as { at?: string } | undefined)?.at === 'end')).toBe(true);
+    await act(async () => listApi.current!.top());
+    await waitFor(() => expect(selected()).toEqual([1]));
+    // The top is read again from the start of the list, with neither a start nor a cursor.
+    expect(queries.filter((q) => !q.start && !q.cursor).length).toBe(2);
+  });
+
+  it('jumps to a year with start.period without filtering', async () => {
+    render(<Library />);
+    await settled(1);
+    await waitFor(() => expect(screen.getByTestId('date-strip')).toBeInTheDocument());
+    const before = useBrowse.getState().filter;
+    await act(async () => screen.getByRole('button', { name: /Jump to 2023/ }).click());
+    await waitFor(() => expect(queries.some((q) => (q.start as { period?: string } | undefined)?.period === '2023')).toBe(true));
+    await waitFor(() => expect(selected()).toEqual([601]));
+    expect(useBrowse.getState().filter).toEqual(before);
+    await act(async () => screen.getByRole('button', { name: /Photos without a date/ }).click());
+    await waitFor(() => expect(queries.some((q) => (q.start as { at?: string } | undefined)?.at === 'undated')).toBe(true));
+  });
+
+  it('keeps the selected photo and the keyboard cursor on it when earlier photos are added above', async () => {
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(555, { all: true }));
+    await waitFor(() => expect(selected()).toEqual([555]));
+    expect(queries.some((q) => (q.start as { asset_id?: number } | undefined)?.asset_id === 555)).toBe(true);
+    // The pages above are read; the cursor stays on photo 555, which is now at index 554.
+    await waitFor(() => expect(useSelection.getState().cursor).toBe(554));
+    expect(selected()).toEqual([555]);
+  });
+
+  it('shows no date strip outside date-sorted lists', async () => {
+    useBrowse.setState({ sort: 'name_asc' });
+    render(<Library />);
+    await settled(1);
+    expect(screen.queryByTestId('date-strip')).toBeNull();
+  });
+
+  it('fails clearly, without hanging, when the server cannot page both ways', async () => {
+    oldServer = true;
+    render(<Library />);
+    const box = await screen.findByRole('alert');
+    expect(box).toHaveTextContent(/older than this app/);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+});
+
+describe('the same menu in every view', () => {
+  const menu = () => useContextMenu.getState().items;
+  it('offers sort in a browsed list and top, end and all photos', async () => {
+    render(<Library />);
+    await settled(1);
+    fireEvent.contextMenu(screen.getByTestId('grid'));
+    const sort = menu().find((i) => i.id === 'g-sort')!;
+    expect(sort.disabled).toBe(false);
+    expect(sort.submenu!.map((i) => i.label)).toEqual(['Newest first', 'Oldest first', 'Recently added', 'File name']);
+    expect(sort.submenu![0]!.checked).toBe(true);
+    expect(menu().map((i) => i.id)).toEqual(expect.arrayContaining(['g-top', 'g-end', 'g-allphotos']));
+  });
+
+  it('keeps sort in search and similar results but disables it with the reason', async () => {
+    post.mockImplementation((path: string, opts: { body: Body }) => (path === '/search' ? ok({ items: [{ asset: item(1) }], semantic_status: 'used' }) : server(path, opts)));
+    act(() => useBrowse.getState().setSearch('beach'));
+    render(<Library />);
+    await waitFor(() => expect(screen.getByTestId('library-count')).toHaveTextContent('1 photo'));
+    fireEvent.contextMenu(screen.getByTestId('grid'));
+    expect(menu().find((i) => i.id === 'g-sort')).toMatchObject({ disabled: true, hint: expect.stringMatching(/ranked/) });
+    expect(menu().map((i) => i.id)).toEqual(expect.arrayContaining(['g-top', 'g-end', 'g-allphotos', 'g-justified']));
+  });
+});
+
+describe('a face leads to its photo', () => {
+  it('shows the person first when they are not shown, then selects the photo', async () => {
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(70, { person: 5 }));
+    await waitFor(() => expect(useBrowse.getState().filter.person_ids).toEqual([5]));
+    await waitFor(() => expect(selected()).toEqual([70]));
+    expect(useReveal.getState().request).toBeNull();
+  });
+
+  it('leaves the other filters alone when the person is shown and the photo is in the list', async () => {
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [5], favourite: true } });
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(140, { person: 5 }));
+    await waitFor(() => expect(selected()).toEqual([140]));
+    expect(useBrowse.getState().filter.favourite).toBe(true);
+  });
+
+  it('clears the extra filters only when they hide the photo', async () => {
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [5], favourite: true } });
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(77, { person: 5 }));
+    await waitFor(() => expect(selected()).toEqual([77]));
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', person_ids: [5] });
+  });
+
+  it('says so when even the plain list does not hold the photo', async () => {
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [5] } });
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(78, { person: 5 }));
+    await waitFor(() => expect(useToasts.getState().toasts.length).toBe(1));
+    expect(useToasts.getState().toasts[0]!.text).toMatch(/cannot be shown/);
+    expect(useReveal.getState().request).toBeNull();
+    expect(selected()).toEqual([]);
+  });
+
+  it('opens the photo in the viewer when asked to', async () => {
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(3, { all: true }, true));
+    await waitFor(() => expect(useNav.getState().viewerId).toBe(3));
+  });
+
+  it('leaves a search, similar or duplicates view for the plain list when the faces are of all photos', async () => {
+    act(() => useBrowse.getState().setSearch('beach'));
+    post.mockImplementation((path: string, opts: { body: Body }) => (path === '/search' ? ok({ items: [], semantic_status: 'used' }) : server(path, opts)));
+    render(<Library />);
+    await waitFor(() => expect(screen.getByTestId('grid')).toBeInTheDocument());
+    act(() => useReveal.getState().reveal(12, { all: true }));
+    await waitFor(() => expect(selected()).toEqual([12]));
+    expect(useBrowse.getState().search).toBe('');
+  });
+});

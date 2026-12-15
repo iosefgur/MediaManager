@@ -11,6 +11,8 @@ interface SelectionState {
   selectAll: (ids: number[]) => void;
   clear: () => void;
   setCursor: (index: number) => void;
+  /** Photos were added above: every index moves down by `by`. */
+  shift: (by: number) => void;
 }
 
 export const useSelection = create<SelectionState>((set, get) => ({
@@ -39,4 +41,5 @@ export const useSelection = create<SelectionState>((set, get) => ({
   selectAll: (ids) => set({ ids: new Set(ids) }),
   clear: () => set({ ids: new Set(), anchor: null }),
   setCursor: (cursor) => set({ cursor }),
+  shift: (by) => set((s) => ({ cursor: s.cursor + by, anchor: s.anchor === null ? null : s.anchor + by })),
 }));

@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, call } from '../api/client';
-import { errorMessage } from '../api/errors';
-import type { AssetSummary } from '../api/types';
+import { ApiError, errorMessage } from '../api/errors';
+import type { AssetSort, AssetSummary } from '../api/types';
 import { browsePage, duplicatesPage, searchPage, similarPage, type SemanticStatus } from '../data/queries';
 import { useGroupGuard } from '../data/groupGuard';
 import { usePager } from '../data/pager';
+import { useTimeline } from '../data/timeline';
 import { t, type StringKey } from '../i18n/strings';
 import { filterKey } from '../lib/filter';
+import { countInfo } from '../lib/listCount';
 import { clampThumb } from '../lib/thumbSize';
 import { loadPrefs, savePrefs } from '../platform/prefs';
 import { useBrowse } from '../state/browse';
@@ -16,6 +18,8 @@ import { startEdit } from '../state/edit';
 import { canChangeFiles } from '../lib/permissions';
 import { useSession } from '../state/session';
 import { gridApi, useNav } from '../state/nav';
+import { listApi, scopeIsPlain, scopeShown, showScope, useReveal } from '../state/listNav';
+import { toast } from '../state/toast';
 import { onAssetsChanged, useLive } from '../state/events';
 import { useSelection } from '../state/selection';
 import { toastError } from '../state/toast';
@@ -23,7 +27,8 @@ import { useUi } from '../state/ui';
 import { useFolderKeys } from '../state/folderKeys';
 import { AddToSetDialog, BulkTagDialog } from './BulkDialogs';
 import { editMenuItem } from './editMenu';
-import { FilterBar } from './FilterBar';
+import { DateStrip, type StripTarget } from './DateStrip';
+import { FilterBar, SORTS, sortDisabledReason } from './FilterBar';
 import { FilterChips, useFilterChips } from './FilterChips';
 import { FolderTitle } from './FolderTitle';
 import { LibraryToolbar } from './LibraryToolbar';
@@ -70,6 +75,11 @@ export function Library() {
   const pager = usePager(key, fetchPage, epoch);
   const groupGone = useGroupGuard(pager.error);
   const { patch, items } = pager;
+  const pagerRef = useRef(pager);
+  pagerRef.current = pager;
+  const dateSorted = !inSet && !search && mode === 'browse' && (sort === 'taken_desc' || sort === 'taken_asc');
+  const timeline = useTimeline(filter, mode === 'browse' && !search, epoch);
+  const count = countInfo({ mode, search: !!search, total: timeline?.total ?? null, loaded: items.length, more: pager.hasMore });
 
   useEffect(() => {
     useSelection.getState().clear();
@@ -146,6 +156,147 @@ export function Library() {
       useNav.getState().clearPendingScroll();
     } else pager.loadMore();
   }, [pendingScroll, pager, items.length]);
+
+  // Photos were added above the first one: the keyboard cursor and the selection anchor move down with them.
+  const prependTick = pager.prepended.tick;
+  useEffect(() => {
+    if (prependTick > 0) useSelection.getState().shift(pagerRef.current.prepended.count);
+  }, [prependTick]);
+
+  // After a jump: select the first or last photo of the new window and show it.
+  const focusAfter = useRef<'first' | 'last' | null>(null);
+  const [focusTick, setFocusTick] = useState(0);
+  const focusOn = useCallback((which: 'first' | 'last') => {
+    focusAfter.current = which;
+    setFocusTick((n) => n + 1);
+  }, []);
+  useEffect(() => {
+    if (!focusAfter.current || !pager.ready) return;
+    const which = focusAfter.current;
+    focusAfter.current = null;
+    if (items.length === 0) return;
+    const index = which === 'first' ? 0 : items.length - 1;
+    useSelection.getState().only(items[index]!.id, index);
+    gridApi.current?.scrollToIndex(index, which === 'first' ? 'start' : 'auto');
+    if (which === 'last') requestAnimationFrame(() => gridApi.current?.scrollToIndex(index, 'auto'));
+    // `focusTick` asks for this run.
+  }, [focusTick, pager.ready, items]);
+
+  const failJump = useCallback((e: unknown) => {
+    toastError(errorMessage(e));
+  }, []);
+
+  const goTop = useCallback(async () => {
+    const p = pagerRef.current;
+    if (p.hasPrev) {
+      try {
+        if (await p.jump()) focusOn('first');
+      } catch (e) {
+        failJump(e);
+      }
+    } else focusOn('first');
+  }, [focusOn, failJump]);
+
+  const goEnd = useCallback(async () => {
+    const p = pagerRef.current;
+    const browse = useBrowse.getState();
+    try {
+      if (p.hasMore) {
+        // Ranked lists have one page; only a browsed list can start at its end.
+        if (browse.mode === 'browse' && !browse.search) {
+          if (await p.jump({ at: 'end' })) focusOn('last');
+        } else {
+          await p.loadAll();
+          focusOn('last');
+        }
+      } else focusOn('last');
+    } catch (e) {
+      failJump(e);
+    }
+  }, [focusOn, failJump]);
+
+  const jumpToDate = useCallback(
+    async (target: StripTarget) => {
+      try {
+        if (await pagerRef.current.jump('period' in target ? { period: target.period } : { at: 'undated' })) focusOn('first');
+      } catch (e) {
+        failJump(e);
+      }
+    },
+    [focusOn, failJump],
+  );
+
+  // What the title bar and the keyboard can ask of the list.
+  useEffect(() => {
+    listApi.current = {
+      top: () => void goTop(),
+      end: () => void goEnd(),
+      pageUp: () => gridApi.current?.page(-1),
+      pageDown: () => gridApi.current?.page(1),
+      jumpTo: (target) => void jumpToDate('period' in target ? target : { undated: true }),
+      hasPrev: () => pagerRef.current.hasPrev,
+      hasMore: () => pagerRef.current.hasMore,
+    };
+    return () => {
+      listApi.current = null;
+    };
+  }, [goTop, goEnd, jumpToDate]);
+
+  // A face asks to see its photo: show the person's or group's photos if they are not shown, then the photo.
+  const request = useReveal((s) => s.request);
+  const revealing = useRef<{ token: number; scoped: boolean; jumped: boolean; cleared: boolean } | null>(null);
+  useEffect(() => {
+    if (!request) return;
+    if (revealing.current?.token !== request.token) revealing.current = { token: request.token, scoped: false, jumped: false, cleared: false };
+    const st = revealing.current;
+    const end = () => useReveal.getState().clear(request.token);
+    const browse = useBrowse.getState();
+    const shown = browse.mode === 'browse' && !browse.search && scopeShown(browse.filter, request.scope);
+    if (!st.scoped) {
+      st.scoped = true;
+      if (!shown) {
+        showScope(request.scope);
+        return;
+      }
+    }
+    if (!pager.ready) return;
+    const index = items.findIndex((i) => i.id === request.assetId);
+    if (index >= 0) {
+      useSelection.getState().only(request.assetId, index);
+      gridApi.current?.scrollToIndex(index, 'center');
+      if (request.open) open(index);
+      end();
+      return;
+    }
+    const giveUp = () => {
+      // The photo is hidden by the other filters: show the plain list once; if it is still not there, say so.
+      if (!st.cleared && !scopeIsPlain(browse.filter, request.scope)) {
+        st.cleared = true;
+        st.jumped = false;
+        showScope(request.scope);
+        return;
+      }
+      toast(t('photoNotShown'));
+      end();
+    };
+    if (st.jumped) {
+      // The jump came back without the photo (a list that cannot start at a photo).
+      giveUp();
+      return;
+    }
+    st.jumped = true;
+    pager
+      .jump({ asset_id: request.assetId })
+      .catch((e: unknown) => {
+        if (e instanceof ApiError && e.code === 'asset_not_in_list') giveUp();
+        else {
+          toastError(errorMessage(e));
+          end();
+        }
+      });
+    // The pager object changes every render; what matters is whether its list is ready.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request, pager.ready, items, filter, mode, search, open]);
 
   async function moveInSet(ids: number[], beforeId: number | null) {
     if (!filter.set_id) return;
@@ -246,7 +397,7 @@ export function Library() {
         { id: 'g-open', label: t('menuOpen'), hint: 'Enter', disabled: !one, onSelect: () => open(index) },
         ...(canChangeFiles(user) ? [editMenuItem(one ? target.id : null)!] : []),
         { id: 'g-sep1', separator: true },
-        ...(one ? [{ id: 'g-similar', label: t('similarPhotos'), onSelect: () => useBrowse.getState().showSimilar(target.id) }] : []),
+        { id: 'g-similar', label: t('similarPhotos'), hint: one ? undefined : t('reasonOnePhoto'), disabled: !one, onSelect: () => useBrowse.getState().showSimilar(target.id) },
         { id: 'g-fav', label: t('favourite'), checked: allFav, onSelect: () => void applyState(ids, { is_favourite: !allFav }) },
         {
           id: 'g-rate',
@@ -258,7 +409,7 @@ export function Library() {
         },
         { id: 'g-tag', label: t('tagSelection'), onSelect: () => setDialog('tag') },
         { id: 'g-set', label: t('addToSet'), onSelect: () => setDialog('set') },
-        ...(inSet ? [{ id: 'g-unset', label: t('removeFromSet'), onSelect: () => void removeFromSet() }] : []),
+        { id: 'g-unset', label: t('removeFromSet'), hint: inSet ? undefined : t('reasonNotInSet'), disabled: !inSet, onSelect: () => void removeFromSet() },
         { id: 'g-sep2', separator: true },
         { id: 'g-play', label: ids.length > 1 ? t('slideshowFromSelection') : t('slideshowFromHere'), onSelect: () => play(ids.length > 1 ? null : index) },
         { id: 'g-all', label: t('selectAll'), hint: 'Ctrl+A', onSelect: () => sel.selectAll(itemsRef.current.map((i) => i.id)) },
@@ -266,10 +417,21 @@ export function Library() {
       ];
     } else {
       const ui = useUi.getState();
+      const sortReason = sortDisabledReason(mode, search);
       menu = [
         { id: 'g-all', label: t('selectAll'), hint: 'Ctrl+A', disabled: itemsRef.current.length === 0, onSelect: () => sel.selectAll(itemsRef.current.map((i) => i.id)) },
         { id: 'g-play', label: t('slideshowFromHere'), disabled: itemsRef.current.length === 0, onSelect: () => play(0) },
+        { id: 'g-top', label: t('navTop'), hint: 'Home', disabled: items.length === 0, onSelect: () => void goTop() },
+        { id: 'g-end', label: t('navEnd'), hint: 'End', disabled: items.length === 0, onSelect: () => void goEnd() },
+        { id: 'g-allphotos', label: t('navAll'), hint: 'Alt+Home', onSelect: () => useBrowse.getState().showAll() },
         { id: 'g-sep1', separator: true },
+        {
+          id: 'g-sort',
+          label: t('sortMenu'),
+          hint: sortReason,
+          disabled: !!sortReason,
+          submenu: (inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((v) => ({ id: `g-sort-${v}`, label: t(`sort_${v}` as StringKey), checked: sort === v, onSelect: () => useBrowse.getState().setSort(v) })),
+        },
         { id: 'g-justified', label: t('layoutJustified'), checked: ui.layout === 'justified', onSelect: () => ui.setLayout('justified') },
         { id: 'g-square', label: t('layoutSquare'), checked: ui.layout === 'square', onSelect: () => ui.setLayout('square') },
         { id: 'g-sidebar', label: t('showSidebar'), hint: 'Ctrl+B', checked: ui.sidebarOpen, onSelect: ui.toggleSidebar },
@@ -287,8 +449,6 @@ export function Library() {
         filtersOpen={showFilters}
         onToggleFilters={() => setShowFilters(!showFilters)}
         filterButtonRef={filterButton}
-        count={items.length}
-        more={pager.hasMore}
         slideshowSelected={selected.size}
         canSlideshow={items.length > 0}
         onSlideshow={() => setPlaying(selected.size > 0 ? items.filter((i) => selected.has(i.id)) : items)}
@@ -335,7 +495,7 @@ export function Library() {
           </button>
         </div>
       ) : null}
-      <FolderTitle />
+      <FolderTitle count={count} />
       <Grid
         items={items}
         cell={cell}
@@ -345,10 +505,20 @@ export function Library() {
           const a = itemsRef.current[i];
           if (a && canChangeFiles(user)) void startEdit(a.id);
         }}
-        grouped={!inSet && !search && mode === 'browse' && (sort === 'taken_desc' || sort === 'taken_asc')}
+        grouped={dateSorted}
         loading={pager.loading}
         hasMore={pager.hasMore}
         loadMore={pager.loadMore}
+        hasPrev={pager.hasPrev}
+        loadPrev={pager.loadPrev}
+        prepended={pager.prepended}
+        onEdge={(edge) => {
+          if (edge === 'top' && pager.hasPrev) void goTop();
+          else if (edge === 'end' && pager.hasMore) void goEnd();
+          else return false;
+          return true;
+        }}
+        strip={dateSorted && timeline && items.length > 0 ? <DateStrip data={timeline} sort={sort} onJump={(target) => void jumpToDate(target)} /> : undefined}
         onOpen={open}
         reorderable={inSet && sort === 'set_order'}
         onMove={(ids, before) => void moveInSet(ids, before)}
@@ -358,7 +528,7 @@ export function Library() {
         apiRef={gridApi}
       />
       {viewerId !== null && (
-        <Viewer items={items} startId={viewerId} hasMore={pager.hasMore} loadMore={pager.loadMore} onPatch={patch} onClose={closeViewer} onNavigate={setViewerId} onSlideshow={(i) => play(i)} />
+        <Viewer items={items} startId={viewerId} hasMore={pager.hasMore} loadMore={pager.loadMore} hasPrev={pager.hasPrev} loadPrev={pager.loadPrev} onPatch={patch} onClose={closeViewer} onNavigate={setViewerId} onSlideshow={(i) => play(i)} />
       )}
       {playing && <Slideshow items={playing} onClose={() => setPlaying(null)} />}
       {dialog === 'tag' && <BulkTagDialog ids={selectedIds} onClose={() => setDialog(null)} onDone={pager.reload} />}

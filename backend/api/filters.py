@@ -273,25 +273,39 @@ async def build_where(
     return where, p
 
 
-def keyset(spec: SortSpec, cursor: tuple | None, p: dict) -> str | None:
-    """The condition for rows after the cursor, in the order of `spec`."""
+def keyset(
+    spec: SortSpec,
+    cursor: tuple | None,
+    p: dict,
+    *,
+    backwards: bool = False,
+    inclusive: bool = False,
+) -> str | None:
+    """The condition for rows after the cursor in the order of `spec`.
+
+    `backwards`: the rows before it instead. `inclusive`: the cursor row itself is included.
+    Undated photos (null key) come last in both date sorts.
+    """
     if cursor is None:
         return None
-    key, last_id = cursor
-    op = "<" if spec.desc else ">"
+    key, last_id = cursor[0], cursor[1]
+    desc = spec.desc != backwards  # the direction in which the condition runs
+    op = "<" if desc else ">"
+    id_op = op + "=" if inclusive else op
     cast = f"CAST(:ck AS {spec.kind})"
     p.update(ck=key, cid=last_id)
     if not spec.nullable:
-        return f"({spec.expr}, a.id) {op} ({cast}, :cid)"
+        return f"({spec.expr}, a.id) {id_op} ({cast}, :cid)"
     if key is None:  # inside the undated photos, which come last
-        return f"({spec.expr} IS NULL AND a.id {op} :cid)"
-    return (
-        f"({spec.expr} {op} {cast} OR ({spec.expr} = {cast} AND a.id {op} :cid)"
-        f" OR {spec.expr} IS NULL)"
-    )
+        inside = f"({spec.expr} IS NULL AND a.id {id_op} :cid)"
+        return f"({inside} OR {spec.expr} IS NOT NULL)" if backwards else inside
+    # A row comparison can use the index range; plain OR conditions scan from the far end.
+    row = f"({spec.expr}, a.id) {id_op} ({cast}, :cid)"
+    return row if backwards else f"({row} OR {spec.expr} IS NULL)"
 
 
-def order_by(spec: SortSpec) -> str:
-    direction = "DESC" if spec.desc else "ASC"
-    nulls = " NULLS LAST" if spec.nullable else ""
+def order_by(spec: SortSpec, *, backwards: bool = False) -> str:
+    desc = spec.desc != backwards
+    direction = "DESC" if desc else "ASC"
+    nulls = (" NULLS FIRST" if backwards else " NULLS LAST") if spec.nullable else ""
     return f"{spec.expr} {direction}{nulls}, a.id {direction}"

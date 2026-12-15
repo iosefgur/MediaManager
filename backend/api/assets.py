@@ -5,18 +5,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import Field
+from pydantic import Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from backend.api.common import (
     Body,
+    Id,
     PathId,
-    decode_cursor,
+    decode_cursor_dir,
     encode_cursor,
     fingerprint,
     hidden_asset,
@@ -43,11 +45,44 @@ router = new_router()
 _full_slot = asyncio.Semaphore(1)  # one full-size render at a time
 
 
+class AssetStart(Body):
+    """Where the first page begins: exactly one of the three forms."""
+
+    period: Annotated[str, Field(pattern=r"^(18|19|20|21)\d{2}(-\d{2}(-\d{2})?)?$")] | None = None
+    asset_id: Id | None = None
+    at: Literal["undated", "end"] | None = None
+
+    @model_validator(mode="after")
+    def _one(self):
+        if sum(v is not None for v in (self.period, self.asset_id, self.at)) != 1:
+            raise ValueError("give exactly one of period, asset_id, at")
+        return self
+
+
 class QueryBody(Body):
     filter: AssetFilter = Field(default_factory=AssetFilter)
     sort: SortName = "taken_desc"
+    start: AssetStart | None = None
     cursor: str | None = Field(default=None, max_length=2000)
     limit: Annotated[int, Field(ge=1, le=500)] = 200
+
+
+def _period_range(period: str) -> tuple[datetime, datetime]:
+    """[from, to) of a year, month or day; a date that does not exist is 422."""
+    parts = [int(x) for x in period.split("-")]
+    try:
+        if len(parts) == 1:
+            lo = datetime(parts[0], 1, 1)
+            hi = datetime(parts[0] + 1, 1, 1)
+        elif len(parts) == 2:
+            lo = datetime(parts[0], parts[1], 1)
+            hi = datetime(parts[0] + (parts[1] == 12), parts[1] % 12 + 1, 1)
+        else:
+            lo = datetime(*parts)
+            hi = lo + timedelta(days=1)
+    except (ValueError, OverflowError):
+        raise ApiError(422, "validation_failed", "no such date") from None
+    return lo, hi
 
 
 class TimelineBody(Body):
@@ -65,26 +100,96 @@ async def query_assets(body: QueryBody, user: User, engine: Engine) -> dict:
     spec = SORTS[body.sort]
     if body.sort == "set_order" and body.filter.set_id is None:
         raise ApiError(422, "validation_failed", "set_order needs the set_id filter")
+    start = body.start
+    if start is not None:
+        if body.cursor is not None:
+            raise ApiError(422, "validation_failed", "start and cursor cannot be combined")
+        if (start.period is not None or start.at == "undated") and not spec.nullable:
+            raise ApiError(422, "validation_failed", "this start needs a sort by date")
+    period = _period_range(start.period) if start is not None and start.period else None
     fp = fingerprint(body.filter.model_dump(mode="json", exclude_defaults=True), body.sort, user.id)
-    cursor = decode_cursor(body.cursor, fp, spec.kind)
+    got = decode_cursor_dir(body.cursor, fp, spec.kind)
+    limit = body.limit
     async with engine.connect() as conn:
         where, p = await build_where(
             conn, body.filter, user, ordered_by_set=body.sort == "set_order"
         )
-        after = keyset(spec, cursor, p)
-        if after:
-            where.append(after)
-        p["lim"] = body.limit + 1
-        sql = (
-            f"SELECT {SUMMARY_COLUMNS}, {spec.expr} AS sort_key FROM assets a {spec.join}"
-            f" {SUMMARY_JOIN} WHERE {' AND '.join(where) or 'true'}"
-            f" ORDER BY {order_by(spec)} LIMIT :lim"
-        )
-        rows = (await conn.execute(text(sql), p)).mappings().all()
-    page = rows[: body.limit]
-    more = len(rows) > body.limit
-    next_cursor = encode_cursor(fp, page[-1]["sort_key"], page[-1]["id"]) if more else None
-    return {"items": [summary_dict(r) for r in page], "next_cursor": next_cursor}
+        p["lim"] = limit + 1
+
+        async def read(conds: list[str], backwards: bool, n: int = limit + 1):
+            p["lim"] = n
+            sql = (
+                f"SELECT {SUMMARY_COLUMNS}, {spec.expr} AS sort_key FROM assets a {spec.join}"
+                f" {SUMMARY_JOIN} WHERE {' AND '.join(where + conds) or 'true'}"
+                f" ORDER BY {order_by(spec, backwards=backwards)} LIMIT :lim"
+            )
+            return (await conn.execute(text(sql), p)).mappings().all()
+
+        async def has_before(row) -> bool:
+            before = keyset(spec, (row["sort_key"], row["id"]), p, backwards=True)
+            return bool(await read([before] if before else [], True, 1))
+
+        backwards, checked, from_start = False, False, start is not None
+        conds: list[str] = []
+        if got is not None:
+            key, cid, direction = got
+            backwards = direction == "b"
+            after = keyset(spec, (key, cid), p, backwards=backwards)
+            conds = [after] if after else []
+        elif start is not None and start.asset_id is not None:
+            p["start_id"] = start.asset_id
+            row = (
+                await conn.execute(
+                    text(
+                        f"SELECT {spec.expr} AS sort_key FROM assets a {spec.join} {SUMMARY_JOIN}"
+                        f" WHERE {' AND '.join(where + ['a.id = :start_id'])}"
+                    ),
+                    p,
+                )
+            ).first()
+            if row is None:
+                raise ApiError(404, "asset_not_in_list", "the list does not contain this photo")
+            conds = [keyset(spec, (row.sort_key, start.asset_id), p, inclusive=True)]
+        elif start is not None and start.period is not None:
+            lo, hi = period
+            if spec.desc:
+                p["period_to"] = hi
+                conds = ["(a.taken_at < :period_to OR a.taken_at IS NULL)"]
+            else:
+                p["period_from"] = lo
+                conds = ["(a.taken_at >= :period_from OR a.taken_at IS NULL)"]
+        elif start is not None and start.at == "undated":
+            conds = ["a.taken_at IS NULL"]
+        elif start is not None:  # at: end
+            backwards = True
+        rows = await read(conds, backwards)
+        if not rows and start is not None and not backwards:
+            backwards, conds = True, []  # nothing at or after the start: the last page
+            rows = await read(conds, backwards)
+        more = len(rows) > limit
+        page = rows[:limit]
+        if backwards:
+            page.reverse()
+        prev_cursor = next_cursor = None
+        if page:
+            first, last = page[0], page[-1]
+            fwd = encode_cursor(fp, last["sort_key"], last["id"])
+            back = encode_cursor(fp, first["sort_key"], first["id"], "b")
+            if backwards:
+                # Came from the page after it, unless the page is the end of a start.
+                next_cursor = None if from_start and got is None else fwd
+                prev_cursor = back if more else None
+            else:
+                next_cursor = fwd if more else None
+                if got is not None:
+                    prev_cursor = back
+                elif from_start:
+                    prev_cursor = back if await has_before(first) else None
+    return {
+        "items": [summary_dict(r) for r in page],
+        "next_cursor": next_cursor,
+        "prev_cursor": prev_cursor,
+    }
 
 
 _PERIOD = {"year": "YYYY", "month": "YYYY-MM", "day": "YYYY-MM-DD"}
@@ -102,7 +207,7 @@ async def get_timeline(body: TimelineBody, user: User, engine: Engine) -> dict:
                     f"SELECT to_char(a.taken_at, '{fmt}') AS period, count(*) AS count,"
                     " (array_agg(a.id ORDER BY a.taken_at DESC, a.id DESC))[1] AS cover"
                     f" FROM assets a {SUMMARY_JOIN} WHERE {cond} AND a.taken_at IS NOT NULL"
-                    " GROUP BY 1 ORDER BY 1 DESC LIMIT 20000"
+                    " GROUP BY 1 ORDER BY 1 DESC"
                 ),
                 p,
             )

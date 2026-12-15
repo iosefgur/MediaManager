@@ -97,7 +97,7 @@ describe('Dialog', () => {
 });
 
 describe('usePager', () => {
-  const page = (ids: number[], next: string | null): Page => ({ items: ids.map((i) => asset(i)), next });
+  const page = (ids: number[], next: string | null): Page => ({ items: ids.map((i) => asset(i)), next, prev: null });
 
   it('pages with cursors and stops at the end', async () => {
     const fetchPage = vi.fn(async (cursor: string | null) => (cursor === null ? page([1, 2], 'c1') : page([3], null)));

@@ -1,4 +1,5 @@
 import { api, call } from '../api/client';
+import { ServerTooOldError } from '../api/errors';
 import type { AssetFilter, AssetSort, AssetSummary } from '../api/types';
 import { normalizeFilter } from '../lib/filter';
 import type { FetchPage } from './pager';
@@ -6,14 +7,18 @@ import type { FetchPage } from './pager';
 export const PAGE_SIZE = 200;
 
 export function browsePage(filter: AssetFilter, sort: AssetSort): FetchPage {
-  return async (cursor, signal) => {
+  return async (cursor, signal, start) => {
     const page = await call(
       api.POST('/assets/query', {
-        body: { filter: normalizeFilter(filter), sort, cursor, limit: PAGE_SIZE },
+        // A cursor and a start never go together; the cursor knows its direction.
+        body: { filter: normalizeFilter(filter), sort, limit: PAGE_SIZE, ...(cursor ? { cursor } : start ? { start } : {}) },
         signal,
       }),
     );
-    return { items: page.items, next: page.next_cursor };
+    // A server from before paging in both directions sends no `prev_cursor` and ignores `start`.
+    if ((page as { prev_cursor?: unknown }).prev_cursor === undefined) throw new ServerTooOldError();
+    if (start && 'asset_id' in start && page.items[0]?.id !== start.asset_id) throw new ServerTooOldError();
+    return { items: page.items, next: page.next_cursor, prev: page.prev_cursor };
   };
 }
 
@@ -30,7 +35,7 @@ export function searchPage(
       api.POST('/search', { body: { query, filter: normalizeFilter(filter), limit: 500 }, signal }),
     );
     onStatus(result.semantic_status);
-    return { items: result.items.map((i) => i.asset), next: null };
+    return { items: result.items.map((i) => i.asset), next: null, prev: null };
   };
 }
 
@@ -38,7 +43,7 @@ export function searchPage(
 export function similarPage(assetId: number): FetchPage {
   return async (_cursor, signal) => {
     const page = await call(api.GET('/assets/{id}/similar', { params: { path: { id: assetId }, query: { limit: 200 } }, signal }));
-    return { items: page.items, next: null };
+    return { items: page.items, next: null, prev: null };
   };
 }
 
@@ -51,7 +56,7 @@ export function duplicatesPage(): FetchPage {
       api.GET('/duplicates', { params: { query: { cursor: cursor ?? undefined, limit: 200 } }, signal }),
     );
     for (const row of page.items) duplicateFiles.set(row.asset.id, row.files.length);
-    return { items: page.items.map((r) => r.asset), next: page.next_cursor };
+    return { items: page.items.map((r) => r.asset), next: page.next_cursor, prev: null };
   };
 }
 

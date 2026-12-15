@@ -7,6 +7,35 @@ import type { Face } from '../api/types';
 const CAP = 400;
 const cache = new Map<string, string>();
 
+/** Face crops go a few at a time, so they never crowd out the photo thumbnails. A request that is
+ * still waiting when its view goes away is dropped from the queue; a running one is aborted. */
+const MAX_RUNNING = 4;
+let running = 0;
+const waiting: Array<() => void> = [];
+function pump(): void {
+  while (running < MAX_RUNNING && waiting.length > 0) waiting.shift()!();
+}
+function queued(start: () => Promise<void>): () => void {
+  let state: 'waiting' | 'running' | 'done' = 'waiting';
+  const go = () => {
+    state = 'running';
+    running += 1;
+    void start().finally(() => {
+      state = 'done';
+      running -= 1;
+      pump();
+    });
+  };
+  waiting.push(go);
+  pump();
+  return () => {
+    if (state !== 'waiting') return;
+    const at = waiting.indexOf(go);
+    if (at >= 0) waiting.splice(at, 1);
+    state = 'done';
+  };
+}
+
 /** The crop of a face, as an object URL. Cached, and the request is cancelled when the face leaves the screen. */
 export function useFaceImage(faceId: number, revision: number): { url: string | null; failed: boolean } {
   const key = `${faceId}:${revision}`;
@@ -19,21 +48,26 @@ export function useFaceImage(faceId: number, revision: number): { url: string | 
     }
     setState({ key, url: null, failed: false });
     const controller = new AbortController();
-    call(api.GET('/faces/{id}/image', { params: { path: { id: faceId } }, parseAs: 'blob', signal: controller.signal }))
-      .then((blob) => {
-        const url = URL.createObjectURL(blob as unknown as Blob);
-        cache.set(key, url);
-        if (cache.size > CAP) {
-          const oldest = cache.keys().next().value as string;
-          URL.revokeObjectURL(cache.get(oldest)!);
-          cache.delete(oldest);
-        }
-        setState({ key, url, failed: false });
-      })
-      .catch((e) => {
-        if (!isAbort(e)) setState({ key, url: null, failed: true });
-      });
-    return () => controller.abort();
+    const dequeue = queued(() =>
+      call(api.GET('/faces/{id}/image', { params: { path: { id: faceId } }, parseAs: 'blob', signal: controller.signal }))
+        .then((blob) => {
+          const url = URL.createObjectURL(blob as unknown as Blob);
+          cache.set(key, url);
+          if (cache.size > CAP) {
+            const oldest = cache.keys().next().value as string;
+            URL.revokeObjectURL(cache.get(oldest)!);
+            cache.delete(oldest);
+          }
+          setState({ key, url, failed: false });
+        })
+        .catch((e) => {
+          if (!isAbort(e)) setState({ key, url: null, failed: true });
+        }),
+    );
+    return () => {
+      dequeue();
+      controller.abort();
+    };
   }, [key, faceId]);
   return state.key === key ? state : { url: null, failed: false };
 }

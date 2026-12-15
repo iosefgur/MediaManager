@@ -326,9 +326,9 @@ describe('folder title', () => {
     expect(screen.getByTestId('folder-title-text')).toHaveTextContent('2009');
   });
 
-  it('is hidden without a folder, and the top day only changes the store when the day changes', () => {
+  it('says All photos without a folder, and the top day only changes the store when the day changes', () => {
     render(<FolderTitle />);
-    expect(screen.queryByTestId('folder-title')).toBeNull();
+    expect(screen.getByTestId('folder-title-text')).toHaveTextContent('All photos');
     const seen = vi.fn();
     const off = useTopDay.subscribe(seen);
     setTopDay('2009-06-14');

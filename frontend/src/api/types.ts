@@ -1,6 +1,7 @@
 import type { Schemas } from './client';
 
 export type AssetFilter = Schemas['AssetFilter'];
+export type AssetStart = Schemas['AssetStart'];
 export type AssetSort = Schemas['AssetSort'];
 export type AssetSummary = Schemas['AssetSummary'];
 export type AssetDetail = Schemas['AssetDetail'];

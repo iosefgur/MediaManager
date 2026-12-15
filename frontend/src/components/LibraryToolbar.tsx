@@ -8,9 +8,6 @@ interface Props {
   filtersOpen: boolean;
   onToggleFilters: () => void;
   filterButtonRef?: Ref<HTMLButtonElement>;
-  /** Photos loaded so far; `more` is true when the list goes on. */
-  count: number;
-  more: boolean;
   slideshowSelected: number;
   canSlideshow: boolean;
   onSlideshow: () => void;
@@ -22,7 +19,6 @@ interface Props {
 
 /** The library's own row of controls, above the photos. It wraps instead of overlapping. */
 export function LibraryToolbar(p: Props) {
-  const countText = p.count > 0 ? (p.count === 1 && !p.more ? t('photoCount_one') : t('photosCount', { count: `${p.count}${p.more ? '+' : ''}` })) : '';
   const slideshowLabel = p.slideshowSelected > 0 ? t('slideshowFromSelection') : t('slideshowFromHere');
   return (
     <div className="lib-bar" role="toolbar" aria-label={t('libraryToolbar')} data-testid="library-toolbar">
@@ -45,9 +41,6 @@ export function LibraryToolbar(p: Props) {
       </button>
       {p.children}
       <span className="tb-grow" />
-      <span className="tb-count" data-testid="library-count" aria-live="polite">
-        {countText}
-      </span>
       <button type="button" className="tb-btn" data-testid="slideshow-start" title={slideshowLabel} aria-label={slideshowLabel} disabled={!p.canSlideshow} onClick={p.onSlideshow}>
         {p.slideshowSelected > 0 ? t('slideshowSelectionButton', { count: p.slideshowSelected }) : t('slideshowButton')}
       </button>

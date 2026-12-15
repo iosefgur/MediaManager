@@ -47,7 +47,21 @@ _ACTIVE_FACE_MODEL = "(SELECT id FROM ai_models WHERE kind = 'face' AND is_activ
 
 # ---------------------------------------------------------------- People
 
+# Photos `queryAssets` lists for person_ids = [p]: confirmed faces of p and of everybody merged into
+# p (the filter's rule), each photo once, with a present copy outside [Originals]. One grouped
+# query for all people; `:pid` limits it to one person.
 _PERSON_SQL = f"""
+WITH RECURSIVE grp(root, id) AS (
+  SELECT p.id, p.id FROM persons p
+  WHERE (CAST(:pid AS bigint) IS NULL AND p.merged_into_id IS NULL) OR p.id = CAST(:pid AS bigint)
+  UNION ALL
+  SELECT g.root, c.id FROM grp g JOIN persons c ON c.merged_into_id = g.id),
+photo_counts AS (
+  SELECT g.root, count(DISTINCT f.asset_id) AS n
+  FROM grp g JOIN faces f ON f.person_id = g.id AND f.person_status = 'confirmed'
+  WHERE EXISTS (SELECT 1 FROM asset_files pf WHERE pf.asset_id = f.asset_id
+                AND pf.status = 'present' AND NOT pf.in_originals)
+  GROUP BY g.root)
 SELECT p.id, p.name, p.revision, p.merged_into_id,
   coalesce(p.cover_face_id, (
     SELECT cf.id FROM faces cf JOIN assets ca ON ca.id = cf.asset_id
@@ -59,7 +73,8 @@ SELECT p.id, p.name, p.revision, p.merged_into_id,
       AND {visible_asset('a')}) AS confirmed_count,
   (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
     WHERE f.person_id = p.id AND f.person_status = 'suggested' AND f.model_id = {_ACTIVE_FACE_MODEL}
-      AND {visible_asset('a')}) AS suggested_count
+      AND {visible_asset('a')}) AS suggested_count,
+  coalesce((SELECT n FROM photo_counts WHERE root = p.id), 0) AS photo_count
 FROM persons p
 """
 
@@ -71,13 +86,14 @@ def person_dict(row) -> dict:
         "cover_face_id": row["cover_face_id"],
         "confirmed_count": row["confirmed_count"],
         "suggested_count": row["suggested_count"],
+        "photo_count": row["photo_count"],
         "revision": row["revision"],
     }
 
 
 async def _load_person(conn: AsyncConnection, person_id: int) -> dict:
     row = (
-        await conn.execute(text(_PERSON_SQL + " WHERE p.id = :id"), {"id": person_id})
+        await conn.execute(text(_PERSON_SQL + " WHERE p.id = :id"), {"id": person_id, "pid": person_id})
     ).mappings().first()
     if row is None:
         raise ApiError(404, "not_found", "no such person")
@@ -93,7 +109,8 @@ async def list_people(user: User, engine: Engine) -> dict:
     async with engine.connect() as conn:
         rows = (
             await conn.execute(
-                text(_PERSON_SQL + " WHERE p.merged_into_id IS NULL ORDER BY p.search_key, p.id")
+                text(_PERSON_SQL + " WHERE p.merged_into_id IS NULL ORDER BY p.search_key, p.id"),
+                {"pid": None},
             )
         ).mappings().all()
     return {"items": [person_dict(r) for r in rows]}
@@ -594,12 +611,15 @@ async def decide_faces(body: DecideFacesBody, user: User, engine: Engine) -> dic
 # ---------------------------------------------------------------- Groups
 
 _GROUPS_SQL = f"""
-SELECT g.id, g.face_count, ARRAY(
+SELECT g.id, g.face_count, g.photo_count, ARRAY(
     SELECT sf.id FROM faces sf JOIN assets sa ON sa.id = sf.asset_id
     WHERE sf.cluster_id = g.id AND sf.decided_by IS NULL AND {visible_asset('sa')}
     ORDER BY sf.detection_score DESC, sf.id LIMIT 9) AS sample_face_ids
 FROM (
-  SELECT c.id, count(*) AS face_count
+  SELECT c.id, count(*) AS face_count,
+    count(DISTINCT f.asset_id) FILTER (WHERE f.model_id = {_ACTIVE_FACE_MODEL} AND EXISTS (
+      SELECT 1 FROM asset_files pf WHERE pf.asset_id = f.asset_id
+      AND pf.status = 'present' AND NOT pf.in_originals)) AS photo_count
   FROM face_clusters c JOIN faces f ON f.cluster_id = c.id AND f.decided_by IS NULL
     JOIN assets a ON a.id = f.asset_id
   WHERE c.model_id = {_ACTIVE_FACE_MODEL} AND {visible_asset('a')}
@@ -626,7 +646,8 @@ async def list_face_clusters(
     page = rows[:limit]
     return {
         "items": [
-            {"id": r["id"], "face_count": r["face_count"], "sample_face_ids": list(r["sample_face_ids"])}
+            {"id": r["id"], "face_count": r["face_count"], "photo_count": r["photo_count"],
+             "sample_face_ids": list(r["sample_face_ids"])}
             for r in page
         ],
         "next_cursor": (
