@@ -64,7 +64,7 @@ export function SaverApp() {
         items={state.items}
         controls={false}
         emptyText={t('slideshowEmpty')}
-        settings={{ intervalSec: state.settings.interval_sec, shuffle: state.settings.shuffle, loop: true, crossfade: true, caption: false }}
+        settings={{ intervalSec: state.settings.interval_sec, shuffle: state.settings.shuffle, loop: true, transition: 'crossfade', speed: 'normal', caption: false }}
       />
     );
   }

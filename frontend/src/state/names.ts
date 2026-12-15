@@ -2,9 +2,9 @@ import { create } from 'zustand';
 
 /** Names of folders and sets seen so far, so the title bar can show where the person is. */
 interface NamesState {
-  folders: Record<number, { name: string; parent: number | null }>;
+  folders: Record<number, { name: string; parent: number | null; hasChildren?: boolean }>;
   sets: Record<number, string>;
-  addFolders: (items: { id: number; name: string; parent_id?: number | null }[]) => void;
+  addFolders: (items: { id: number; name: string; parent_id?: number | null; folder_count?: number }[]) => void;
   addSets: (items: { id: number; name: string }[]) => void;
 }
 
@@ -14,7 +14,7 @@ export const useNames = create<NamesState>((set) => ({
   addFolders: (items) =>
     set((s) => {
       const folders = { ...s.folders };
-      for (const f of items) folders[f.id] = { name: f.name, parent: f.parent_id ?? null };
+      for (const f of items) folders[f.id] = { name: f.name, parent: f.parent_id ?? null, ...(f.folder_count !== undefined ? { hasChildren: f.folder_count > 0 } : {}) };
       return { folders };
     }),
   addSets: (items) =>

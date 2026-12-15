@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import type { AssetSummary } from '../api/types';
 import { ensureDecoded, forgetDecoded } from '../data/decode';
 import { fetchImage } from '../data/images';
 import { t } from '../i18n/strings';
 import { formatTaken } from '../lib/format';
-import { INTERVALS, playOrder, stepPosition } from '../lib/slideshow';
+import { INTERVALS, SPEEDS, SPEED_MS, TRANSITIONS, pickRandom, playOrder, stepPosition, type ConcreteTransition, type SlideSpeed, type SlideTransition } from '../lib/slideshow';
 import { loadPrefs, savePrefs, type SlideshowPrefs } from '../platform/prefs';
 import { Dialog } from './Dialog';
 
@@ -14,6 +14,23 @@ interface Frame {
   id: number;
   url: string;
   caption: string;
+  /** Slow pan and zoom: which of the four movements (-1: none). */
+  kb: number;
+}
+
+/** What the last change of picture does: the new picture comes in, the old one goes out the same way. */
+interface Motion {
+  t: ConcreteTransition;
+  /** +1: the new picture arrives from the inline end (right in left-to-right text); -1: from the inline start. */
+  sx: 1 | -1;
+  ms: number;
+}
+
+interface View {
+  cur: Frame | null;
+  /** The picture on its way out; at most one, so quick changes never leave old pictures behind. */
+  prev: Frame | null;
+  motion: Motion;
 }
 
 interface PlayerProps {
@@ -26,8 +43,11 @@ interface PlayerProps {
   emptyText?: string;
 }
 
-const FADE_MS = 900;
 const IDLE_MS = 2500;
+
+function reducedMotion(): boolean {
+  return typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
 
 /** The pictures of a slideshow. Pictures are held in memory only, one on screen and one ahead. */
 export function SlidePlayer({ items, settings, controls, onExit, emptyText }: PlayerProps) {
@@ -35,9 +55,12 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
   const order = useMemo(() => playOrder(playable.length, settings.shuffle), [playable.length, settings.shuffle]);
   const [pos, setPos] = useState(0);
   const posRef = useRef(0);
-  const [cur, setCur] = useState<Frame | null>(null);
-  const [prev, setPrev] = useState<Frame | null>(null);
+  const [view, setView] = useState<View>({ cur: null, prev: null, motion: { t: 'none', sx: 1, ms: 0 } });
+  const { cur, prev, motion } = view;
   const curRef = useRef<Frame | null>(null);
+  const outRef = useRef<Frame | null>(null);
+  const wayRef = useRef<1 | -1>(1);
+  const lastRandom = useRef<ConcreteTransition | null>(null);
   const [paused, setPaused] = useState(false);
   const [ended, setEnded] = useState(false);
   const [caption, setCaption] = useState(settings.caption);
@@ -78,18 +101,19 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
     [],
   );
 
-  const prune = useCallback(
-    (keep: (number | undefined)[]) => {
-      for (const [id, url] of urls.current) {
-        if (!keep.includes(id)) {
-          forgetDecoded(url);
-          URL.revokeObjectURL(url);
-          urls.current.delete(id);
-        }
+  // Free every picture that is not on screen, leaving, or about to be shown.
+  const prune = useCallback(() => {
+    const here = posRef.current;
+    const ahead = stepPosition(here, playable.length, 1, true);
+    const keep = [curRef.current?.id, outRef.current?.id, itemAt(here)?.id, ahead === null ? undefined : itemAt(ahead)?.id];
+    for (const [id, url] of urls.current) {
+      if (!keep.includes(id)) {
+        forgetDecoded(url);
+        URL.revokeObjectURL(url);
+        urls.current.delete(id);
       }
-    },
-    [],
-  );
+    }
+  }, [itemAt, playable.length]);
 
   const move = useCallback(
     (direction: 1 | -1) => {
@@ -99,6 +123,7 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
         return;
       }
       posRef.current = next;
+      wayRef.current = direction;
       setPos(next);
       setEnded(false);
     },
@@ -108,10 +133,14 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
   // Show the picture at `pos`, then load the one after it.
   useEffect(() => {
     const item = itemAt(pos);
-    if (!item) return;
+    if (!item || curRef.current?.id === item.id) return;
     let alive = true;
     void load(item).then((url) => {
-      if (!alive) return;
+      if (!alive) {
+        // Arrived after the person moved on: free it unless it is still wanted.
+        prune();
+        return;
+      }
       if (!url) {
         failures.current++;
         if (failures.current >= playable.length) setEnded(true);
@@ -119,18 +148,33 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
         return;
       }
       failures.current = 0;
-      const frame: Frame = { key: ++frameKey.current, id: item.id, url, caption: item.taken_at ? formatTaken(item.taken_at, item.taken_precision) : '' };
-      setPrev(curRef.current);
+      const first = curRef.current === null;
+      let t: ConcreteTransition;
+      if (reducedMotion() || settings.transition === 'none') t = 'none';
+      else if (settings.transition === 'random') {
+        t = pickRandom(lastRandom.current);
+        lastRandom.current = t;
+      } else t = settings.transition;
+      // The first picture only fades in.
+      if (first && t !== 'none' && t !== 'kenburns') t = 'crossfade';
+      const ms = t === 'none' ? 0 : SPEED_MS[settings.speed];
+      const rtl = root.current ? getComputedStyle(root.current).direction === 'rtl' : false;
+      const sx: 1 | -1 = (wayRef.current === 1) === !rtl ? 1 : -1;
+      const key = ++frameKey.current;
+      const frame: Frame = { key, id: item.id, url, caption: item.taken_at ? formatTaken(item.taken_at, item.taken_precision) : '', kb: t === 'kenburns' ? key % 4 : -1 };
+      const leaving = ms > 0 ? curRef.current : null;
       curRef.current = frame;
-      setCur(frame);
+      outRef.current = leaving;
+      setView({ cur: frame, prev: leaving, motion: { t, sx, ms } });
       clearTimeout(fadeTimer.current);
-      fadeTimer.current = setTimeout(
-        () => {
-          setPrev(null);
-          prune([curRef.current?.id, itemAt(stepPosition(posRef.current, playable.length, 1, true) ?? 0)?.id]);
-        },
-        settings.crossfade ? FADE_MS + 100 : 0,
-      );
+      if (leaving) {
+        fadeTimer.current = setTimeout(() => {
+          outRef.current = null;
+          setView((v) => (v.cur?.key === frame.key ? { ...v, prev: null } : v));
+          prune();
+        }, ms + 100);
+      }
+      prune();
       const ahead = stepPosition(pos, playable.length, 1, settings.loop);
       const aheadItem = ahead === null ? undefined : itemAt(ahead);
       if (aheadItem) void load(aheadItem);
@@ -138,7 +182,7 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
     return () => {
       alive = false;
     };
-  }, [pos, itemAt, load, move, prune, playable.length, settings.crossfade, settings.loop]);
+  }, [pos, itemAt, load, move, prune, playable.length, settings.transition, settings.speed, settings.loop]);
 
   // Move on after the interval.
   useEffect(() => {
@@ -226,15 +270,34 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
   return (
     <div
       ref={root}
-      className={`slideshow${idle || !controls ? ' idle' : ''}${settings.crossfade ? ' fade' : ''}`}
+      className={`slideshow${idle || !controls ? ' idle' : ''}${paused ? ' paused' : ''}`}
       data-testid="slideshow"
       role="dialog"
       aria-modal="true"
       aria-label={t('slideshowLabel')}
       tabIndex={-1}
     >
-      {prev && <img key={prev.key} className="ss-img prev" src={prev.url} alt="" draggable={false} />}
-      {cur && <img key={cur.key} className="ss-img cur" data-testid="slideshow-image" data-asset-id={cur.id} src={cur.url} alt={cur.caption} draggable={false} />}
+      {[prev, cur].map(
+        (f) =>
+          f && (
+            <div
+              key={f.key}
+              className={`ss-frame t-${motion.t} ${f === cur ? 'in' : 'out'} ${motion.sx > 0 ? 'pos' : 'neg'}`}
+              style={{ '--ss-ms': `${motion.ms}ms` } as CSSProperties}
+              data-testid={f === cur ? 'slideshow-frame' : 'slideshow-frame-out'}
+            >
+              <img
+                className={`ss-img${f.kb >= 0 ? ` kb kb${f.kb}` : ''}`}
+                style={f.kb >= 0 ? { animationDuration: `${settings.intervalSec * 1000 + SPEED_MS[settings.speed]}ms` } : undefined}
+                data-testid={f === cur ? 'slideshow-image' : undefined}
+                data-asset-id={f.id}
+                src={f.url}
+                alt={f === cur ? f.caption : ''}
+                draggable={false}
+              />
+            </div>
+          ),
+      )}
       {playable.length === 0 && (
         <p className="ss-msg" role="status">
           {emptyText ?? t('slideshowEmpty')}
@@ -343,9 +406,25 @@ export function Slideshow({ items, onClose }: { items: AssetSummary[]; onClose: 
           <input type="checkbox" data-testid="slideshow-loop" checked={settings.loop} onChange={(e) => patch({ loop: e.target.checked })} />
           {t('slideshowLoop')}
         </label>
-        <label className="check">
-          <input type="checkbox" data-testid="slideshow-crossfade" checked={settings.crossfade} onChange={(e) => patch({ crossfade: e.target.checked })} />
-          {t('slideshowCrossfade')}
+        <label>
+          {t('slideshowTransition')}
+          <select data-testid="slideshow-transition" value={settings.transition} onChange={(e) => patch({ transition: e.target.value as SlideTransition })}>
+            {TRANSITIONS.map((x) => (
+              <option key={x} value={x}>
+                {t(`transition_${x}`)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {t('slideshowSpeed')}
+          <select data-testid="slideshow-speed" value={settings.speed} onChange={(e) => patch({ speed: e.target.value as SlideSpeed })}>
+            {SPEEDS.map((x) => (
+              <option key={x} value={x}>
+                {t(`speed_${x}`)}
+              </option>
+            ))}
+          </select>
         </label>
         <label className="check">
           <input type="checkbox" data-testid="slideshow-caption" checked={settings.caption} onChange={(e) => patch({ caption: e.target.checked })} />

@@ -1,85 +1,96 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 
-import { api, call } from '../api/client';
-import { errorMessage } from '../api/errors';
 import type { Folder } from '../api/types';
 import { t } from '../i18n/strings';
+import { followRowId } from '../lib/folderTitle';
+import { formatNumber } from '../lib/format';
 import { useBrowse } from '../state/browse';
 import { showMenu, showMenuAt, type MenuItem } from '../state/contextMenu';
 import { useLive } from '../state/events';
-import { useNames } from '../state/names';
-import { toastError } from '../state/toast';
+import { isHiddenFolder as hidden, syncFolders, toggleFolder, useFolders, visibleFolders } from '../state/folders';
+import { folderTrail, useNames } from '../state/names';
+import { useFollowDay } from '../state/topDay';
+import { useUi } from '../state/ui';
 
 /** Safety net: the server no longer returns these folders, but never show them if it does. */
-export const isHiddenFolder = (name: string): boolean => name.trim().toLowerCase() === '[originals]';
+export const isHiddenFolder = hidden;
 
-interface Visible {
-  folder: Folder;
-  depth: number;
+/** Files in the folder and everything below it, on the NAS and saved on this PC. */
+export function folderTotal(folder: Folder): number {
+  return (folder.total_file_count ?? 0) + (folder.total_local_file_count ?? 0);
 }
 
 export function FolderTree() {
   const epoch = useLive((s) => s.epoch);
   const selected = useBrowse((s) => s.filter.folder_id);
-  const patchFilter = useBrowse((s) => s.patchFilter);
-  const unsetFilter = useBrowse((s) => s.unsetFilter);
-  const [children, setChildren] = useState<Record<string, Folder[]>>({});
-  const [open, setOpen] = useState<Set<number>>(new Set());
-  const [focus, setFocus] = useState<number | null>(null);
-  const loaded = useRef<Set<string>>(new Set());
+  const chooseFolder = useBrowse((s) => s.chooseFolder);
+  const showAll = useBrowse((s) => s.showAll);
+  const children = useFolders((s) => s.children);
+  const open = useFolders((s) => s.open);
+  const focus = useFolders((s) => s.focus);
+  const handled = useFolders((s) => s.handledFocusRequest);
+  const focusRequest = useUi((s) => s.folderFocusRequest);
+  const names = useNames((s) => s.folders);
+  const followDay = useFollowDay();
   const refs = useRef<Map<number, HTMLElement>>(new Map());
+  const setFocus = (id: number | null) => useFolders.setState({ focus: id });
 
-  const load = useCallback(async (parent: number | null) => {
-    const key = String(parent);
-    try {
-      const { items } = await call(api.GET('/folders', { params: { query: parent ? { parent_id: parent } : {} } }));
-      loaded.current.add(key);
-      useNames.getState().addFolders(items);
-      setChildren((c) => ({ ...c, [key]: items.filter((f) => !isHiddenFolder(f.name)) }));
-    } catch (e) {
-      toastError(errorMessage(e));
-    }
-  }, []);
-
-  // Load again after a reconnect or resync: everything already shown.
+  // Load the top level and everything open; again after a reconnect or resync.
   useEffect(() => {
-    const keys = ['null', ...[...open].map(String)];
-    keys.forEach((k) => void load(k === 'null' ? null : Number(k)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [epoch, load]);
+    void syncFolders(epoch);
+  }, [epoch]);
 
-  const visible: Visible[] = [];
-  const walk = (parent: number | null, depth: number) => {
-    for (const folder of children[String(parent)] ?? []) {
-      visible.push({ folder, depth });
-      if (open.has(folder.id)) walk(folder.id, depth + 1);
+  const visible = visibleFolders(children, open);
+  const hasSelected = selected !== undefined && visible.some((v) => v.folder.id === selected);
+  const tabStop = focus !== null && visible.some((v) => v.folder.id === focus) ? focus : visible[0]?.folder.id;
+
+  // The folder chosen (from anywhere) is brought into view once its row exists.
+  const scrolled = useRef<number | null>(null);
+  useEffect(() => {
+    if (selected === undefined) {
+      scrolled.current = null;
+      return;
     }
-  };
-  walk(null, 0);
+    const el = refs.current.get(selected);
+    if (!el || scrolled.current === selected) return;
+    scrolled.current = selected;
+    el.scrollIntoView?.({ block: 'nearest' });
+  }, [selected, hasSelected]);
 
-  function toggle(folder: Folder, force?: boolean) {
-    if (folder.folder_count === 0) return;
-    const next = new Set(open);
-    const wantOpen = force ?? !next.has(folder.id);
-    if (wantOpen) {
-      next.add(folder.id);
-      if (!loaded.current.has(String(folder.id))) void load(folder.id);
-    } else next.delete(folder.id);
-    setOpen(next);
-  }
+  // The G key: put the keyboard focus on the current folder (or the first row).
+  useEffect(() => {
+    if (focusRequest === handled) return;
+    const target = hasSelected ? selected : visible[0]?.folder.id;
+    const el = target === undefined ? undefined : refs.current.get(target);
+    if (!el) return;
+    useFolders.setState({ handledFocusRequest: focusRequest, focus: target ?? null });
+    el.focus();
+    el.scrollIntoView?.({ block: 'nearest' });
+  });
+
+  const followId =
+    followDay && selected !== undefined
+      ? followRowId(
+          folderTrail(names, selected),
+          selected,
+          followDay,
+          (id) => children[String(id)],
+          (id) => open.has(id),
+        )
+      : null;
 
   function choose(folder: Folder | null) {
-    if (folder) patchFilter({ folder_id: folder.id, include_subfolders: true });
-    else unsetFilter('folder_id', 'include_subfolders');
+    if (folder) chooseFolder(folder.id);
+    else showAll();
   }
 
   function folderMenu(folder: Folder): MenuItem[] {
     const isOpen = open.has(folder.id);
     return [
       { id: 'folder-show', label: t('folderShow'), onSelect: () => choose(folder) },
-      { id: 'folder-only', label: t('folderShowOnly'), onSelect: () => patchFilter({ folder_id: folder.id, include_subfolders: false }) },
+      { id: 'folder-only', label: t('folderShowOnly'), onSelect: () => chooseFolder(folder.id, false) },
       { id: 'folder-sep', separator: true },
-      ...(folder.folder_count > 0 ? [{ id: 'folder-toggle', label: isOpen ? t('folderCollapse') : t('folderExpand'), onSelect: () => toggle(folder) }] : []),
+      ...(folder.folder_count > 0 ? [{ id: 'folder-toggle', label: isOpen ? t('folderCollapse') : t('folderExpand'), onSelect: () => toggleFolder(folder) }] : []),
       { id: 'folder-all', label: t('allPhotos'), onSelect: () => choose(null) },
     ];
   }
@@ -92,6 +103,8 @@ export function FolderTree() {
   }
 
   function onKeyDown(e: React.KeyboardEvent, index: number) {
+    // Alt+arrows belong to the window (history, next folder); other combinations are not ours.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const item = visible[index]!;
     const rtl = getComputedStyle(e.currentTarget).direction === 'rtl';
     const expandKey = rtl ? 'ArrowLeft' : 'ArrowRight';
@@ -99,10 +112,10 @@ export function FolderTree() {
     if (e.key === 'ArrowDown') focusIndex(Math.min(visible.length - 1, index + 1));
     else if (e.key === 'ArrowUp') focusIndex(Math.max(0, index - 1));
     else if (e.key === expandKey) {
-      if (item.folder.folder_count > 0 && !open.has(item.folder.id)) toggle(item.folder, true);
+      if (item.folder.folder_count > 0 && !open.has(item.folder.id)) toggleFolder(item.folder, true);
       else focusIndex(Math.min(visible.length - 1, index + 1));
     } else if (e.key === collapseKey) {
-      if (open.has(item.folder.id)) toggle(item.folder, false);
+      if (open.has(item.folder.id)) toggleFolder(item.folder, false);
       else {
         const parentIdx = visible.findIndex((v) => v.folder.id === item.folder.parent_id);
         if (parentIdx >= 0) focusIndex(parentIdx);
@@ -115,29 +128,30 @@ export function FolderTree() {
     e.preventDefault();
   }
 
-  const tabStop = focus !== null && visible.some((v) => v.folder.id === focus) ? focus : visible[0]?.folder.id;
-
   return (
     <div className="tree-wrap" data-testid="folder-tree">
-      <button type="button" data-testid="folder-all" className={`tree-all${selected === undefined ? ' current' : ''}`} onClick={() => choose(null)}>
+      <button type="button" data-testid="folder-all" className={`tree-all${selected === undefined ? ' current' : ''}`} aria-current={selected === undefined ? 'true' : undefined} onClick={() => choose(null)}>
         {t('allPhotos')}
       </button>
       {visible.length === 0 && <p className="hint">{t('noFolders')}</p>}
       <ul role="tree" aria-label={t('tabFolders')} className="tree">
         {visible.map(({ folder, depth }, index) => {
           const isOpen = open.has(folder.id);
+          const current = selected === folder.id;
+          const total = folderTotal(folder);
+          const hint = t('folderTotalHint', { count: formatNumber(total) });
           return (
             <li
               key={folder.id}
               role="treeitem"
               aria-level={depth + 1}
               aria-expanded={folder.folder_count > 0 ? isOpen : undefined}
-              aria-selected={selected === folder.id}
+              aria-selected={current}
               data-testid="folder-row"
               data-folder-id={folder.id}
             >
               <div
-                className={`tree-row${selected === folder.id ? ' current' : ''}`}
+                className={`tree-row${current ? ' current' : ''}${!current && followId === folder.id ? ' follow' : ''}`}
                 style={{ paddingInlineStart: depth * 14 }}
                 onContextMenu={(e) => showMenu(e, folderMenu(folder))}
               >
@@ -147,7 +161,7 @@ export function FolderTree() {
                   className="tree-toggle"
                   data-testid="folder-toggle"
                   aria-label={t(isOpen ? 'collapseFolder' : 'expandFolder', { name: folder.name })}
-                  onClick={() => toggle(folder)}
+                  onClick={() => toggleFolder(folder)}
                   style={{ visibility: folder.folder_count > 0 ? 'visible' : 'hidden' }}
                 >
                   <span aria-hidden="true" className={isOpen ? 'chev open' : 'chev'} />
@@ -162,12 +176,18 @@ export function FolderTree() {
                   className="tree-name"
                   data-testid="folder-name"
                   dir="auto"
+                  aria-current={current ? 'true' : undefined}
                   onFocus={() => setFocus(folder.id)}
                   onClick={() => choose(folder)}
                   onKeyDown={(e) => onKeyDown(e, index)}
                 >
                   <span className="name">{folder.name}</span>
-                  <span className="count">{folder.asset_count > 0 ? folder.asset_count : ''}</span>
+                  {total > 0 && (
+                    <span className="count" data-testid="folder-total" title={hint}>
+                      <span aria-hidden="true">{formatNumber(total)}</span>
+                      <span className="sr-only">{hint}</span>
+                    </span>
+                  )}
                 </button>
               </div>
             </li>

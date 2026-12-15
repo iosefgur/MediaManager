@@ -9,6 +9,9 @@ const SORTS: AssetSort[] = ['taken_desc', 'taken_asc', 'added_desc', 'name_asc']
 
 const NO_TAGS: number[] = [];
 
+/** Class for a control whose value differs from its default; the style sheet gives it an accent. */
+const on = (isSet: boolean, joined = false): string => (isSet ? `${joined ? ' ' : ''}set` : '');
+
 export function FilterBar() {
   const filter = useBrowse((s) => s.filter);
   const sort = useBrowse((s) => s.sort);
@@ -31,19 +34,19 @@ export function FilterBar() {
   return (
     <section className="filters" aria-label={t('filters')}>
       <div className="filter-grid">
-        <label>
+        <label className={on(!!filter.taken_from)}>
           {t('dateFrom')}
           <input type="date" value={filter.taken_from ?? ''} onChange={(e) => patch({ taken_from: e.target.value || undefined, undated: false })} />
         </label>
-        <label>
+        <label className={on(!!filter.taken_to)}>
           {t('dateTo')}
           <input type="date" value={filter.taken_to ?? ''} onChange={(e) => patch({ taken_to: e.target.value || undefined, undated: false })} />
         </label>
-        <label>
+        <label className={on(!!filter.camera_model)}>
           {t('camera')}
           <input dir="auto" value={filter.camera_model ?? ''} onChange={(e) => patch({ camera_model: e.target.value || undefined })} />
         </label>
-        <label>
+        <label className={on(!!filter.min_rating)}>
           {t('minRating')}
           <select value={filter.min_rating ?? ''} onChange={(e) => patch({ min_rating: e.target.value ? Number(e.target.value) : undefined })}>
             <option value="">{t('anyRating')}</option>
@@ -54,7 +57,7 @@ export function FilterBar() {
             ))}
           </select>
         </label>
-        <label>
+        <label className={on(filter.has_location !== undefined)}>
           {t('gps')}
           <select
             value={filter.has_location === undefined ? '' : String(filter.has_location)}
@@ -65,7 +68,7 @@ export function FilterBar() {
             <option value="false">{t('gpsNo')}</option>
           </select>
         </label>
-        <label>
+        <label className={on(sort !== 'taken_desc')}>
           {t('sort')}
           <select value={sort} onChange={(e) => setSort(e.target.value as AssetSort)}>
             {(inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((s) => (
@@ -76,25 +79,25 @@ export function FilterBar() {
           </select>
         </label>
         <div className="checks">
-          <label className="check">
+          <label className={`check${on(!!filter.favourite, true)}`}>
             <input type="checkbox" checked={!!filter.favourite} onChange={(e) => (e.target.checked ? patch({ favourite: true }) : unset('favourite'))} />
             {t('favouritesOnly')}
           </label>
-          <label className="check">
+          <label className={`check${on(!!filter.undated, true)}`}>
             <input type="checkbox" checked={!!filter.undated} onChange={(e) => (e.target.checked ? patch({ undated: true, taken_from: undefined, taken_to: undefined }) : unset('undated'))} />
             {t('undatedOnly')}
           </label>
-          <label className="check">
+          <label className={`check${on(!!filter.unreadable, true)}`}>
             <input type="checkbox" checked={!!filter.unreadable} onChange={(e) => (e.target.checked ? patch({ unreadable: true }) : unset('unreadable'))} />
             {t('unreadableOnly')}
           </label>
-          <label className="check">
+          <label className={`check${on(mode === 'duplicates', true)}`}>
             <input type="checkbox" checked={mode === 'duplicates'} onChange={(e) => setMode(e.target.checked ? 'duplicates' : 'browse')} />
             {t('duplicatesOn')}
           </label>
         </div>
       </div>
-      <div className="tag-filter">
+      <div className={`tag-filter${tagIds.length > 0 ? ' set' : ''}`}>
         <span id="tag-filter-label">{t('tagsFilter')}</span>
         <ul aria-labelledby="tag-filter-label" className="chips">
           {tagIds.map((id) => (

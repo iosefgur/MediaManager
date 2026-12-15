@@ -5,6 +5,7 @@ import { loadPrefs, savePrefs, type Prefs } from '../platform/prefs';
 import { setFullscreen } from '../platform/windowing';
 
 export type SettingsTab = 'editors' | 'pending';
+export type SidebarTab = 'folders' | 'timeline' | 'sets' | 'people' | 'views';
 
 /** Window-level view state: what is shown around the photos. The parts people choose are remembered. */
 interface UiState {
@@ -15,6 +16,10 @@ interface UiState {
   filtersOpen: boolean;
   shortcutsOpen: boolean;
   settings: SettingsTab | null;
+  /** The sidebar tab that is shown. */
+  sidebarTab: SidebarTab;
+  /** Counts up with every request to focus the current folder in the tree (the G key). */
+  folderFocusRequest: number;
   /** Place in the top bar where the library puts its own controls. */
   barSlot: HTMLElement | null;
   /** Where the photo being opened was on screen, for the zoom-in transition. */
@@ -27,6 +32,8 @@ interface UiState {
   setFilters: (open: boolean) => void;
   setShortcuts: (open: boolean) => void;
   openSettings: (tab: SettingsTab | null) => void;
+  setSidebarTab: (tab: SidebarTab) => void;
+  requestFolderFocus: () => void;
   setBarSlot: (el: HTMLElement | null) => void;
   setOpenFrom: (rect: UiState['openFrom']) => void;
 }
@@ -41,6 +48,8 @@ export const useUi = create<UiState>((set, get) => ({
   filtersOpen: false,
   shortcutsOpen: false,
   settings: null,
+  sidebarTab: 'folders',
+  folderFocusRequest: 0,
   barSlot: null,
   openFrom: null,
   toggleSidebar: () => get().setSidebar(!get().sidebarOpen),
@@ -64,6 +73,8 @@ export const useUi = create<UiState>((set, get) => ({
   setFilters: (filtersOpen) => set({ filtersOpen }),
   setShortcuts: (shortcutsOpen) => set({ shortcutsOpen }),
   openSettings: (settings) => set({ settings }),
+  setSidebarTab: (sidebarTab) => set({ sidebarTab }),
+  requestFolderFocus: () => set((s) => ({ folderFocusRequest: s.folderFocusRequest + 1 })),
   setBarSlot: (barSlot) => set({ barSlot }),
   setOpenFrom: (openFrom) => set({ openFrom }),
 }));

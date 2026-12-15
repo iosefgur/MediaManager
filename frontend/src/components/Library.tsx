@@ -19,10 +19,12 @@ import { onAssetsChanged, useLive } from '../state/events';
 import { useSelection } from '../state/selection';
 import { toastError } from '../state/toast';
 import { useUi } from '../state/ui';
+import { useFolderKeys } from '../state/folderKeys';
 import { AddToSetDialog, BulkTagDialog } from './BulkDialogs';
 import { editMenuItem } from './editMenu';
 import { FilterBar } from './FilterBar';
 import { FilterChips, useFilterChips } from './FilterChips';
+import { FolderTitle } from './FolderTitle';
 import { LibraryToolbar } from './LibraryToolbar';
 import { Grid } from './Grid';
 import { Slideshow } from './Slideshow';
@@ -30,6 +32,7 @@ import { Viewer } from './Viewer';
 
 export function Library() {
   const user = useSession((s) => s.user);
+  useFolderKeys();
   const { filter, sort, search, mode, similarTo } = useBrowse();
   const epoch = useLive((s) => s.epoch);
   const [semantic, setSemantic] = useState<SemanticStatus | null>(null);
@@ -330,6 +333,7 @@ export function Library() {
           </button>
         </div>
       ) : null}
+      <FolderTitle />
       <Grid
         items={items}
         cell={cell}

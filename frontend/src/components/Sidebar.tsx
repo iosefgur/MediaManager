@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react';
+import { useRef } from 'react';
 
 import { t, type StringKey } from '../i18n/strings';
+import { useUi, type SidebarTab } from '../state/ui';
 import { FolderTree } from './FolderTree';
 import { PeoplePanel } from './PeoplePanel';
 import { SavedViews } from './SavedViews';
@@ -8,11 +9,12 @@ import { SetsPanel } from './SetsPanel';
 import { Timeline } from './Timeline';
 
 const TABS = ['folders', 'timeline', 'sets', 'people', 'views'] as const;
-type Tab = (typeof TABS)[number];
+type Tab = SidebarTab;
 const LABEL: Record<Tab, StringKey> = { folders: 'tabFolders', timeline: 'tabTimeline', sets: 'tabSets', people: 'tabPeople', views: 'tabViews' };
 
 export function Sidebar({ overlay, onClose }: { overlay?: boolean; onClose?: () => void }) {
-  const [tab, setTab] = useState<Tab>('folders');
+  const tab = useUi((s) => s.sidebarTab);
+  const setTab = useUi((s) => s.setSidebarTab);
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   function onKeyDown(e: React.KeyboardEvent, index: number) {

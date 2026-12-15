@@ -6,6 +6,7 @@ import type { User } from '../api/types';
 import { configureServer } from '../api/transport';
 import { clearToken, loadToken, saveToken } from '../platform/secrets';
 import { loadPrefs, savePrefs } from '../platform/prefs';
+import { resetFolders } from './folders';
 import { setAuthLostHandler, stopEvents } from './events';
 
 interface SessionState {
@@ -69,6 +70,7 @@ export const useSession = create<SessionState>((set) => ({
     }
     setToken(null);
     await clearToken().catch(() => undefined);
+    resetFolders();
     set({ phase: 'signed_out', user: null, notice: null });
   },
 
@@ -82,6 +84,7 @@ function handleUnauthenticated(): void {
   stopEvents();
   setToken(null);
   void clearToken().catch(() => undefined);
+  resetFolders();
   useSession.setState({ phase: 'signed_out', user: null, notice: 'err_unauthenticated' });
 }
 setUnauthenticatedHandler(handleUnauthenticated);

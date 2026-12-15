@@ -6,10 +6,11 @@ import { thumbs } from '../data/images';
 import { duplicateFiles } from '../data/queries';
 import { t } from '../i18n/strings';
 import { formatDay } from '../lib/format';
-import { buildRows, columnsFor, moveVertical, rowIndexOf, type Row } from '../lib/gridRows';
+import { buildRows, columnsFor, dayOf, moveVertical, rowIndexOf, type Row } from '../lib/gridRows';
 import { anchoredTop, buildJustifiedRows } from '../lib/justified';
 import { wheelThumb } from '../lib/thumbSize';
 import { useSelection } from '../state/selection';
+import { setTopDay } from '../state/topDay';
 import { Thumb } from './Thumb';
 
 const GAP = 3;
@@ -174,6 +175,14 @@ export function Grid(props: Props) {
   const lastVisible = virtualItems.length ? virtualItems[virtualItems.length - 1]!.index : 0;
   const firstVisible = virtualItems.length ? virtualItems[0]!.index : 0;
 
+  // The day of the first row at the top, for the title. Written to its own store only when the day changes.
+  const offset = virtualizer.scrollOffset ?? 0;
+  const topItem = virtualItems.find((v) => v.end > offset) ?? virtualItems[0];
+  const topRow = topItem ? rows[topItem.index] : undefined;
+  const topDay = grouped && topRow ? (topRow.kind === 'header' ? topRow.day : items[topRow.start] ? dayOf(items[topRow.start]!) : null) : null;
+  useEffect(() => setTopDay(topDay), [topDay]);
+  useEffect(() => () => setTopDay(null), []);
+
   // Thumbnails about one screen ahead in the direction of scrolling are fetched quietly, behind
   // everything on screen, and dropped when the person scrolls elsewhere.
   const ahead = useRef(new Map<number, () => void>());
@@ -240,6 +249,8 @@ export function Grid(props: Props) {
   );
 
   function onKeyDown(e: React.KeyboardEvent) {
+    // Alt+Up and Alt+Down choose another folder (handled by the window).
+    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) return;
     const sel = useSelection.getState();
     const at = Math.min(sel.cursor, Math.max(0, items.length - 1));
     const perPage = square ? Math.max(1, Math.floor((scroller.current?.clientHeight ?? 600) / (size + GAP))) * columns : Math.max(1, Math.round((scroller.current?.clientHeight ?? 600) / (cell + GAP)) * Math.max(1, Math.round(width / (cell * 1.5))));
@@ -247,6 +258,7 @@ export function Grid(props: Props) {
     const rtl = getComputedStyle(scroller.current!).direction === 'rtl';
     const step = (d: 1 | -1) => (rtl ? -d : d);
     // Without a selection Alt+arrows are Back and Forward, handled by the page.
+    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !(reorderable && sel.ids.size > 0)) return;
     if (e.altKey && reorderable && sel.ids.size > 0 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const selected = items.filter((i) => sel.ids.has(i.id));

@@ -1,3 +1,4 @@
+import { usePersonNames } from '../data/personNames';
 import { useTagNames } from '../data/tagNames';
 import { t } from '../i18n/strings';
 import { useBrowse } from '../state/browse';
@@ -19,6 +20,8 @@ export function useFilterChips(): Chip[] {
   const setMode = useBrowse((s) => s.setMode);
   const tagIds = filter.tag_ids ?? NO_TAGS;
   const nameOf = useTagNames(tagIds);
+  const personIds = filter.person_ids ?? NO_TAGS;
+  const personName = usePersonNames(personIds);
 
   const chips: Chip[] = [];
   if (filter.taken_from || filter.taken_to) {
@@ -31,6 +34,7 @@ export function useFilterChips(): Chip[] {
   if (filter.favourite) chips.push({ id: 'fav', text: `♥ ${t('favouritesOnly')}`, remove: () => unset('favourite') });
   if (filter.unreadable) chips.push({ id: 'unreadable', text: t('unreadableOnly'), remove: () => unset('unreadable') });
   for (const id of tagIds) chips.push({ id: `tag${id}`, text: nameOf(id), remove: () => patch({ tag_ids: tagIds.filter((x) => x !== id) }) });
+  for (const id of personIds) chips.push({ id: `person${id}`, text: personName(id), remove: () => patch({ person_ids: personIds.filter((x) => x !== id) }) });
   if (mode === 'duplicates') chips.push({ id: 'dups', text: t('duplicatesTitle'), remove: () => setMode('browse') });
   return chips;
 }

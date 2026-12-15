@@ -1,17 +1,11 @@
 import { clampThumb } from '../lib/thumbSize';
 import { isFitMode, type FitMode } from '../lib/fit';
+import { defaultSlideshow, normalizeSlideshow, type SlideshowPrefs } from '../lib/slideshow';
+
+export { defaultSlideshow, type SlideshowPrefs };
 
 /** Non-secret preferences. The token is never stored here. */
 const KEY = 'mm.prefs.v1';
-
-export interface SlideshowPrefs {
-  intervalSec: number;
-  shuffle: boolean;
-  loop: boolean;
-  crossfade: boolean;
-  /** Show the date of the photo. */
-  caption: boolean;
-}
 
 export interface Prefs {
   server: string;
@@ -31,8 +25,6 @@ export interface Prefs {
   slideshow: SlideshowPrefs;
 }
 
-export const defaultSlideshow: SlideshowPrefs = { intervalSec: 5, shuffle: false, loop: true, crossfade: true, caption: true };
-
 const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fit: 'window', fitUpscale: false, slideshow: defaultSlideshow };
 
 export function loadPrefs(): Prefs {
@@ -50,7 +42,7 @@ export function loadPrefs(): Prefs {
       filmstrip: parsed.filmstrip === true,
       thumbSize: clampThumb(Number(parsed.thumbSize ?? defaults.thumbSize) || defaults.thumbSize),
       fit: isFitMode(parsed.fit) ? parsed.fit : defaults.fit,
-      slideshow: { ...defaultSlideshow, ...(parsed.slideshow ?? {}) },
+      slideshow: normalizeSlideshow(parsed.slideshow),
     };
   } catch {
     return { ...defaults };

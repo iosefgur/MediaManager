@@ -4,6 +4,7 @@ import { api, call } from '../api/client';
 import { ApiError, errorMessage, isAbort } from '../api/errors';
 import type { Face, Person } from '../api/types';
 import { decideFaces } from '../data/people';
+import { personNames } from '../data/personNames';
 import { useRemote } from '../data/useRemote';
 import { t } from '../i18n/strings';
 import { canMergePeople } from '../lib/permissions';
@@ -257,6 +258,8 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
   const epoch = useLive((s) => s.clustersEpoch);
   const groups = useRemote(async (signal) => (await call(api.GET('/face-clusters', { params: { query: { limit: 50 } }, signal }))).items, [epoch]);
   const [open, setOpen] = useState<{ id: number; count: number } | null>(null);
+  // The group last opened stays marked after going back.
+  const [lastGroup, setLastGroup] = useState<number | null>(null);
   const back = useCallback(() => setOpen(null), []);
   // A new grouping makes any open group's ID invalid.
   const first = useRef(true);
@@ -272,7 +275,18 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       <ul className="plain group-list">
         {groups.data?.map((g) => (
           <li key={g.id}>
-            <button type="button" className="group-card" data-testid="group-card" data-cluster-id={g.id} aria-label={t('groupOpen', { count: g.face_count })} onClick={() => setOpen({ id: g.id, count: g.face_count })}>
+            <button
+              type="button"
+              className={`group-card${g.id === lastGroup ? ' current' : ''}`}
+              data-testid="group-card"
+              data-cluster-id={g.id}
+              aria-current={g.id === lastGroup ? 'true' : undefined}
+              aria-label={t('groupOpen', { count: g.face_count })}
+              onClick={() => {
+                setLastGroup(g.id);
+                setOpen({ id: g.id, count: g.face_count });
+              }}
+            >
               <span className="group-samples" aria-hidden="true">
                 {g.sample_face_ids.slice(0, 4).map((fid) => (
                   <FaceThumb key={fid} faceId={fid} revision={0} label="" />
@@ -423,10 +437,18 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
   );
 }
 
-function PeopleList({ onOpen, reloadKey }: { onOpen: (p: Person) => void; reloadKey: number }) {
+function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void; reloadKey: number; lastId: number | null }) {
   const epoch = useLive((s) => s.peopleEpoch);
   const people = useRemote(async (signal) => (await call(api.GET('/people', { signal }))).items, [epoch, reloadKey]);
   const [adding, setAdding] = useState(false);
+  useEffect(() => {
+    people.data?.forEach((p) => personNames.set(p.id, p.name));
+  }, [people.data]);
+  // Coming back from a person: the row is easy to find again.
+  const lastRow = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (people.data) lastRow.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [people.data]);
   return (
     <div data-testid="people-list">
       <button type="button" data-testid="person-new" onClick={() => setAdding(true)}>
@@ -436,7 +458,15 @@ function PeopleList({ onOpen, reloadKey }: { onOpen: (p: Person) => void; reload
       <ul className="plain people-rows">
         {people.data?.map((p) => (
           <li key={p.id}>
-            <button type="button" className="person-row" data-testid="person-row" data-person-id={p.id} onClick={() => onOpen(p)}>
+            <button
+              type="button"
+              ref={p.id === lastId ? lastRow : undefined}
+              className={`person-row${p.id === lastId ? ' current' : ''}`}
+              data-testid="person-row"
+              data-person-id={p.id}
+              aria-current={p.id === lastId ? 'true' : undefined}
+              onClick={() => onOpen(p)}
+            >
               {p.cover_face_id !== null ? <FaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
               <span dir="auto" className="name">
                 {p.name}
@@ -473,12 +503,20 @@ export function PeoplePanel() {
   const [view, setView] = useState<View>('people');
   const [openId, setOpenId] = useState<number | null>(null);
   const [bump, setBump] = useState(0);
+  // The person last opened stays marked in the list after going back.
+  const [lastId, setLastId] = useState<number | null>(null);
+  useEffect(() => {
+    if (openId !== null) setLastId(openId);
+  }, [openId]);
   const epoch = useLive((s) => s.peopleEpoch);
   const person = useRemote(
     async (signal) => (openId === null ? null : await call(api.GET('/people/{id}', { params: { path: { id: openId } }, signal }))),
     [openId, epoch, bump],
   );
   const current = person.data;
+  useEffect(() => {
+    if (current) personNames.set(current.id, current.name);
+  }, [current]);
 
   // A merged person is replaced by the one they became; a removed person closes the view.
   useEffect(() => {
@@ -530,7 +568,7 @@ export function PeoplePanel() {
         (openId !== null && current ? (
           <PersonDetail person={current} onBack={() => setOpenId(null)} onChanged={() => setBump((n) => n + 1)} />
         ) : (
-          <PeopleList onOpen={(p) => setOpenId(p.id)} reloadKey={bump} />
+          <PeopleList onOpen={(p) => setOpenId(p.id)} reloadKey={bump} lastId={lastId} />
         ))}
       {view === 'groups' && <GroupsView onNamed={() => setBump((n) => n + 1)} />}
       {view === 'suggestions' && <SuggestionsView />}

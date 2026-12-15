@@ -28,6 +28,16 @@ export const GROUPS: { title: StringKey; rows: Row[] }[] = [
     ],
   },
   {
+    title: 'keysFolders',
+    rows: [
+      ['Alt+↓ / Alt+↑', 'keyFolderStep'],
+      ['G', 'keyFolderFocus'],
+      ['← → ↑ ↓', 'keyTreeMove'],
+      ['Enter / Space', 'keyTreeChoose'],
+      ['Home / End', 'keyTreeEnds'],
+    ],
+  },
+  {
     title: 'keysViewer',
     rows: [
       ['← → / Space / Backspace', 'keyNext'],

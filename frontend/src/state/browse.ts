@@ -17,6 +17,9 @@ interface BrowseState {
   patchFilter: (patch: Partial<AssetFilter>) => void;
   unsetFilter: (...keys: (keyof AssetFilter)[]) => void;
   applyView: (filter: AssetFilter, sort: AssetSort) => void;
+  /** Show one folder: drops every other filter, the set, the search and the duplicate or similar view; keeps the sort. */
+  chooseFolder: (id: number, includeSubfolders?: boolean) => void;
+  showAll: () => void;
   clearFilters: () => void;
   setSort: (sort: AssetSort) => void;
   setSearch: (text: string) => void;
@@ -41,6 +44,22 @@ export const useBrowse = create<BrowseState>((set) => ({
     }),
   applyView: (filter, sort) =>
     set({ filter: normalizeWithDefault(filter), sort: sort === 'set_order' ? 'taken_desc' : sort, search: '', mode: 'browse' }),
+  chooseFolder: (id, includeSubfolders = true) =>
+    set((s) => ({
+      filter: { ...DEFAULT_FILTER, folder_id: id, include_subfolders: includeSubfolders },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      search: '',
+      mode: 'browse',
+      similarTo: null,
+    })),
+  showAll: () =>
+    set((s) => ({
+      filter: { ...DEFAULT_FILTER },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      search: '',
+      mode: 'browse',
+      similarTo: null,
+    })),
   clearFilters: () => set((s) => ({ filter: { ...DEFAULT_FILTER, ...(s.filter.set_id ? { set_id: s.filter.set_id } : {}) }, mode: 'browse' })),
   setSort: (sort) => set({ sort }),
   setSearch: (search) => set({ search, mode: 'browse' }),
