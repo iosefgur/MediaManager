@@ -388,3 +388,104 @@ async def test_complete_with_the_real_store(client, users, engine):
     assert (await claim(client, h, ["detect_faces", "embed_text"])).status_code == 200
     other = {"face": {**ref(FACE_MODEL), "version": "other"}}
     assert (await claim(client, h, ["detect_faces"], models=other)).json()["code"] == "model_mismatch"
+
+
+# ---- what a worker offers, over all its claim loops (search needs `embed_text`) ----
+
+
+async def offered(engine, name=None):
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text("SELECT name, job_types FROM workers ORDER BY id"))).all()
+    return {r.name: sorted(r.job_types) for r in rows}
+
+
+async def search_status(client, users, query="zzlake sunrise"):
+    r = await client.post("/search", headers=users["ann"][1], json={"query": query})
+    assert r.status_code == 200, r.text
+    return r.json()["semantic_status"]
+
+
+async def ready_for_search(engine, app, monkeypatch):
+    """An active embedding model with one photo embedding, so only the worker decides the status."""
+    import backend.api.search as search_module
+
+    monkeypatch.setattr(search_module, "_WAIT_SECONDS", 0.2)
+    app.state.offers.clear()
+
+
+async def embed_one_photo(engine):
+    model = await make_model(engine, "embedding", EMBED_MODEL)
+    a = await make_asset(engine, "w.jpg")
+    async with engine.begin() as conn:
+        await conn.execute(text("INSERT INTO asset_embeddings (asset_id, model_id, embedding)"
+                                " VALUES (:a, :m, CAST(:e AS vector))"),
+                           {"a": a, "m": model, "e": "[" + ",".join(["0.01"] * 768) + "]"})
+
+
+async def test_other_claim_loops_do_not_hide_embed_text(client, users, engine, app, monkeypatch):
+    await ready_for_search(engine, app, monkeypatch)
+    await embed_one_photo(engine)
+    _, h = await register(client, users)
+    await claim(client, h, ["embed_text"])
+    await claim(client, h, ["detect_faces"])
+    await claim(client, h, ["embed_image"])
+    await claim(client, h, ["detect_faces", "embed_image", "cluster_faces"])
+    assert (await offered(engine))["pc"] == ["cluster_faces", "detect_faces", "embed_image", "embed_text"]
+    assert await search_status(client, users) == "timeout"  # the worker is online and asked, in time
+
+
+async def test_a_type_not_offered_for_a_minute_drops_out(client, users, engine, app, monkeypatch):
+    await ready_for_search(engine, app, monkeypatch)
+    await embed_one_photo(engine)
+    worker, h = await register(client, users)
+    await claim(client, h, ["embed_text"])
+    await claim(client, h, ["detect_faces"])
+    for t in app.state.offers[worker["id"]]:
+        app.state.offers[worker["id"]][t] -= 30
+    await claim(client, h, ["detect_faces"])
+    assert "embed_text" in (await offered(engine))["pc"]  # offered 30 s ago
+    app.state.offers[worker["id"]]["embed_text"] -= 31
+    await claim(client, h, ["detect_faces"])
+    assert (await offered(engine))["pc"] == ["detect_faces"]
+    assert await search_status(client, users) == "worker_offline"  # its text model is not offered
+    await claim(client, h, ["embed_text"])  # offered again
+    assert await search_status(client, users) == "timeout"
+
+
+async def test_two_workers_keep_their_own_types(client, users, engine, app, monkeypatch):
+    await ready_for_search(engine, app, monkeypatch)
+    _, h1 = await register(client, users, "one")
+    _, h2 = await register(client, users, "two")
+    await claim(client, h1, ["embed_text"])
+    await claim(client, h2, ["detect_faces"])
+    await claim(client, h1, ["embed_image"])
+    assert await offered(engine) == {"one": ["embed_image", "embed_text"], "two": ["detect_faces"]}
+
+
+async def test_restart_starts_from_the_database(client, users, engine, app, monkeypatch):
+    await ready_for_search(engine, app, monkeypatch)
+    worker, h = await register(client, users)
+    await claim(client, h, ["embed_text"])
+    app.state.offers.clear()  # the server restarted
+    await claim(client, h, ["detect_faces"])
+    assert (await offered(engine))["pc"] == ["detect_faces", "embed_text"]
+    # what the database remembers is old: it is not trusted
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE workers SET last_seen_at = now() - interval '2 minutes'"))
+    app.state.offers.clear()
+    await claim(client, h, ["embed_image"])
+    assert (await offered(engine))["pc"] == ["embed_image"] and worker
+
+
+async def test_a_waiting_claim_keeps_its_types_offered(client, users, engine, app, monkeypatch):
+    import asyncio
+
+    await ready_for_search(engine, app, monkeypatch)
+    worker, h = await register(client, users)
+    task = asyncio.create_task(claim(client, h, ["embed_text"], wait=5))
+    await asyncio.sleep(0.5)
+    app.state.offers[worker["id"]]["embed_text"] -= 59  # about to expire
+    await asyncio.sleep(2.5)  # the waiting claim looks again every two seconds
+    await claim(client, h, ["detect_faces"])
+    assert "embed_text" in (await offered(engine))["pc"]
+    task.cancel()

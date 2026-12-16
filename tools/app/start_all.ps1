@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
   Starts everything that is not running yet: the database and server, the AI worker (in its own
-  minimised window) and the desktop app. Safe to run again: what already runs is left alone.
+  minimised window) and the desktop app. Safe to run again: what already runs is left alone, except
+  a server started before its program files last changed, which is restarted.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\app\start_all.ps1
@@ -17,17 +18,33 @@ function Test-WorkerRunning {
     return [bool](Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match '-m\s+backend\.ai\.worker(\s|$)' })
 }
+# True when a server file is newer than the running server, so an update has not been loaded yet.
+function Test-ServerOutdated {
+    $listen = Get-NetTCPConnection -State Listen -LocalPort $ApiPort -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $listen) { return $false }
+    $proc = Get-Process -Id $listen.OwningProcess -ErrorAction SilentlyContinue
+    if (-not $proc) { return $false }
+    $newest = Get-ChildItem (Join-Path $Repo 'backend\api'), (Join-Path $Repo 'backend\core'), (Join-Path $Repo 'backend\sync') -Recurse -File -Filter '*.py' |
+        Where-Object { $_.FullName -notmatch '\\tests\\' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    return ($newest -and $newest.LastWriteTime -gt $proc.StartTime)
+}
 function Test-AppOpen { return [bool](Get-Process -Name 'mediamanager-desktop' -ErrorAction SilentlyContinue) }
 
 if ($Check) {
     Write-Step 'Status'
-    Write-Host ('    Server:      ' + $(if (Test-ApiHealth $ApiPort) { "running on port $ApiPort" } else { 'stopped' }))
+    Write-Host ('    Server:      ' + $(if (-not (Test-ApiHealth $ApiPort)) { 'stopped' } elseif (Test-ServerOutdated) { "running on port $ApiPort, but older than the program files" } else { "running on port $ApiPort" }))
     Write-Host ('    AI worker:   ' + $(if (Test-WorkerRunning) { 'running' } else { 'stopped' }))
     Write-Host ('    Desktop app: ' + $(if (Test-AppOpen) { 'open' } else { 'closed' }))
     exit 0
 }
 
 # Server: launch.ps1 checks Docker, the database and the schema, and leaves a running server alone.
+if ((Test-ApiHealth $ApiPort) -and (Test-ServerOutdated)) {
+    Write-Step 'The server is older than the program files; restarting it'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'stop.ps1')
+    for ($i = 0; $i -lt 20 -and (Test-PortInUse $ApiPort); $i++) { Start-Sleep -Seconds 1 }
+    if (Test-PortInUse $ApiPort) { Write-Warn 'The old server could not be stopped; close it by hand and run this again.' }
+}
 if (Test-ApiHealth $ApiPort) {
     Write-Ok "Server already running on port $ApiPort"
 } else {

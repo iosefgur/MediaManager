@@ -200,18 +200,54 @@ async def _job_input(conn: AsyncConnection, row, face_model: int | None) -> dict
     return {"job_type": job_type, "asset_id": row["asset_id"]}
 
 
+_OFFER_SECONDS = 60  # a type offered in the last minute still counts (search needs `embed_text`)
+
+
+async def _record_offer(
+    conn: AsyncConnection, offers: dict[int, dict[str, float]], worker_id: int, types: list[str]
+) -> list[str]:
+    """Every type this worker offered in the last `_OFFER_SECONDS`, over all its claim loops.
+
+    A worker runs several claim loops, each naming only its own types; `workers.job_types` must be
+    the union, or one loop would hide the types of another. The times are kept in the app's state
+    (one server process); after a restart a worker starts from what the database remembers.
+    """
+    now = time.monotonic()
+    mine = offers.get(worker_id)
+    if mine is None:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT job_types, extract(epoch FROM now() - last_seen_at) AS age"
+                    " FROM workers WHERE id = :id"
+                ),
+                {"id": worker_id},
+            )
+        ).first()
+        mine = offers[worker_id] = {}
+        if row is not None and row.age is not None and row.age < _OFFER_SECONDS:
+            mine.update({t: now - float(row.age) for t in row.job_types})
+    for t in types:
+        mine[t] = now
+    for t in [t for t, at in mine.items() if now - at >= _OFFER_SECONDS]:
+        del mine[t]
+    return sorted(mine)
+
+
 @router.post("/worker/jobs/claim", operation_id="claimJobs", **role("worker"))
 async def claim_jobs_route(
     body: ClaimBody, request: Request, worker: Worker, engine: Engine
 ) -> dict:
     types = list(dict.fromkeys(body.job_types))
+    offers = request.app.state.offers
     async with engine.begin() as conn:
+        offered = await _record_offer(conn, offers, worker.id, types)
         await conn.execute(
             text(
                 "UPDATE workers SET last_seen_at = now(), job_types = CAST(:t AS text[])"
                 " WHERE id = :id"
             ),
-            {"t": types, "id": worker.id},
+            {"t": offered, "id": worker.id},
         )
     wanted = {
         kind: getattr(body.models, kind)
@@ -252,6 +288,8 @@ async def claim_jobs_route(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"jobs": []}
+        for t in types:  # a claim that is still waiting keeps offering its types
+            offers[worker.id][t] = time.monotonic()
         await wake.wait(min(remaining, _POLL_SECONDS))
 
 

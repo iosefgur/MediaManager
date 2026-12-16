@@ -76,6 +76,7 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
         app.state.engine = engine
         app.state.settings = settings
         app.state.status = StatusProvider(engine, settings)
+        app.state.offers = {}  # worker id -> job type -> when it was last offered (claimJobs)
         hub = app.state.hub = Hub(engine)
         stop = asyncio.Event()
         runner = JobRunner(settings, engine) if run_background else None
