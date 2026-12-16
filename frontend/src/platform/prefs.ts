@@ -1,5 +1,7 @@
 import { clampThumb } from '../lib/thumbSize';
 import { isFitMode, type FitMode } from '../lib/fit';
+import { normalizeSaved, resolveTheme, type Resolved, type SavedTheme } from '../lib/themes';
+import { THEME_VARS, type ThemeVars } from '../lib/themeGen';
 import { defaultSlideshow, normalizeSlideshow, type SlideshowPrefs } from '../lib/slideshow';
 
 export { defaultSlideshow, type SlideshowPrefs };
@@ -13,6 +15,10 @@ export interface Prefs {
   theme: 'auto' | 'light' | 'dark';
   /** True once the person has picked a theme; until then the default (dark) applies, whatever an older version stored. */
   themeSet: boolean;
+  /** A ready-made ("ready:...") or saved ("my:...") theme; it wins over `theme`, which stays as the fallback. */
+  themeId?: string;
+  /** Themes made in the themes window, this PC only: name, base colour, mode and strength; the colours are computed on load. */
+  customThemes: SavedTheme[];
   /** Row height (justified) or cell size (square), in px. */
   thumbSize: number;
   layout: 'justified' | 'square';
@@ -25,7 +31,7 @@ export interface Prefs {
   slideshow: SlideshowPrefs;
 }
 
-const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fit: 'window', fitUpscale: false, slideshow: defaultSlideshow };
+const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fit: 'window', fitUpscale: false, slideshow: defaultSlideshow };
 
 export function loadPrefs(): Prefs {
   try {
@@ -37,6 +43,8 @@ export function loadPrefs(): Prefs {
       ...parsed,
       theme: themeSet ? parsed.theme! : defaults.theme,
       themeSet,
+      customThemes: normalizeSaved(parsed.customThemes),
+      themeId: typeof parsed.themeId === 'string' && parsed.themeId.length <= 64 ? parsed.themeId : undefined,
       layout: parsed.layout === 'square' ? 'square' : 'justified',
       sidebarOpen: parsed.sidebarOpen !== false,
       filmstrip: parsed.filmstrip === true,
@@ -59,7 +67,36 @@ export function savePrefs(patch: Partial<Prefs>): Prefs {
   return next;
 }
 
+function clearVars(root: HTMLElement): void {
+  for (const name of THEME_VARS) root.style.removeProperty(name);
+  root.style.removeProperty('color-scheme');
+}
+
 export function applyTheme(theme: Prefs['theme']): void {
   // Dark is the base look in the style sheet; "auto" follows the system through a media query.
-  document.documentElement.dataset['theme'] = theme;
+  const root = document.documentElement;
+  clearVars(root);
+  root.dataset['theme'] = theme;
+}
+
+/** Put generated colours on the page. `data-theme="custom"` matches no rule, so only these variables (and the base ones) apply. */
+export function applyVars(vars: ThemeVars, mode: 'dark' | 'light'): void {
+  const root = document.documentElement;
+  root.dataset['theme'] = 'custom';
+  for (const name of THEME_VARS) root.style.setProperty(name, vars[name]);
+  root.style.setProperty('color-scheme', mode);
+}
+
+export function applyResolved(r: Resolved): void {
+  if (r.kind === 'standard') applyTheme(r.theme);
+  else applyVars(r.vars, r.mode);
+}
+
+/** The saved choice, on the page. Anything unknown or broken falls back to the standard theme; this never throws. */
+export function applySavedTheme(prefs: Prefs = loadPrefs()): void {
+  try {
+    applyResolved(resolveTheme(prefs.theme, prefs.themeId, prefs.customThemes));
+  } catch {
+    applyTheme('dark');
+  }
 }

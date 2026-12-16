@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 
 import { t } from '../i18n/strings';
-import { applyTheme, loadPrefs, savePrefs, type Prefs } from '../platform/prefs';
+import { loadPrefs } from '../platform/prefs';
 import { useBrowse } from '../state/browse';
 import { showMenuAt, type MenuItem } from '../state/contextMenu';
 import { useGroupCounts } from '../state/faceGroups';
@@ -13,6 +13,7 @@ import { useUndo } from '../state/undo';
 import { Admin } from './Admin';
 import { ChangePassword } from './ChangePassword';
 import { StatusBar } from './StatusBar';
+import { themeMenu } from './themeMenu';
 
 /** Where the person is: search, duplicates, a set, a folder, or everything. */
 function Breadcrumb() {
@@ -104,11 +105,6 @@ export function Header() {
   }
 
   function viewMenu(): MenuItem[] {
-    const prefs = loadPrefs();
-    const setTheme = (theme: Prefs['theme']) => {
-      savePrefs({ theme });
-      applyTheme(theme);
-    };
     const ui = useUi.getState();
     return [
       { id: 'view-sidebar', label: t('showSidebar'), hint: 'Ctrl+B', checked: ui.sidebarOpen, onSelect: ui.toggleSidebar },
@@ -120,11 +116,7 @@ export function Header() {
       {
         id: 'view-theme',
         label: t('theme'),
-        submenu: [
-          { id: 'theme-dark', label: t('themeDark'), checked: prefs.theme === 'dark', onSelect: () => setTheme('dark') },
-          { id: 'theme-light', label: t('themeLight'), checked: prefs.theme === 'light', onSelect: () => setTheme('light') },
-          { id: 'theme-auto', label: t('themeAuto'), checked: prefs.theme === 'auto', onSelect: () => setTheme('auto') },
-        ],
+        submenu: themeMenu(loadPrefs(), () => ui.setThemes(true)),
       },
       { id: 'view-fullscreen', label: t('fullscreen'), hint: 'F11', checked: ui.fullscreen, onSelect: () => void ui.toggleFullscreen() },
       { id: 'view-sep3', separator: true },

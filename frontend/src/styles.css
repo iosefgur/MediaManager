@@ -8,10 +8,12 @@
   --text: #e8e8ea;
   --muted: #a6a6ab;
   --border: #2c2c2f;
+  --control-border: var(--border);
   --accent: #6aa5ff;
   --accent-text: #08111f;
   --focus: #8ab9ff;
   --danger: #ff8f86;
+  --on-danger: #ffffff;
   --warn-bg: #3a2e0c;
   --warn-text: #ffd98a;
   --ok: #6fdc9b;
@@ -88,6 +90,14 @@
 @media (prefers-color-scheme: light) {
   :root[data-theme='auto'] { --sb-thumb: #3f3f47; --sb-track: #e2e2e6; --sb-line: #9a9aa2; }
 }
+/* The viewer, the slideshow and the screensaver keep the dark palette and black in every theme. */
+.viewer, .slideshow, .clock-screen {
+  --bg: #0f0f10; --panel: #171718; --panel-2: #212123; --text: #e8e8ea; --muted: #a6a6ab; --border: #2c2c2f; --control-border: #2c2c2f;
+  --accent: #6aa5ff; --accent-text: #08111f; --focus: #8ab9ff; --danger: #ff8f86; --on-danger: #ffffff; --warn-bg: #3a2e0c; --warn-text: #ffd98a;
+  --ok: #6fdc9b; --sel: #25324b; --event: #c4a5ff; --rule: #5eead4; --scrim: rgba(0, 0, 0, 0.55);
+  --sb-thumb: #c4c4cc; --sb-hover: #6aa5ff; --sb-track: #26262a; --sb-line: #4a4a52;
+  color-scheme: dark;
+}
 /* The viewer is dark in every theme. */
 .info-drawer, .filmstrip { --sb-thumb: #c4c4cc; --sb-hover: #6aa5ff; --sb-track: #26262a; --sb-line: #4a4a52; }
 @media not (forced-colors: active) {
@@ -115,7 +125,7 @@ code { font-family: Consolas, monospace; font-size: 0.92em; }
 .skip:focus { inset-block-start: 8px; }
 
 button, input, select, textarea {
-  font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border);
+  font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--control-border);
   border-radius: var(--radius); padding: 5px 10px; min-block-size: 30px;
 }
 button { cursor: pointer; }
@@ -179,7 +189,7 @@ main:focus { outline: none; }
 
 /* The library's own toolbar: one row that wraps instead of overlapping. */
 .lib-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px; min-block-size: 52px; background: var(--panel); border-block-end: 1px solid var(--border); position: relative; z-index: 31; }
-.tb-btn { display: inline-flex; align-items: center; gap: 6px; min-block-size: 30px; padding: 0 12px; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); font-size: 0.92em; white-space: nowrap; }
+.tb-btn { display: inline-flex; align-items: center; gap: 6px; min-block-size: 30px; padding: 0 12px; background: var(--panel-2); border: 1px solid var(--control-border); border-radius: var(--radius); color: var(--text); font-size: 0.92em; white-space: nowrap; }
 .tb-btn:hover:not(:disabled) { background: var(--sel); }
 .tb-btn[aria-expanded='true'] { background: var(--sel); border-color: var(--accent); }
 .tb-badge { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 20px; block-size: 20px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--accent-text); font-size: 0.85em; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
@@ -294,6 +304,13 @@ main:focus { outline: none; }
 .viewer.idle .viewer-chrome { opacity: 0; }
 .viewer.idle .viewer-chrome:focus-within { opacity: 1; }
 .viewer-bar { position: absolute; white-space: nowrap; inset-block-start: 10px; inset-inline: 0; margin-inline: auto; inline-size: max-content; max-inline-size: calc(100% - 24px); display: flex; align-items: center; gap: 4px; padding: 5px 8px; flex-wrap: wrap; justify-content: center; background: rgba(12, 12, 14, 0.62); backdrop-filter: blur(8px); border-radius: 12px; }
+.viewer-chrome[data-info] .viewer-bar { inset-inline-end: min(340px, 90%); max-inline-size: calc(100% - min(340px, 90%) - 12px); }
+/* Narrow windows: the info drawer is a bottom sheet above the filmstrip; the bar keeps the full width and the photo fits in what is left. */
+@media (max-width: 760px) {
+  .viewer:has(.info-drawer) .viewer-stage { inset-block-end: calc(var(--film-h, 0px) + 40%) !important; }
+  .viewer .info-drawer { inset-block-start: auto; inset-inline: 0; inline-size: auto; block-size: 40%; border-inline-start: 0; border-block-start: 1px solid #333338; }
+  .viewer .viewer-chrome[data-info] .viewer-bar { inset-inline-end: 0; max-inline-size: calc(100% - 24px); }
+}
 .rating { display: flex; }
 .viewer-bar .ico { padding-inline: 8px; min-inline-size: 32px; }
 .star { border: 0 !important; background: none !important; color: #8e8e96 !important; font-size: 1.3em; padding: 0 3px; }
@@ -334,6 +351,22 @@ main:focus { outline: none; }
 .info button.link { color: #9db9ff; }
 .info .picker-list { background: #222226; border-color: #3d3d44; }
 
+/* Themes window */
+.theme-list { display: grid; gap: 4px; }
+.theme-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 4px 6px; border-radius: var(--radius); }
+.theme-row:hover { background: var(--panel-2); }
+.theme-name { flex: 1 1 8em; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.theme-rename { flex: 1; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.theme-swatch { display: inline-flex; flex: none; border: 1px solid var(--control-border); border-radius: 4px; overflow: hidden; }
+.theme-swatch i { display: block; inline-size: 14px; block-size: 20px; }
+.theme-hex { inline-size: 7.5em; font-family: Consolas, monospace; }
+.theme-color input[type='color'] { padding: 1px 2px; inline-size: 44px; }
+.theme-opts { border: 1px solid var(--border); border-radius: var(--radius); margin: 0; display: grid; gap: 2px; }
+.theme-sample { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; display: grid; gap: 6px; background: var(--bg); }
+.theme-sample-sel { background: var(--sel); padding: 3px 10px; border-radius: var(--radius); box-shadow: inset 3px 0 0 var(--accent); font-weight: 700; }
+.theme-sample-scroll { block-size: 54px; inline-size: 100%; max-inline-size: 320px; overflow: scroll; border: 1px solid var(--border); }
+.theme-sample-scroll > div { block-size: 200px; inline-size: 600px; }
+
 /* Dialogs and toasts */
 .backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); display: grid; place-items: center; z-index: 80; padding: 16px; }
 .dialog { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; inline-size: min(440px, 100%); max-block-size: 90vh; overflow: auto; }
@@ -341,8 +374,12 @@ main:focus { outline: none; }
 .dialog-head { display: flex; justify-content: space-between; align-items: center; }
 .scans li { padding-block: 6px; border-block-end: 1px solid var(--border); }
 .toasts { position: fixed; inset-block-end: 40px; inset-inline-end: 16px; display: grid; gap: 6px; z-index: 120; max-inline-size: 420px; }
+body:has(.backdrop) .toasts { inset-block-end: auto; inset-block-start: 16px; max-block-size: 72px; overflow-y: auto; overscroll-behavior: contain; }
+/* While a toast is shown over a dialog, the dialog keeps clear of it. */
+body:has(.backdrop):has(.toasts .toast) .backdrop { padding-block-start: 96px; }
+body:has(.backdrop):has(.toasts .toast) .dialog { max-block-size: calc(100vh - 112px); }
 .toast { display: flex; align-items: center; gap: 8px; background: var(--text); color: var(--bg); padding: 8px 12px; border-radius: var(--radius); }
-.toast.error { background: var(--danger); color: #fff; }
+.toast.error { background: var(--danger); color: var(--on-danger); }
 .toast button { color: inherit; }
 
 /* Background status: a small indicator in the top bar. */
@@ -437,6 +474,9 @@ body.saver, body.saver #root { background: #000; cursor: none; }
 .ctx-layer { position: fixed; inset: 0; z-index: 200; pointer-events: none; }
 .ctx-menu { position: fixed; pointer-events: auto; list-style: none; margin: 0; padding: 4px; min-inline-size: 200px; max-inline-size: 360px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55); }
 .ctx-menu.sub { z-index: 1; }
+.ctx-menu.scroll { max-block-size: calc(100vh - 16px); overflow-y: auto; }
+.ctx-swatch { display: inline-flex; flex: none; border: 1px solid var(--control-border); border-radius: 3px; overflow: hidden; }
+.ctx-swatch i { display: block; inline-size: 9px; block-size: 14px; }
 .ctx-li { position: relative; }
 .ctx-item { display: flex; align-items: center; gap: 8px; inline-size: 100%; text-align: start; border: 0; background: none; padding: 6px 10px; border-radius: 4px; min-block-size: 0; }
 .ctx-item:hover:not([aria-disabled]), .ctx-item:focus-visible { background: var(--sel); outline: 2px solid var(--focus); outline-offset: -2px; }

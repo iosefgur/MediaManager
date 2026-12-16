@@ -10,6 +10,8 @@ export interface MenuItem {
   /** Shows a check mark (and is announced as checked). */
   checked?: boolean;
   danger?: boolean;
+  /** Small colour squares before the label (a theme's colours); decoration only, the label says what it is. */
+  swatch?: readonly string[];
   separator?: boolean;
   onSelect?: () => void;
   submenu?: MenuItem[];

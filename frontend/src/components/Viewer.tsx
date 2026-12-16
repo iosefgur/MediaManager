@@ -553,7 +553,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       onFocus={wake}
       onContextMenu={(e) => showMenu(e, viewerMenu())}
     >
-      <main className="viewer-stage" data-testid="viewer-stage-area" style={{ insetBlockStart: barH, insetBlockEnd: filmH }}>
+      <main className="viewer-stage" data-testid="viewer-stage-area" style={{ insetBlockStart: barH, insetBlockEnd: filmH, '--film-h': `${filmH}px` } as React.CSSProperties}>
         {src ? (
           <ZoomImage
             key={id}
@@ -569,6 +569,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       </main>
       <div
         className="viewer-chrome"
+        data-info={showInfo && detail && detail.id === id ? '' : undefined}
         onMouseEnter={() => {
           hovering.current = true;
           wake();
@@ -661,7 +662,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
         {filmstrip && <Filmstrip items={items} index={index} onGo={go} />}
       </div>
       {showInfo && detail && detail.id === id && (
-        <div className="info-drawer" data-testid="info-drawer">
+        <div className="info-drawer" data-testid="info-drawer" style={{ insetBlockEnd: filmH }}>
           <button type="button" className="icon-btn drawer-close" aria-label={t('close')} onClick={() => setShowInfo(false)}>
             ×
           </button>

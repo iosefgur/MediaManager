@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +10,7 @@ vi.mock('../data/images', () => ({
 }));
 vi.mock('../data/decode', () => ({ ensureDecoded: () => Promise.resolve(), forgetDecoded: () => undefined }));
 
+import { fetchImage } from '../data/images';
 import { Slideshow, SlidePlayer } from '../components/Slideshow';
 import { defaultSlideshow, isSpeed, isTransition, normalizeSlideshow, pickRandom, RANDOM_POOL, SPEED_MS, TRANSITIONS, type SlideshowPrefs } from '../lib/slideshow';
 import { loadPrefs, savePrefs } from '../platform/prefs';
@@ -87,6 +89,21 @@ describe('slideshow options', () => {
 });
 
 describe('slideshow player', () => {
+  it('survives StrictMode remounting: fetches run on a live signal and the show does not end', async () => {
+    vi.mocked(fetchImage).mockClear();
+    render(
+      <StrictMode>
+        <SlidePlayer items={items} settings={settings()} controls />
+      </StrictMode>,
+    );
+    await settle();
+    const calls = vi.mocked(fetchImage).mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls[calls.length - 1]![3]?.aborted).toBe(false);
+    expect(frames()).toHaveLength(1);
+    expect(screen.queryByText('End of the slideshow')).toBeNull();
+  });
+
   it('keeps the old photo on its way out, then removes it after the chosen duration', async () => {
     render(<SlidePlayer items={items} settings={settings({ transition: 'slide', speed: 'slow' })} controls />);
     await settle();

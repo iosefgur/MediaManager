@@ -9,6 +9,7 @@ import { ContextMenu } from './components/ContextMenu';
 import { EditBanner } from './components/EditBanner';
 import { Settings } from './components/Settings';
 import { ShortcutsDialog } from './components/ShortcutsDialog';
+import { ThemesDialog } from './components/ThemesDialog';
 import { Toasts } from './components/Toasts';
 import { startEvents, stopEvents } from './state/events';
 import { startNavHistory } from './state/nav';
@@ -149,6 +150,7 @@ export function App() {
       <EditBanner />
       <Settings />
       <ShortcutsDialog />
+      <ThemesDialog />
       <ContextMenu />
       <FullscreenExit />
       <Toasts />

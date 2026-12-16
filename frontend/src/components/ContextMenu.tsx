@@ -6,7 +6,7 @@ import { closeMenu, useContextMenu, type MenuItem } from '../state/contextMenu';
 const usable = (i: MenuItem) => !i.separator && !i.disabled;
 
 /** One level of a menu. Submenus open to the side and use the same component. */
-function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]; x: number; y: number; depth: number; onDone: () => void; parentRef?: HTMLElement | null }) {
+function MenuList({ items, x, y, depth, onDone, onBack, parentRef }: { items: MenuItem[]; x: number; y: number; depth: number; onDone: () => void; onBack?: () => void; parentRef?: HTMLElement | null }) {
   const ref = useRef<HTMLUListElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
   const [openSub, setOpenSub] = useState<string | null>(null);
@@ -24,8 +24,9 @@ function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]
     setPos({ left: Math.max(4, left), top: Math.max(4, top) });
   }, [x, y, parentRef]);
 
+  // Focus follows the active item. While a submenu is open it holds the focus, so this waits until it closes.
   useEffect(() => {
-    if (active >= 0) ref.current?.querySelectorAll<HTMLElement>(':scope > li > [role^="menuitem"]')[active]?.focus();
+    if (active >= 0 && !openSub) ref.current?.querySelector<HTMLElement>(`:scope > li > [data-index="${active}"]`)?.focus();
   }, [active, openSub]);
 
   function step(from: number, d: 1 | -1): number {
@@ -46,7 +47,7 @@ function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]
     else if (e.key === 'Home') setActive(items.findIndex(usable));
     else if (e.key === 'End') setActive(items.length - 1 - [...items].reverse().findIndex(usable));
     else if (e.key === into && item?.submenu && !item.disabled) setOpenSub(item.id);
-    else if (e.key === out && depth > 0) setOpenSub(null);
+    else if ((e.key === out || e.key === 'Escape') && depth > 0) onBack?.();
     else if ((e.key === 'Enter' || e.key === ' ') && item && !item.disabled) {
       if (item.submenu) setOpenSub(item.id);
       else {
@@ -64,7 +65,7 @@ function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]
 
   return (
     // A menu is a keyboard widget; the keys are handled here for all of its items.
-    <ul ref={ref} className={`ctx-menu${depth > 0 ? ' sub' : ''}`} role="menu" data-testid={depth === 0 ? 'ctx-menu' : 'ctx-submenu'} style={{ left: pos.left, top: pos.top }} onKeyDown={onKeyDown}>
+    <ul ref={ref} className={`ctx-menu${depth > 0 ? ' sub' : ''}${items.length > 9 && !items.some((i) => i.submenu) ? ' scroll' : ''}`} role="menu" data-testid={depth === 0 ? 'ctx-menu' : 'ctx-submenu'} style={{ left: pos.left, top: pos.top }} onKeyDown={onKeyDown}>
       {items.map((item, i) =>
         item.separator ? (
           <li key={item.id} role="separator" className="ctx-sep" />
@@ -78,6 +79,7 @@ function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]
               aria-expanded={item.submenu ? openSub === item.id : undefined}
               aria-disabled={item.disabled || undefined}
               tabIndex={i === active ? 0 : -1}
+              data-index={i}
               data-testid={`ctx-${item.id}`}
               className={`ctx-item${item.danger ? ' danger' : ''}`}
               onMouseEnter={() => {
@@ -97,12 +99,19 @@ function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]
               }}
             >
               <span className="ctx-check" aria-hidden="true">{item.checked ? '✓' : ''}</span>
+              {item.swatch && (
+                <span className="ctx-swatch" aria-hidden="true">
+                  {item.swatch.map((c, k) => (
+                    <i key={k} style={{ background: c }} />
+                  ))}
+                </span>
+              )}
               <span className="ctx-label" dir="auto">{item.label}</span>
               {item.hint && <span className="ctx-hint">{item.hint}</span>}
               {item.submenu && <span className="ctx-arrow" aria-hidden="true">›</span>}
             </button>
             {item.submenu && openSub === item.id && (
-              <SubMenu items={item.submenu} depth={depth + 1} onDone={onDone} />
+              <SubMenu items={item.submenu} depth={depth + 1} onDone={onDone} onBack={() => setOpenSub(null)} />
             )}
           </li>
         ),
@@ -111,7 +120,7 @@ function MenuList({ items, x, y, depth, onDone, parentRef }: { items: MenuItem[]
   );
 }
 
-function SubMenu({ items, depth, onDone }: { items: MenuItem[]; depth: number; onDone: () => void }) {
+function SubMenu({ items, depth, onDone, onBack }: { items: MenuItem[]; depth: number; onDone: () => void; onBack: () => void }) {
   const anchor = useRef<HTMLSpanElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
   useLayoutEffect(() => {
@@ -121,7 +130,7 @@ function SubMenu({ items, depth, onDone }: { items: MenuItem[]; depth: number; o
   return (
     <>
       <span ref={anchor} hidden />
-      {rect && <MenuList items={items} x={rect.right - 2} y={rect.top - 4} depth={depth} onDone={onDone} parentRef={anchor.current?.parentElement} />}
+      {rect && <MenuList items={items} x={rect.right - 2} y={rect.top - 4} depth={depth} onDone={onDone} onBack={onBack} parentRef={anchor.current?.parentElement} />}
     </>
   );
 }
@@ -138,7 +147,9 @@ export function ContextMenu() {
       if (!(e.target as HTMLElement | null)?.closest?.('.ctx-menu')) closeMenu();
     };
     const onKey = (e: KeyboardEvent) => {
+      // In a submenu, Esc goes back to the parent item (the submenu handles it); anywhere else it closes the menu.
       if (e.key === 'Escape') {
+        if ((document.activeElement as HTMLElement | null)?.closest?.('.ctx-menu.sub')) return;
         e.preventDefault();
         e.stopPropagation();
         closeMenu();

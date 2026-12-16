@@ -7,12 +7,14 @@ interface Props {
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  /** Esc does this instead of closing the dialog (for example, a dialog with two levels). */
+  onEscape?: () => void;
 }
 
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** A modal dialog that traps focus, closes on Esc and returns focus to where it came from. */
-export function Dialog({ title, onClose, children, wide }: Props) {
+export function Dialog({ title, onClose, children, wide, onEscape }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
 
@@ -26,7 +28,7 @@ export function Dialog({ title, onClose, children, wide }: Props) {
   function onKeyDown(e: React.KeyboardEvent) {
     if (e.key === 'Escape') {
       e.stopPropagation();
-      onClose();
+      (onEscape ?? onClose)();
     } else if (e.key === 'Tab' && ref.current) {
       const items = [...ref.current.querySelectorAll<HTMLElement>(FOCUSABLE)];
       if (items.length === 0) return;

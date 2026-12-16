@@ -15,6 +15,7 @@ interface UiState {
   fullscreen: boolean;
   filtersOpen: boolean;
   shortcutsOpen: boolean;
+  themesOpen: boolean;
   settings: SettingsTab | null;
   /** The sidebar tab that is shown. */
   sidebarTab: SidebarTab;
@@ -31,6 +32,7 @@ interface UiState {
   toggleFullscreen: () => Promise<void>;
   setFilters: (open: boolean) => void;
   setShortcuts: (open: boolean) => void;
+  setThemes: (open: boolean) => void;
   openSettings: (tab: SettingsTab | null) => void;
   setSidebarTab: (tab: SidebarTab) => void;
   requestFolderFocus: () => void;
@@ -47,6 +49,7 @@ export const useUi = create<UiState>((set, get) => ({
   fullscreen: false,
   filtersOpen: false,
   shortcutsOpen: false,
+  themesOpen: false,
   settings: null,
   sidebarTab: 'folders',
   folderFocusRequest: 0,
@@ -72,6 +75,7 @@ export const useUi = create<UiState>((set, get) => ({
   },
   setFilters: (filtersOpen) => set({ filtersOpen }),
   setShortcuts: (shortcutsOpen) => set({ shortcutsOpen }),
+  setThemes: (themesOpen) => set({ themesOpen }),
   openSettings: (settings) => set({ settings }),
   setSidebarTab: (sidebarTab) => set({ sidebarTab }),
   requestFolderFocus: () => set((s) => ({ folderFocusRequest: s.folderFocusRequest + 1 })),

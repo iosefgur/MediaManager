@@ -73,6 +73,22 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
   const lifetime = useRef(new AbortController());
   const fadeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
+  // First of the effects, so it also runs first when StrictMode mounts the component a second time: that mount needs a live controller of its own.
+  useEffect(() => {
+    if (lifetime.current.signal.aborted) {
+      lifetime.current = new AbortController();
+      inflight.current.clear();
+    }
+    const life = lifetime.current;
+    const map = urls.current;
+    return () => {
+      life.abort();
+      clearTimeout(fadeTimer.current);
+      for (const url of map.values()) URL.revokeObjectURL(url);
+      map.clear();
+    };
+  }, []);
+
   const itemAt = useCallback((p: number) => playable[order[p] ?? -1], [playable, order]);
 
   const load = useCallback(
@@ -190,17 +206,6 @@ export function SlidePlayer({ items, settings, controls, onExit, emptyText }: Pl
     const timer = setTimeout(() => move(1), settings.intervalSec * 1000);
     return () => clearTimeout(timer);
   }, [cur, paused, ended, playable.length, settings.intervalSec, move]);
-
-  useEffect(() => {
-    const life = lifetime.current;
-    const map = urls.current;
-    return () => {
-      life.abort();
-      clearTimeout(fadeTimer.current);
-      for (const url of map.values()) URL.revokeObjectURL(url);
-      map.clear();
-    };
-  }, []);
 
   // Interactive keys. Captured first so the screen behind the slideshow does not hear them.
   useEffect(() => {

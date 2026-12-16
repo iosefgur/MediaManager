@@ -1,13 +1,13 @@
 import { StrictMode, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 
-import { applyTheme, loadPrefs } from './platform/prefs';
+import { applySavedTheme } from './platform/prefs';
 import { launchMode } from './platform/screensaver';
 import { installZoomGuards } from './platform/zoomGuard';
 import './styles.css';
 
 installZoomGuards();
-applyTheme(loadPrefs().theme);
+applySavedTheme();
 
 /** The same program is the app and, with the arguments Windows gives a screensaver, the screensaver. */
 async function start() {
