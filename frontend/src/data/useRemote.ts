@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { isAbort } from '../api/errors';
+import { useAutoRetry } from './autoRetry';
 
 /** Fetch something when `deps` change; cancels the old request. */
 export function useRemote<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[]) {
@@ -30,5 +31,6 @@ export function useRemote<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps:
   }, [...deps, n]);
 
   const reload = useCallback(() => setN((x) => x + 1), []);
+  useAutoRetry(error, loading, reload);
   return { data, error, loading, reload };
 }

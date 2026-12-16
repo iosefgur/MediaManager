@@ -130,15 +130,17 @@ async def test_meaning_uses_cached_query_and_ranks(client, users, engine):
     await query_vec(engine, em, "sunset beach", unit(768, (0, 1.0)))
     r = await search(client, users, "Sunset Beach")  # the same key
     assert r["semantic_status"] == "used"
-    assert [i["asset"]["id"] for i in r["items"]][:3] == [near, mid, far]
+    assert [i["asset"]["id"] for i in r["items"]] == [near, mid]  # far (similarity 0) is under the cut-off
     assert all(i["matched"] == ["meaning"] for i in r["items"]) and hidden not in by_id(r)
+    assert (r["total"], r["total_is_minimum"], r["weak_count"]) == (2, False, 0)
     assert len((await search(client, users, "sunset beach", limit=2))["items"]) == 2
     # a text match on the same photo adds to its score and lists both
     async with engine.begin() as conn:
         t = (await conn.execute(text("INSERT INTO tags (name) VALUES ('srch sunset beach') RETURNING id"))).scalar_one()
         await conn.execute(text("INSERT INTO asset_tags (asset_id, tag_id, source, status) VALUES (:a, :t, 'rule', 'auto')"), {"a": far, "t": t})
     r = await search(client, users, "sunset beach")
-    assert r["items"][0]["asset"]["id"] == far and r["items"][0]["matched"] == ["meaning", "tag"]
+    # found by text, so never cut; its similarity (0) adds nothing, and it is not marked as meaning
+    assert r["items"][0]["asset"]["id"] == far and r["items"][0]["matched"] == ["tag"]
     async with engine.connect() as conn:
         assert (await conn.execute(text("SELECT count(*) FROM query_embeddings"))).scalar_one() == 1
 

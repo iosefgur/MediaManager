@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { ApiError, isAbort } from '../api/errors';
+import { useAutoRetry } from './autoRetry';
 import type { AssetStart, AssetSummary } from '../api/types';
 
 export type PageStart = AssetStart;
@@ -242,6 +243,7 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
   );
 
   const reload = useCallback(() => setManual((n) => n + 1), []);
+  useAutoRetry(error, loading, reload);
 
   return {
     items: win.items,

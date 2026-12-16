@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { t } from '../i18n/strings';
 import { loadPrefs } from '../platform/prefs';
@@ -12,6 +12,7 @@ import { useUi } from '../state/ui';
 import { useUndo } from '../state/undo';
 import { Admin } from './Admin';
 import { ChangePassword } from './ChangePassword';
+import { SearchBox } from './SearchBox';
 import { StatusBar } from './StatusBar';
 import { themeMenu } from './themeMenu';
 
@@ -67,12 +68,7 @@ function Breadcrumb() {
 export function Header() {
   const user = useSession((s) => s.user);
   const signOut = useSession((s) => s.signOut);
-  const setSearch = useBrowse((s) => s.setSearch);
-  const active = useBrowse((s) => s.search);
-  const [text, setText] = useState(active);
   const searchBox = useRef<HTMLInputElement>(null);
-  // The text box follows the search when the history goes back to another one.
-  useEffect(() => setText(active), [active]);
   const canBack = useNav((s) => s.canBack);
   const canForward = useNav((s) => s.canForward);
   const undoEnabled = useUndo((s) => s.enabled);
@@ -98,11 +94,6 @@ export function Header() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-
-  function submit(e: FormEvent) {
-    e.preventDefault();
-    setSearch(text.trim());
-  }
 
   function viewMenu(): MenuItem[] {
     const ui = useUi.getState();
@@ -169,21 +160,7 @@ export function Header() {
         )}
       </div>
       <Breadcrumb />
-      <form role="search" className="search" onSubmit={submit}>
-        <input
-          ref={searchBox}
-          type="search"
-          aria-label={t('search')}
-          placeholder={t('searchPlaceholder')}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          dir="auto"
-          maxLength={300}
-        />
-        <button type="submit" className="bar-btn" aria-label={t('search')} title={t('search')}>
-          ⌕
-        </button>
-      </form>
+      <SearchBox inputRef={searchBox} />
       <span className="spacer" />
       <StatusBar />
       <button

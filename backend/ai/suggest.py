@@ -335,3 +335,15 @@ async def suggest_people(ctx: JobContext) -> None:
         else:
             out = await suggest_for_person(conn, person_id)
         await publish_outcome(conn, out, asset_job=ctx.asset_id is not None)
+
+
+async def suggest_groups(ctx: JobContext) -> None:
+    """`suggest_groups` (`library`): compare every group with the confirmed faces (migration 0014)."""
+    async with ctx.finish() as conn:
+        changed = (
+            await conn.execute(
+                text("SELECT suggest_face_clusters(CAST(:p AS real))"), {"p": match_min()}
+            )
+        ).scalar_one()
+        if changed > 0:
+            await publish(conn, "face_cluster_suggestions.changed", {"changed_count": changed})

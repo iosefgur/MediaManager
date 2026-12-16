@@ -33,7 +33,7 @@ WEBSOCKET_ROLES = {"/events": "member"}  # checked in the socket itself, see doc
 
 JobType = Literal[
     "move_files", "undo_file_batch", "extract_metadata", "make_previews", "derive_tags", "write_xmp",
-    "suggest_people", "suggest_places", "scan_library", "embed_text", "answer_question",
+    "suggest_people", "suggest_groups", "suggest_places", "scan_library", "embed_text", "answer_question",
     "detect_faces", "embed_image", "cluster_faces", "describe_image",
 ]
 JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]

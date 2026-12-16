@@ -31,6 +31,9 @@ class AssetFilter(BaseModel):
     set_id: Id | None = None
     tag_ids: Annotated[list[Id], Field(max_length=20)] | None = None
     person_ids: Annotated[list[Id], Field(max_length=20)] | None = None
+    person_any: Annotated[
+        list[Annotated[list[Id], Field(min_length=1, max_length=100)]], Field(max_length=20)
+    ] | None = None
     include_suggested_people: bool = False
     face_cluster_id: Id | None = None
     place_id: Id | None = None
@@ -228,10 +231,14 @@ async def build_where(
             " AND t.tag_id = ANY(CAST(:tag_ids AS bigint[])) AND t.status <> 'rejected') = :tag_n"
         )
         p["tag_ids"], p["tag_n"] = ids, len(ids)
-    if f.person_ids:
+    if f.person_ids or f.person_any:
         statuses = ["confirmed", "suggested"] if f.include_suggested_people else ["confirmed"]
         p["person_status"] = statuses
-        for n, group in enumerate(await _people_groups(conn, f.person_ids)):
+        every = list(dict.fromkeys([*(f.person_ids or []), *(i for e in f.person_any or [] for i in e)]))
+        groups = dict(zip(dict.fromkeys(every), await _people_groups(conn, every), strict=True))
+        singles = [groups[i] for i in dict.fromkeys(f.person_ids or [])]
+        entries = [sorted({m for i in entry for m in groups[i]}) for entry in f.person_any or []]
+        for n, group in enumerate(singles + entries):
             where.append(
                 f"EXISTS (SELECT 1 FROM faces fc WHERE fc.asset_id = a.id"
                 f" AND fc.person_id = ANY(CAST(:pg{n} AS bigint[]))"

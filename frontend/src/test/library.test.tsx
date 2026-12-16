@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Body = { filter: { person_ids?: number[]; favourite?: boolean }; sort: string; cursor?: string; start?: Record<string, unknown>; limit: number };
@@ -10,6 +11,7 @@ vi.mock('../data/previews', () => ({ loadViewerImage: vi.fn(() => new Promise(()
 
 import type { AssetSummary } from '../api/types';
 import { Library } from '../components/Library';
+import { plain } from '../lib/peopleText';
 import { DEFAULT_FILTER } from '../lib/filter';
 import { useBrowse } from '../state/browse';
 import { useContextMenu } from '../state/contextMenu';
@@ -171,13 +173,16 @@ describe('the same menu in every view', () => {
     expect(menu().map((i) => i.id)).toEqual(expect.arrayContaining(['g-top', 'g-end', 'g-allphotos']));
   });
 
-  it('keeps sort in search and similar results but disables it with the reason', async () => {
+  it('offers newest, oldest and best match in search results', async () => {
     post.mockImplementation((path: string, opts: { body: Body }) => (path === '/search' ? ok({ items: [{ asset: item(1) }], semantic_status: 'used' }) : server(path, opts)));
     act(() => useBrowse.getState().setSearch('beach'));
     render(<Library />);
     await waitFor(() => expect(screen.getByTestId('library-count')).toHaveTextContent('1 photo'));
     fireEvent.contextMenu(screen.getByTestId('grid'));
-    expect(menu().find((i) => i.id === 'g-sort')).toMatchObject({ disabled: true, hint: expect.stringMatching(/ranked/) });
+    const sort = menu().find((i) => i.id === 'g-sort')!;
+    expect(sort.disabled).toBeFalsy();
+    expect(sort.submenu!.map((i) => i.label)).toEqual(['Newest first', 'Oldest first', 'Best match']);
+    expect(sort.submenu![0]!.checked).toBe(true);
     expect(menu().map((i) => i.id)).toEqual(expect.arrayContaining(['g-top', 'g-end', 'g-allphotos', 'g-justified']));
   });
 });
@@ -248,5 +253,68 @@ describe('a face leads to its photo', () => {
     act(() => useReveal.getState().reveal(12, { all: true }));
     await waitFor(() => expect(selected()).toEqual([12]));
     expect(useBrowse.getState().search).toBe('');
+  });
+});
+
+describe('searches shown like a folder', () => {
+  const named = (text: string, id: number, name: string) => ({ text, persons: [{ id, name }], person_count: 1 });
+  const searchBodies: Record<string, unknown>[] = [];
+  function answer(extra: Record<string, unknown>) {
+    searchBodies.length = 0;
+    post.mockImplementation((path: string, opts: { body: Body & Record<string, unknown> }) => {
+      if (path !== '/search') return server(path, opts);
+      searchBodies.push(opts.body);
+      return ok({ items: [], total: 0, total_is_minimum: false, weak_count: 0, semantic_status: 'used', people: [], other_words: opts.body['query'], ...extra });
+    });
+  }
+
+  it('lists names only through the normal list with person_any, and counts from the timeline', async () => {
+    answer({ semantic_status: 'not_needed', people: [named('dana', 5, 'Dana'), named('omer', 6, 'Omer')], other_words: '' });
+    act(() => useBrowse.getState().setSearch('Dana and Omer'));
+    render(<Library />);
+    await waitFor(() => expect(queries.length).toBeGreaterThan(0));
+    expect(searchBodies).toHaveLength(1);
+    expect(searchBodies[0]).toMatchObject({ limit: 1 });
+    expect((queries[0]!.filter as Record<string, unknown>)['person_any']).toEqual([[5], [6]]);
+    expect(queries[0]!.limit).toBe(200);
+    await waitFor(() => expect(plain(screen.getByTestId('search-read').textContent ?? '')).toContain('Photos showing Dana and Omer: 1,000 photos'));
+  });
+
+  it('shows loading, not an empty list, while the names are read', async () => {
+    post.mockImplementation((path: string, opts: { body: Body }) => (path === '/search' ? new Promise(() => undefined) : server(path, opts)));
+    act(() => useBrowse.getState().setSearch('Dana'));
+    render(<Library />);
+    await waitFor(() => expect(screen.getByTestId('grid')).toBeInTheDocument());
+    expect(screen.queryByText('No photos match.')).toBeNull();
+    expect(queries).toHaveLength(0);
+  });
+
+  it('asks for 500 newest first for other searches and counts from the total', async () => {
+    answer({ items: [{ asset: item(1), matched: ['tag'] }], total: 1200, total_is_minimum: true, weak_count: 4, people: [named('omer', 6, 'Omer')], other_words: 'snow' });
+    act(() => useBrowse.getState().setSearch('Omer snow'));
+    render(<Library />);
+    await waitFor(() => expect(searchBodies.length).toBe(2));
+    expect(searchBodies[1]).toMatchObject({ limit: 500, sort: 'taken_desc' });
+    expect(searchBodies[1]!['include_weak']).toBeUndefined();
+    await waitFor(() => expect(screen.getByTestId('library-count')).toHaveTextContent('Best 1 of 1,200+'));
+    expect(queries).toHaveLength(0);
+    expect(screen.queryByTestId('search-weak')).toBeNull();
+  });
+
+  it('offers weaker matches only while the strong ones fit, and a way back', async () => {
+    answer({ items: [{ asset: item(1), matched: ['tag'] }], total: 3, weak_count: 4 });
+    act(() => useBrowse.getState().setSearch('beach'));
+    render(<Library />);
+    await userEvent.click(await screen.findByTestId('search-weak'));
+    await waitFor(() => expect(searchBodies.at(-1)).toMatchObject({ include_weak: true }));
+    expect(await screen.findByTestId('search-weak-off')).toBeInTheDocument();
+  });
+
+  it('says nothing is strong and offers the weaker matches', async () => {
+    answer({ total: 0, weak_count: 7 });
+    act(() => useBrowse.getState().setSearch('beach'));
+    render(<Library />);
+    expect(await screen.findByTestId('search-no-strong')).toBeInTheDocument();
+    expect(screen.getByTestId('search-weak')).toHaveTextContent('Show 7 weaker matches');
   });
 });

@@ -35,7 +35,7 @@ from backend.api.common import (
 from backend.api.errors import ApiError
 from backend.api.guard import Config, Engine, User, new_router, role
 from backend.core.events import publish, publish_asset_changes
-from backend.core.jobs import enqueue
+from backend.core.jobs import enqueue, queue_group_suggestions
 
 router = new_router()
 
@@ -296,6 +296,7 @@ async def merge_person(id: PathId, body: MergeBody, user: User, engine: Engine) 
             conn, "suggest_people", f"person:{body.into_person_id}",
             payload={"person_id": body.into_person_id}, created_by=user.id,
         )
+        await queue_group_suggestions(conn, user.id)
         await audit(conn, user.id, "person.merge", "person", id, {"into": body.into_person_id})
         await _announce_person(conn, id, body.into_person_id)
         await _announce_person(conn, body.into_person_id)
@@ -341,14 +342,16 @@ async def list_faces(
     cluster_id: Annotated[Id | None, Query()] = None,
     asset_id: Annotated[Id | None, Query()] = None,
     status: PersonStatus | None = None,
+    undecided: bool = False,
     ungrouped: bool = False,
     cursor: PageCursor = None,
     limit: PageLimit = 100,
 ) -> dict:
-    if person_id is None and cluster_id is None and asset_id is None and status is None and not ungrouped:
+    if (person_id is None and cluster_id is None and asset_id is None and status is None
+            and not ungrouped and not undecided):
         raise ApiError(422, "validation_failed", "give at least one condition")
     by_score = status == "suggested"
-    fp = fingerprint("faces", person_id, cluster_id, asset_id, status, ungrouped)
+    fp = fingerprint("faces", person_id, cluster_id, asset_id, status, ungrouped, undecided)
     after = decode_cursor(cursor, fp, "text" if by_score else "none")
     where = [_FACE_VISIBLE]
     p: dict = {"lim": limit + 1}
@@ -363,6 +366,8 @@ async def list_faces(
             p[name] = value
     if ungrouped:
         where.append("f.cluster_id IS NULL")
+    if undecided:  # `none` and `suggested`: whoever carries a suggestion is still undecided
+        where.append("f.decided_by IS NULL")
     if after is not None:
         if by_score:
             where.append("(coalesce(f.match_score, -1), f.id) < (CAST(:ck AS real), :cid)")
@@ -571,7 +576,7 @@ async def _decide_one(conn: AsyncConnection, user_id: int, d: Decision, touched:
     return {"face_id": d.face_id, "result": "applied", "face": await _load_face(conn, d.face_id)}
 
 
-async def _follow_up(conn: AsyncConnection, user_id: int, touched: dict) -> None:
+async def _follow_up(conn: AsyncConnection, user_id: int, touched: dict, *, groups: bool = True) -> None:
     for person_id in sorted(touched["suggest_people"]):
         await enqueue(
             conn, "suggest_people", f"person:{person_id}", payload={"person_id": person_id},
@@ -582,6 +587,8 @@ async def _follow_up(conn: AsyncConnection, user_id: int, touched: dict) -> None
     for person_id in sorted(touched["people"]):
         await _announce_person(conn, person_id)
     await publish_asset_changes(conn, sorted(touched["assets"]), ["faces"])
+    if groups:  # the suggested names of the groups; one job, a few seconds after the first decision
+        await queue_group_suggestions(conn, user_id)
 
 
 def _touched() -> dict:
@@ -610,13 +617,17 @@ async def decide_faces(body: DecideFacesBody, user: User, engine: Engine) -> dic
 
 # ---------------------------------------------------------------- Groups
 
+# A group "has a suggestion" if its match face is still confirmed, as a person who was not merged
+# (the same condition in the list, in its order and in its cursor).
+_HAS_SUGGESTION = "(mf.id IS NOT NULL AND mp.id IS NOT NULL)"
 _GROUPS_SQL = f"""
-SELECT g.id, g.face_count, g.photo_count, ARRAY(
+SELECT g.id, g.face_count, g.photo_count, g.match_score, mp.id AS person_id, mp.name AS person_name,
+  {_HAS_SUGGESTION} AS has_suggestion, ARRAY(
     SELECT sf.id FROM faces sf JOIN assets sa ON sa.id = sf.asset_id
     WHERE sf.cluster_id = g.id AND sf.decided_by IS NULL AND {visible_asset('sa')}
     ORDER BY sf.detection_score DESC, sf.id LIMIT 9) AS sample_face_ids
 FROM (
-  SELECT c.id, count(*) AS face_count,
+  SELECT c.id, c.match_face_id, c.match_score, count(*) AS face_count,
     count(DISTINCT f.asset_id) FILTER (WHERE f.model_id = {_ACTIVE_FACE_MODEL} AND EXISTS (
       SELECT 1 FROM asset_files pf WHERE pf.asset_id = f.asset_id
       AND pf.status = 'present' AND NOT pf.in_originals)) AS photo_count
@@ -624,54 +635,118 @@ FROM (
     JOIN assets a ON a.id = f.asset_id
   WHERE c.model_id = {_ACTIVE_FACE_MODEL} AND {visible_asset('a')}
   GROUP BY c.id HAVING count(*) >= 2) g
+  LEFT JOIN faces mf ON mf.id = g.match_face_id AND mf.person_status = 'confirmed'
+    AND mf.model_id = {_ACTIVE_FACE_MODEL}
+  LEFT JOIN persons mp ON mp.id = mf.person_id AND mp.merged_into_id IS NULL
 """
+
+
+def _group_cursor_key(row) -> str:
+    """`s:<score>` while groups with a suggestion come, then `n:<face count>`."""
+    if row["has_suggestion"]:
+        return "s:" + repr(float(row["match_score"]))
+    return f"n:{row['face_count']}"
 
 
 @router.get("/face-clusters", operation_id="listFaceClusters", **role("member"))
 async def list_face_clusters(
     user: User, engine: Engine, cursor: PageCursor = None, limit: PageLimit = 100
 ) -> dict:
-    fp = fingerprint("face-clusters")
-    after = decode_cursor(cursor, fp, "int")
+    fp = fingerprint("face-clusters", 2)
+    after = decode_cursor(cursor, fp, "text")
     where, p = "", {"lim": limit + 1}
     if after is not None:
-        where = " WHERE (g.face_count < :ck OR (g.face_count = :ck AND g.id > :cid))"
-        p.update(ck=after[0] if after[0] is not None else 0, cid=after[1])
+        bad = ApiError(422, "invalid_cursor", "the cursor is not valid")
+        part, _, raw = str(after[0]).partition(":")
+        try:
+            key = float(raw) if part == "s" else int(raw)
+        except ValueError:
+            raise bad from None
+        if part == "s":  # the rest of the groups with a suggestion, then all groups without one
+            where = (
+                f" WHERE NOT {_HAS_SUGGESTION} OR g.match_score < CAST(:ck AS real)"
+                " OR (g.match_score = CAST(:ck AS real) AND g.id > :cid)"
+            )
+        elif part == "n":
+            where = (
+                f" WHERE NOT {_HAS_SUGGESTION} AND (g.face_count < :ck"
+                " OR (g.face_count = :ck AND g.id > :cid))"
+            )
+        else:
+            raise bad
+        p.update(ck=key, cid=after[1])
     async with engine.connect() as conn:
         rows = (
             await conn.execute(
-                text(f"{_GROUPS_SQL}{where} ORDER BY g.face_count DESC, g.id LIMIT :lim"), p
+                text(
+                    f"{_GROUPS_SQL}{where} ORDER BY {_HAS_SUGGESTION} DESC,"
+                    f" CASE WHEN {_HAS_SUGGESTION} THEN g.match_score END DESC NULLS LAST,"
+                    f" CASE WHEN {_HAS_SUGGESTION} THEN NULL ELSE g.face_count END DESC NULLS LAST, g.id"
+                    " LIMIT :lim"
+                ),
+                p,
             )
         ).mappings().all()
     page = rows[:limit]
     return {
         "items": [
-            {"id": r["id"], "face_count": r["face_count"], "photo_count": r["photo_count"],
-             "sample_face_ids": list(r["sample_face_ids"])}
+            {
+                "id": r["id"], "face_count": r["face_count"], "photo_count": r["photo_count"],
+                "sample_face_ids": list(r["sample_face_ids"]),
+                "suggestion": (
+                    {"person_id": r["person_id"], "person_name": r["person_name"],
+                     "score": float(r["match_score"])}
+                    if r["has_suggestion"] else None
+                ),
+            }
             for r in page
         ],
         "next_cursor": (
-            encode_cursor(fp, page[-1]["face_count"], page[-1]["id"]) if len(rows) > limit else None
+            encode_cursor(fp, _group_cursor_key(page[-1]), page[-1]["id"]) if len(rows) > limit else None
         ),
     }
 
 
 class ClusterDecisionBody(Body):
-    action: Literal["confirm", "ignore"]
+    action: Literal["confirm", "reject", "ignore"]
     person_id: Id | None = None
     exclude_face_ids: Annotated[list[Id], Field(max_length=1000)] | None = None
+    include_rejected: bool = False
 
     @model_validator(mode="after")
     def _person(self):
-        if self.action == "confirm" and self.person_id is None:
-            raise ValueError("confirm needs person_id")
+        if self.action in ("confirm", "reject") and self.person_id is None:
+            raise ValueError(f"{self.action} needs person_id")
         if self.action == "ignore" and self.person_id is not None:
             raise ValueError("ignore takes no person_id")
+        if self.include_rejected and self.action != "confirm":
+            raise ValueError("include_rejected goes with confirm")
         return self
+
+
+# The undecided faces of a group with what a decision for one person needs to know. `rn` ranks the
+# faces of one photo that could be named (nearest to the group's mean first, then the lower ID).
+_GROUP_FACES_SQL = f"""
+WITH m AS (
+  SELECT f.id, f.asset_id, f.person_id, f.person_status, f.embedding,
+    (f.id = ANY(CAST(:ex AS bigint[]))) AS excluded,
+    EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = f.id AND r.person_id = :p) AS rejected,
+    EXISTS (SELECT 1 FROM faces o WHERE o.asset_id = f.asset_id AND o.person_id = :p
+            AND o.person_status = 'confirmed') AS elsewhere
+  FROM faces f JOIN assets a ON a.id = f.asset_id
+  WHERE f.cluster_id = :c AND f.decided_by IS NULL AND {_FACE_VISIBLE}),
+mean AS (SELECT avg(embedding) AS v FROM m)
+SELECT m.id, m.asset_id, m.person_id, m.person_status, m.excluded, m.rejected, m.elsewhere,
+  row_number() OVER (PARTITION BY m.asset_id, (NOT m.excluded AND (CAST(:inc AS boolean) OR NOT m.rejected)
+      AND NOT m.elsewhere) ORDER BY m.embedding <=> (SELECT v FROM mean), m.id) AS rn
+FROM m ORDER BY m.id
+"""
 
 
 @router.post("/face-clusters/{id}/decision", operation_id="decideFaceCluster", **role("member"))
 async def decide_face_cluster(id: PathId, body: ClusterDecisionBody, user: User, engine: Engine) -> dict:
+    from backend.ai.suggest import match_min
+
     touched = _touched()
     async with engine.begin() as conn:
         cluster = (
@@ -686,54 +761,105 @@ async def decide_face_cluster(id: PathId, body: ClusterDecisionBody, user: User,
         ).first()
         if cluster is None:
             raise ApiError(404, "not_found", "no such group; groups are replaced by regrouping")
-        if body.action == "confirm":
+        if body.action in ("confirm", "reject"):
+            # NO KEY UPDATE: two group decisions for one person cannot both name a face on one photo
+            lock = "FOR NO KEY UPDATE" if body.action == "confirm" else "FOR SHARE"
             person = (
                 await conn.execute(
-                    text("SELECT merged_into_id FROM persons WHERE id = :id FOR SHARE"),
-                    {"id": body.person_id},
+                    text(f"SELECT merged_into_id FROM persons WHERE id = :id {lock}"), {"id": body.person_id}
                 )
             ).mappings().first()
             if person is None:
                 raise ApiError(404, "not_found", "no such person")
             if person["merged_into_id"] is not None:
                 raise ApiError(409, "person_merged", "this person was merged into another")
+        await conn.execute(
+            text(
+                "SELECT f.id FROM faces f JOIN assets a ON a.id = f.asset_id"
+                " WHERE f.cluster_id = :c AND f.decided_by IS NULL"
+                f" AND {_FACE_VISIBLE} ORDER BY f.id FOR UPDATE OF f"
+            ),
+            {"c": id},
+        )
         faces = (
             await conn.execute(
-                text(
-                    "SELECT f.id, f.asset_id, f.person_id, (f.id = ANY(CAST(:ex AS bigint[]))) AS excluded,"
-                    " EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = f.id AND r.person_id = :p)"
-                    "   AS rejected"
-                    " FROM faces f JOIN assets a ON a.id = f.asset_id"
-                    " WHERE f.cluster_id = :c AND f.decided_by IS NULL"
-                    f" AND {_FACE_VISIBLE} ORDER BY f.id FOR UPDATE OF f"
-                ),
-                {"c": id, "ex": body.exclude_face_ids or [], "p": body.person_id},
+                text(_GROUP_FACES_SQL),
+                {"c": id, "ex": body.exclude_face_ids or [], "p": body.person_id,
+                 "inc": body.include_rejected},
             )
         ).mappings().all()
-        # Faces somebody said are not this person are never named by a group decision.
-        take = [f for f in faces if not f["excluded"] and not (body.action == "confirm" and f["rejected"])]
-        if take:
+        if body.action == "confirm":
+            # Left out: refused faces (unless include_rejected), a photo where the person is already
+            # confirmed on another face, and all but the best face of one photo.
+            take = [
+                f for f in faces
+                if not f["excluded"] and (body.include_rejected or not f["rejected"])
+                and not f["elsewhere"] and f["rn"] == 1
+            ]
+        elif body.action == "reject":
+            take = [f for f in faces if not f["excluded"] and not f["rejected"]]
+        else:
+            take = [f for f in faces if not f["excluded"]]
+        ids = [f["id"] for f in take]
+        if take and body.action != "reject":
             if body.action == "confirm":
                 sql = (
                     "UPDATE faces SET person_id = :p, person_status = 'confirmed', match_score = NULL,"
                     " decided_by = :u, decided_at = clock_timestamp() WHERE id = ANY(CAST(:ids AS bigint[]))"
                 )
+                touched["people"].add(body.person_id)
+                touched["suggest_people"].add(body.person_id)
             else:
                 sql = (
                     "UPDATE faces SET person_id = NULL, person_status = 'ignored', match_score = NULL,"
                     " decided_by = :u, decided_at = clock_timestamp() WHERE id = ANY(CAST(:ids AS bigint[]))"
                 )
-            await conn.execute(text(sql), {"p": body.person_id, "u": user.id, "ids": [f["id"] for f in take]})
+            await conn.execute(text(sql), {"p": body.person_id, "u": user.id, "ids": ids})
             touched["assets"].update(f["asset_id"] for f in take)
             touched["people"].update(f["person_id"] for f in take if f["person_id"] is not None)
-            if body.action == "confirm":
-                touched["people"].add(body.person_id)
-                touched["suggest_people"].add(body.person_id)
-            await _follow_up(conn, user.id, touched)
+            await _follow_up(conn, user.id, touched, groups=body.action == "confirm")
             await audit(
                 conn, user.id, "face_cluster.decide", "face_cluster", id,
                 {"action": body.action, "faces": len(take)},
             )
+        elif body.action == "reject":
+            # "Not this person": stored for each face, so it also holds after regrouping. Their own
+            # suggestions of this person go too (also on faces that were refused before).
+            if take:
+                await conn.execute(
+                    text(
+                        "INSERT INTO face_rejections (face_id, person_id, decided_by)"
+                        " SELECT x, :p, :u FROM unnest(CAST(:ids AS bigint[])) AS x"
+                        " ON CONFLICT (face_id, person_id) DO NOTHING"
+                    ),
+                    {"p": body.person_id, "u": user.id, "ids": ids},
+                )
+            lost = [f for f in faces if not f["excluded"] and f["person_status"] == "suggested"
+                    and f["person_id"] == body.person_id]
+            if lost:
+                await conn.execute(
+                    text(
+                        "UPDATE faces SET person_id = NULL, person_status = 'none', match_score = NULL"
+                        " WHERE id = ANY(CAST(:ids AS bigint[]))"
+                    ),
+                    {"ids": [f["id"] for f in lost]},
+                )
+                touched["assets"].update(f["asset_id"] for f in lost)
+                touched["suggest_assets"].update(f["asset_id"] for f in lost)
+                touched["people"].add(body.person_id)
+            if take or lost:
+                await _follow_up(conn, user.id, touched, groups=False)
+                # the group's next best suggestion (or none), before the answer: one group, a few ms
+                changed = (
+                    await conn.execute(
+                        text("SELECT suggest_face_clusters(CAST(:m AS real), :c)"),
+                        {"m": match_min(), "c": id},
+                    )
+                ).scalar_one()
+                if changed:
+                    await publish(conn, "face_cluster_suggestions.changed", {"changed_count": changed})
+                await audit(conn, user.id, "face_cluster.decide", "face_cluster", id,
+                            {"action": "reject", "faces": len(take)})
     return {
         "matched": len(faces),
         "changed": len(take),

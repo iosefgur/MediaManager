@@ -6,6 +6,9 @@ import { DEFAULT_FILTER, normalizeFilter } from '../lib/filter';
 import { rememberGroupCount } from './faceGroups';
 import { toast } from './toast';
 
+/** Order of search results; `best` is by match and has no day headers. */
+export type SearchSort = 'best' | 'taken_desc' | 'taken_asc';
+
 export type BrowseMode = 'browse' | 'duplicates' | 'similar';
 
 interface BrowseState {
@@ -13,6 +16,12 @@ interface BrowseState {
   sort: AssetSort;
   /** Committed search text; empty means no search. */
   search: string;
+  /** Order of search results (newest first by default). Names-only searches use `sort` like any list. */
+  searchSort: SearchSort;
+  /** Also list photos found only by a weak match of meaning. Off for every new search. */
+  includeWeak: boolean;
+  setSearchSort: (sort: SearchSort) => void;
+  setIncludeWeak: (on: boolean) => void;
   mode: BrowseMode;
   /** The photo whose look-alikes are shown when `mode` is `similar`. */
   similarTo: number | null;
@@ -43,6 +52,10 @@ export const useBrowse = create<BrowseState>((set) => ({
   filter: { ...DEFAULT_FILTER },
   sort: 'taken_desc',
   search: '',
+  searchSort: 'taken_desc',
+  includeWeak: false,
+  setSearchSort: (searchSort) => set({ searchSort }),
+  setIncludeWeak: (includeWeak) => set({ includeWeak }),
   mode: 'browse',
   similarTo: null,
   showSimilar: (assetId) => set({ similarTo: assetId, mode: 'similar', search: '' }),
@@ -104,7 +117,7 @@ export const useBrowse = create<BrowseState>((set) => ({
     })),
   clearFilters: () => set((s) => ({ filter: { ...DEFAULT_FILTER, ...(s.filter.set_id ? { set_id: s.filter.set_id } : {}) }, mode: 'browse' })),
   setSort: (sort) => set({ sort }),
-  setSearch: (search) => set({ search, mode: 'browse' }),
+  setSearch: (search) => set((s) => ({ search, mode: 'browse', includeWeak: search === s.search ? s.includeWeak : false })),
   setMode: (mode) => set({ mode, search: '' }),
   openSet: (id) => set({ filter: { ...DEFAULT_FILTER, set_id: id }, sort: 'set_order', search: '', mode: 'browse' }),
   closeSet: () =>
@@ -118,4 +131,9 @@ export const useBrowse = create<BrowseState>((set) => ({
 function normalizeWithDefault(filter: AssetFilter): AssetFilter {
   const clean = normalizeFilter(filter);
   return { versions: 'latest', ...clean };
+}
+
+/** Back to the start: all photos, no search or filter. Used when the account changes or ends. */
+export function resetBrowse(): void {
+  useBrowse.setState({ filter: { ...DEFAULT_FILTER }, sort: 'taken_desc', search: '', searchSort: 'taken_desc', includeWeak: false, mode: 'browse', similarTo: null });
 }

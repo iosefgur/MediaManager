@@ -181,6 +181,59 @@ describe('people panel', () => {
     expect(call[1].params.query.limit).toBe(50);
   });
 
+  it('loads the last groups in big pages, keeps the order, focuses the last one and can go back to the first', async () => {
+    get.mockImplementation((path: string, opts: { params?: { query?: { cursor?: string; limit?: number } } }) => {
+      if (path !== '/face-clusters') return Promise.resolve({ data: { items: [], next_cursor: null }, response: { ok: true } });
+      const c = opts.params?.query?.cursor;
+      return Promise.resolve(c === 'c1' ? groupPage([9, 10], 'c2') : c === 'c2' ? groupPage([11], null) : groupPage([7, 8], 'c1'));
+    });
+    render(<PeoplePanel />);
+    await userEvent.click(screen.getByTestId('people-view-groups'));
+    await screen.findAllByTestId('group-card');
+    await userEvent.click(screen.getByTestId('groups-last'));
+    await waitFor(() => expect(screen.getAllByTestId('group-card')).toHaveLength(5));
+    expect(screen.getAllByTestId('group-card').map((c) => c.getAttribute('data-cluster-id'))).toEqual(['7', '8', '9', '10', '11']);
+    expect(get.mock.calls.filter((c) => c[1]?.params?.query?.cursor).every((c) => c[1].params.query.limit === 500)).toBe(true);
+    await waitFor(() => expect(screen.getAllByTestId('group-card')[4]).toHaveFocus());
+    expect(screen.queryByTestId('groups-more')).toBeNull();
+    expect(screen.queryByTestId('groups-last')).toBeNull();
+    await userEvent.click(screen.getByTestId('groups-first'));
+    await waitFor(() => expect(screen.getAllByTestId('group-card')[0]).toHaveFocus());
+  });
+
+  it('starts over once if the groups were rebuilt while loading, then stops with a message', async () => {
+    let calls = 0;
+    get.mockImplementation((path: string, opts: { params?: { query?: { cursor?: string } } }) => {
+      if (path !== '/face-clusters') return Promise.resolve({ data: { items: [], next_cursor: null }, response: { ok: true } });
+      if (!opts.params?.query?.cursor) return Promise.resolve(calls++ === 0 ? groupPage([7], 'c1') : groupPage([20, 21], 'c9'));
+      return Promise.reject(new ApiError('not_found', 404, 'gone'));
+    });
+    render(<PeoplePanel />);
+    await userEvent.click(screen.getByTestId('people-view-groups'));
+    await screen.findAllByTestId('group-card');
+    await userEvent.click(screen.getByTestId('groups-last'));
+    await waitFor(() => expect(useToasts.getState().toasts).toHaveLength(1));
+    expect(screen.getAllByTestId('group-card').map((c) => c.getAttribute('data-cluster-id'))).toEqual(['20', '21']);
+    expect(screen.getByTestId('groups-more')).not.toBeDisabled();
+  });
+
+  it('shows progress while loading and keeps what was loaded when stopped', async () => {
+    get.mockImplementation((path: string, opts: { params?: { query?: { cursor?: string } }; signal?: AbortSignal }) => {
+      if (path !== '/face-clusters') return Promise.resolve({ data: { items: [], next_cursor: null }, response: { ok: true } });
+      if (!opts.params?.query?.cursor) return Promise.resolve(groupPage([7, 8], 'c1'));
+      return new Promise((_r, reject) => opts.signal?.addEventListener('abort', () => reject(new DOMException('x', 'AbortError'))));
+    });
+    render(<PeoplePanel />);
+    await userEvent.click(screen.getByTestId('people-view-groups'));
+    await screen.findAllByTestId('group-card');
+    await userEvent.click(screen.getByTestId('groups-last'));
+    expect(await screen.findByTestId('groups-progress')).toHaveTextContent('Loading groups… 2');
+    await userEvent.click(screen.getByTestId('groups-stop'));
+    await waitFor(() => expect(screen.queryByTestId('groups-progress')).toBeNull());
+    expect(screen.getAllByTestId('group-card')).toHaveLength(2);
+    expect(screen.getByTestId('groups-last')).not.toBeDisabled();
+  });
+
   it('goes to the person after naming the shown group, and leaves the view when it is ignored', async () => {
     post.mockResolvedValue({ data: {}, response: { ok: true } });
     render(<PeoplePanel />);

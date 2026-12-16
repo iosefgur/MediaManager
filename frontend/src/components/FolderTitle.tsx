@@ -9,6 +9,7 @@ import { folderTitleText } from '../lib/folderTitle';
 import { isNarrowed } from '../lib/filter';
 import { formatDay } from '../lib/format';
 import { useBrowse } from '../state/browse';
+import { useSearchPlan } from '../state/searchPlan';
 import { syncFolders } from '../state/folders';
 import { listApi, useEdges } from '../state/listNav';
 import { folderTrail, useNames } from '../state/names';
@@ -55,6 +56,8 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
   const filter = useBrowse((s) => s.filter);
   const mode = useBrowse((s) => s.mode);
   const search = useBrowse((s) => s.search);
+  const kind = useSearchPlan((s) => s.kind);
+  const searchSort = useBrowse((s) => s.searchSort);
   const sort = useBrowse((s) => s.sort);
   const showAll = useBrowse((s) => s.showAll);
   const folders = useNames((s) => s.folders);
@@ -69,7 +72,7 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
 
   const folderId = filter.folder_id;
   const setId = filter.set_id;
-  const browsing = mode === 'browse' && !search;
+  const browsing = mode === 'browse' && (!search || kind === 'names');
   const known = folderId !== undefined && folders[folderId] !== undefined;
   const setKnown = setId !== undefined && setNames[setId] !== undefined;
 
@@ -89,12 +92,20 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
     };
   }, [setId, setKnown]);
 
+  const searchDated = !!search && mode === 'browse' && (kind === 'names' ? sort === 'taken_desc' || sort === 'taken_asc' : kind === 'results' && searchSort !== 'best');
   let title: string;
   let trail: string[] = [];
   let fullTitle: string | undefined;
   if (mode === 'similar') title = t('similarTitle');
   else if (mode === 'duplicates') title = t('duplicates');
-  else if (search) title = t('titleSearch', { text: search });
+  else if (search) {
+    title = t('titleSearch', { text: search });
+    // A search shown by date: the day at the top is the title, and the search moves to the line below.
+    if (searchDated && topDay !== null) {
+      trail = [title];
+      title = formatDay(topDay);
+    }
+  }
   else if (setId !== undefined) title = setNames[setId] ?? t('titleSetFallback');
   else if (filter.face_cluster_id !== undefined) title = t('titleGroup');
   else if (filter.person_ids && filter.person_ids.length > 0 && folderId === undefined) {
@@ -109,7 +120,7 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
   const showPath = trail.length > 0 && !(trail.length === 1 && title === trail[0]);
   // The day at the top of the view, in date-sorted lists (a folder with subfolders shows it as the title).
   const dateSorted = browsing && setId === undefined && (sort === 'taken_desc' || sort === 'taken_asc');
-  const showDay = dateSorted && !followDay && topDay !== null;
+  const showDay = dateSorted && !followDay && topDay !== null && !searchDated;
   const isAll = mode === 'browse' && !search && !isNarrowed(filter);
 
   const key = (name: string, k: string) => t('navWithKey', { name, key: k });

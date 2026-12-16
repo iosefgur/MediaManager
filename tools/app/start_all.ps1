@@ -80,6 +80,14 @@ if ($NoWorker) {
 
 # Desktop app
 if ($NoClient) { Write-Ok 'Desktop app skipped'; exit 0 }
-if (Test-AppOpen) { Write-Ok 'The desktop app is already open'; exit 0 }
+if (Test-AppOpen) {
+    # Nothing new would appear on screen, so bring the open window to the front and say so.
+    Write-Ok 'The desktop app is already open; showing its window'
+    $open = Get-Process -Name 'mediamanager-desktop' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if ($open) { [void](New-Object -ComObject WScript.Shell).AppActivate($open.Id) }
+    Write-Host '    If it was opened while the server was stopped, sign in again or close and reopen it.'
+    Start-Sleep -Seconds 5
+    exit 0
+}
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'client_start.ps1')
 exit $LASTEXITCODE

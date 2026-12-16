@@ -8,6 +8,8 @@ export type CountInfo =
   | { kind: 'best'; n: number }
   /** Loaded so far; the list goes on while `more`. */
   | { kind: 'loaded'; n: number; more: boolean }
+  /** Search results with a count from the server: `n` found (at least, if `min`), `shown` of them listed. */
+  | { kind: 'found'; n: number; min: boolean; shown: number }
   | { kind: 'unknown' };
 
 export const SEARCH_LIMIT = 500;
@@ -24,6 +26,12 @@ export function countText(c: CountInfo | null): string {
   switch (c.kind) {
     case 'unknown':
       return t('countUnknown');
+    case 'found': {
+      const total = formatNumber(c.n) + (c.min ? '+' : '');
+      if (c.n > c.shown) return t('countFoundBest', { shown: formatNumber(c.shown), total });
+      if (c.min) return t('countPlus', { count: formatNumber(c.n) });
+      return c.n === 1 ? t('photoCount_one') : t('photosCount', { count: formatNumber(c.n) });
+    }
     case 'best':
       return t('countBest', { count: formatNumber(c.n) });
     case 'loaded':

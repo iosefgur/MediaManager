@@ -61,6 +61,7 @@ Send each file through the raw driver as one script. SQLAlchemy's `text()` would
 | Undoable edits are journalled completely, and undone once, only where nobody changed the row since | Triggers `*_journal` while `start_change` is in effect; trigger `changes_undo` (0010) |
 | A late worker cannot overwrite newer work | `finish_job` checks the lease token in the transaction that stores results |
 | AI results come from the active model of their kind; only an unused active model may be replaced | `use_ai_model` (0013), called by the API on claim; completion checks the model again |
+| A group's suggested name always follows the person the matching face is confirmed as now | `face_clusters.match_face_id` points to the face, not the person (0014) |
 | Regrouping faces does not change their revision | Trigger `faces_revision` fires only for the box, embedding, model and person columns (0013) |
 | At most one active admin; one running scan | Partial unique indexes |
 | Known values in `assets.read_error`, `fs_operations.error_code`; the shape of `asset_locations.evidence` | Check constraints (0008) |
@@ -234,6 +235,7 @@ A runner uses only the SQL functions: `enqueue_job`, `claim_jobs`, `heartbeat_jo
 | `move_files` | NAS | `request:<uuid>` | `moveFiles` |
 | `undo_file_batch` | NAS | `batch:<id of the batch being undone>` | `undoFileBatch` |
 | `suggest_people` | NAS (vector query) | `asset:<id>` or `person:<id>` | Faces stored; a face confirmed, rejected or cleared; people merged ("AI worker") |
+| `suggest_groups` | NAS (vector query) | `library` | Groups replaced; faces decided; people merged ("AI worker", "Suggested name of a group") |
 | `suggest_places` | NAS | `day:<date>` | Metadata stored; a location confirmed |
 | `detect_faces`, `embed_image`, `describe_image` | PC | `asset:<id>` (`asset:<id>:gemini`) | Previews ready (`describe_image` jobs wait in the queue until captions are built) |
 | `cluster_faces` | PC | `library` | The NAS runner, every 6 hours, if there are new undecided faces ("AI worker") |
@@ -251,7 +253,7 @@ The enqueue belongs in the same transaction as the change that causes it.
 | `undo_file_batch` | `{"batch_id": n}`: the new undo batch (its `undoes_id` is the batch being undone). The requester is `jobs.created_by`. |
 | `detect_faces`, `embed_image` | `{}`, with `jobs.asset_id` |
 | `embed_text` | `{"text": "<the search key>"}`, the same text as `dedupe_key`; `asset_id` null |
-| `cluster_faces` | `{}` |
+| `cluster_faces`, `suggest_groups` | `{}` |
 | `suggest_people` | `{}` with `jobs.asset_id` for `asset:<id>`; `{"person_id": n}` and no `asset_id` for `person:<id>` |
 
 **Progress** (`jobs.progress`, written by `heartbeat_job`) is `{"done": n, "total": n, "failed": n}` (`failed` optional), as in `JobProgress`. Other shapes are not shown to clients. `move_files` writes it after each file, so `job.changed` (at most once a second) follows it.
@@ -277,7 +279,7 @@ Code that stores worker results and makes suggestions runs on the NAS inside the
 
 Phase 4: search embeddings (4a) and faces (4b). Captions and answers come later. The worker (`backend/ai/`, on the PC) runs the models; the code that checks and stores results and makes suggestions is also in `backend/ai/`, without model packages, and runs in the API process (routes, worker tokens, claims: `backend/api/`, `backend/core/`).
 
-**Registration.** The admin calls `createWorker` and puts the token into the worker's configuration on the PC, outside the repository. There is no other registration step: every `claimJobs` names the job types and the model of each kind, and sets `workers.job_types` and `last_seen_at`. `revokeWorker` makes every later call 401.
+**Registration.** The admin calls `createWorker` and puts the token into the worker's configuration on the PC, outside the repository. There is no other registration step: every `claimJobs` names the job types and the model of each kind, and sets `last_seen_at` and `workers.job_types`. Each loop names only its own types, so `job_types` is the union of the types offered in the last 60 s by all loops of the worker; otherwise one loop would hide the types of another. `revokeWorker` makes every later call 401.
 
 **Models.** One `ai_models` row per kind; nobody creates rows by hand. On each claim the server calls `use_ai_model(kind, provider, name, version)` (0013) in a short transaction: the first model named for a kind is created and becomes active; while the active model has no stored result it is replaced by whatever the worker names (a mistaken first start heals itself); once it has results, any other model gets 409 `model_mismatch` and no jobs. Completion checks `result.model` against the active row again. Versions and their recipes:
 
@@ -305,7 +307,7 @@ NAS jobs and worker jobs are separate queues (`job_types.executor`), so the work
 | `detect_faces` | `faces` | Lock the photo's faces (`FOR UPDATE`) and apply "Faces again" ("AI rules"): matched rows get the new box, `detection_score`, `embedding`, `model_id` (names, suggestions and `cluster_id` stay); new ones are inserted as `none`; unmatched undecided ones without rejections are deleted | `asset.changed` (`faces`). If the photo is not hidden, has an undecided face, and the active face model has at least one confirmed face: `suggest_people` `asset:<id>` |
 | `embed_image` | `embedding` | Upsert `asset_embeddings (asset_id, model_id)` | Nothing |
 | `embed_text` | `embedding` | Upsert `query_embeddings (model_id, query_key = payload text)`, `last_used_at = now()` | Nothing; the waiting search reads `query_embeddings` every 100 ms for up to 3 s |
-| `cluster_faces` | `clusters` | `pg_advisory_xact_lock` on a fixed key; delete every `face_clusters` row (faces drop their `cluster_id`, without a revision change); insert one row per group with the active model, and set `cluster_id` on its faces that still have no decision and the active model; delete groups left with fewer than two | `face_clusters.changed` with the number of groups |
+| `cluster_faces` | `clusters` | `pg_advisory_xact_lock` on a fixed key; delete every `face_clusters` row (faces drop their `cluster_id`, without a revision change); insert one row per group with the active model, and set `cluster_id` on its faces that still have no decision and the active model; delete groups left with fewer than two; then `queue_group_suggestions` | `face_clusters.changed` with the number of groups |
 
 `decideFaceCluster` locks its `face_clusters` row (`FOR UPDATE`), so it and a regrouping wait for each other.
 
@@ -319,8 +321,38 @@ NAS jobs and worker jobs are separate queues (`job_types.executor`), so the work
 - `person:<id>` (`payload.person_id`; if merged, follow `merged_into_id`): first clear this person's suggestions on photos where they are now confirmed on another face. Then for the newest 200 confirmed faces of the person, the 50 nearest undecided faces (`faces_undecided_hnsw`, 0013) at or above the threshold; each candidate's score is its best similarity. Suggest the person where the face is not rejected for them, the person is not confirmed on another face of that photo, and the face has no suggestion with a higher `match_score`.
 - Queued by: `detect_faces` results (above); `decideFaces` `confirm` (`person:<id>` per person), `reject` and `clear` (`asset:<id>` of the face's photo); `decideFaceCluster` `confirm` (`person:<id>`); `mergePerson` (`person:<surviving id>`). `ignore`, `not_a_face` and `deletePerson` queue nothing.
 - Sends `person.changed` for each person whose suggestions changed; `asset.changed` (`faces`) only for an `asset:` job.
+- Priority 55 since 0014 (30 before), between `extract_metadata` (60) and `make_previews` (50): during a long import it never ran. It cannot starve previews for long: a photo gets its job only after its previews and its face detection, which takes the PC over a second per photo, and the jobs of a person are one per person (`dedupe_key`). Only a backlog holds previews up, once, while it is worked off.
+
+**Suggested name of a group** (`listFaceClusters` `suggestion`, `suggest_groups`; migration 0014). The mean of the undecided faces of a group is compared with the nearest confirmed face of the active model; at `MM_FACE_MATCH_MIN` (0.50) or more, whoever that face is confirmed as is suggested. Only the best person is offered, and only a person's `confirm` names anybody. The mean was chosen over counting the suggestions of the single faces, because it works before the `suggest_people` backlog is done and one odd face does not decide it. In the real library 171 of 1,547 groups reached 0.50.
+
+- *Stored:* `face_clusters.match_face_id` (the confirmed face, not the person) and `match_score`. Reading takes the person and name from that face, if it is still `confirmed`. So a merge (which moves the faces), a rename and a cleared face are right at once, without a refresh, and a deleted person cannot appear (a person with confirmed faces cannot be deleted).
+- *Refresh:* only through `suggest_face_clusters(p_min, p_cluster_id)`, which compares again and returns the number of changed groups. For all groups: in the job `suggest_groups` (`dedupe_key` `library`), queued by `store_clusters` (new groups have no suggestion until it ran), `decideFaces` (if anything was applied), `decideFaceCluster` `confirm`, and `mergePerson`, always with `queue_group_suggestions(user)`: it starts the one live job 20 s after the first decision, so decisions made one after another share a run. A run for all groups took 6 to 8 s, and a run for one group 7 ms, on the dev PC with synthetic data (19,000 confirmed faces, 20,000 faces in 1,550 groups); so never run all groups while a request waits. A group changed by a decision during the run keeps the newer result. The job sends `face_cluster_suggestions.changed` if the number is above 0. For one group: `decideFaceCluster` `reject`, in its own transaction, with the same event.
+- *Who is left out:* a person who is barred for a quarter or more of the undecided faces of the group, by a row in `face_rejections` or because they are already confirmed on another face of the same photo (nobody is twice on a photo). A single wrong "no" in a large group does not hide the right name; a group of up to four is barred by one.
+- *"No":* `reject` inserts `face_rejections (face_id, person_id)` for every undecided face of the group that is not excluded, and sets faces `suggested` for that person back to `none`. Because the answer belongs to the faces, it goes with them into any later group. Queue `suggest_people` `asset:<id>` for the photos of the faces that lost a suggestion. If the next run mixes the refused faces with more than three times as many others, the person may be offered for the new group; `confirm` still skips the refused faces.
+- *"Yes":* `confirm` leaves out faces refused for the person (unless `include_rejected`), faces on photos where the person is already confirmed on another face, and all but one of several group faces on one photo: keep the one nearest to the mean of the group, then the lower ID. Lock the `persons` row `FOR NO KEY UPDATE` before reading the faces, so two group decisions for one person cannot both name a face on the same photo. This rule is new for naming a group by hand too. `decideFaces` still allows a second face on a photo, because a person chose that very face.
+- *Order and cursor:* with a suggestion first (`match_score DESC, id`), then `face_count DESC, id`. The cursor holds which of the two parts it is in, the key and the ID. Whether a group has a suggestion must be decided by the same condition in both parts: a `confirmed` match face.
+
+**Suggested faces and their group.** A face is in a group as long as `cluster_id` is set and `decided_by IS NULL`, whatever its `person_status`. `suggest_people` changes `none` to `suggested` and back but sets neither column, so it never takes a face out of its group. Use this one condition everywhere: `face_count`, `photo_count`, `sample_face_ids`, `face_cluster_id` in filters, `decideFaceCluster`, `getFaceEmbeddings` and `store_clusters` (all do already), and `listFaces` with `undecided=true`. `status=none` is exact and shows only part of a group once suggestions arrive, so clients must not use it for a group. Decided faces keep their `cluster_id` until the next regrouping; `cluster_id` alone therefore lists them too.
 
 **Search** (`searchAssets`). Recognise people's names (next paragraphs). Unless only names were given, look up `query_embeddings` for the active embedding model and the text to embed (`mm_search_key(query)`, or `other_words` if people were recognised), and set `last_used_at` if it is older than a minute. If it is missing and a worker whose `job_types` contain `embed_text` was seen in the last 60 s, queue `embed_text` with that key and wait as above. Photo vectors: `asset_embeddings` of the active model, `ORDER BY embedding::halfvec(768) <=> $1::halfvec(768)`. The daily clean-up keeps the 5,000 most recently used `query_embeddings`.
+
+**Cut-off for meaning** (`searchAssets`, with and without people; user's decision 2026-12-16). Meaning gives every photo some similarity, so without a cut-off a search for two people and a word listed every photo of both. A photo found only by meaning needs a cosine similarity to the text of at least **0.10** (strong), or **0.08** with `include_weak`. Photos found by text are never cut. `listSimilarAssets` compares photos with photos, on another scale, and has no cut-off.
+
+Measured on the real library (24,969 of 105,342 photos embedded, 18 test words, some in Hebrew; only scores and months were read):
+
+| Word | Result |
+|---|---|
+| `snow` | median similarity 0.049. At 0.10 or more: 82 photos, 87% taken December to March (all photos: 23%). At 0.08 or more: 417, 59% |
+| `child` | 6,307 photos at 0.10 or more |
+| `dog` | 8 photos at 0.10 or more |
+
+The cut-off is absolute because one value works for common and rare things; the mean plus some standard deviations does not (0 to 175 photos for `child`). Both numbers belong to the embedding model `siglip2-base-patch16-224` / `fp32-1`, its prompt included. They are constants in `backend/api/search.py`, not settings, and must be measured again for any other version ("Model change").
+
+*Using them.* Compare the unrounded similarity in the API. Never put the cut-off into the `WHERE` of an index query: the scan would go on to its end looking for more rows. The similarity still adds to the score of a photo found by text when it is below the cut-off, so the order stays as before; `matched` gets `meaning` only from the cut-off in use.
+
+*Counting* (`total`, `total_is_minimum`, `weak_count`). Candidates are the newest 1,000 photos found by text and the nearest 1,000 by meaning, whatever the `limit`, so one set gives the items and the counts, without a separate count over all embeddings (several seconds for 100,000 photos at the measured cost per photo). For names only, group 1 is the newest 1,000 photos of the people. With names only and `limit` 1 the whole query is not matched by text, and `total_is_minimum` is always true: the app sends this to read the names (`people`, `other_words`) and then lists the photos with `queryAssets`. `total` is the size of the union after the cut-off. The count by text is complete if a text query returned fewer than 1,000. The count by meaning is complete if every candidate was ranked exactly, or if the index scan returned a photo below the cut-off in use: everything further away is below it too. It is also complete if the scan returned fewer than 1,000 and the model has no more embeddings than the scan may read. If any count is not complete, `total_is_minimum` is true. `weak_count` is the number of candidates found only by meaning from 0.08 up to 0.10. An index scan is approximate, so counts by meaning may miss a few photos.
+
+*Order by date* (`sort`). Choose the best `limit` first, then sort: `taken_at DESC NULLS LAST, id DESC` or `taken_at ASC NULLS LAST, id ASC`, as `queryAssets`.
 
 **People's names in a search** (`searchAssets`, `SearchPerson` in openapi.yaml). Without this every word had to match inside one person, tag, place or path, so a query with two names found nothing. The server reads the names first, then searches the rest.
 
@@ -338,7 +370,7 @@ NAS jobs and worker jobs are separate queues (`job_types.executor`), so the work
 
 Different names may be satisfied by one person: "anna, levi" also finds photos of Anna Levi alone. Asking for different people would need a matching per photo, for little gain.
 
-*The rest* (`other_words`): remove the recognised words and every connecting word in an unbroken row next to one, then take the remaining pieces between spaces with their spelling kept ("st mary's"), without punctuation at their start and end, joined by one space. Only a break between the connecting word and the name keeps it: in "anna, ben, and carl" the "and" touches "carl", so nothing is left. Connecting words elsewhere stay ("anna bread and butter" leaves "bread and butter"). If nobody is recognised, `other_words` is the whole search key and the search works exactly as before.
+*The rest* (`other_words`): remove the recognised words and every connecting word in an unbroken row next to one, then take the remaining pieces between spaces with their spelling kept ("st mary's"), without punctuation at their start and end, joined by one space. Only a break between the connecting word and the name keeps it: in "anna, ben, and carl" the "and" touches "carl", so nothing is left. Connecting words elsewhere stay ("anna bread and butter" leaves "bread and butter"). If nobody is recognised, `other_words` is the whole search key and the search works as before names were read (plus the cut-off for meaning).
 
 | Query | People | `people[].text` | `other_words` |
 |---|---|---|---|
@@ -350,41 +382,43 @@ Different names may be satisfied by one person: "anna, levi" also finds photos o
 | `Rose garden` | Rose Cohen | `rose` | `garden` |
 | `ann` | Anna Levi | none (not a whole word) | `ann` |
 
-*Results.* The groups and their order are in openapi.yaml. Inside a group: the score, then newest first (`taken_at DESC NULLS LAST, id DESC`). The score is as before, the sum of the weights of everything in `matched` plus the similarity, each kind once. Text matching of the whole query uses the original words (at most 8) and the same candidates (newest 1,000) as before; `other_words` is matched the same way but only within the photos of the people. A photo that shows the people and matches the whole query by text belongs in group 1, not 2. If group 1 already holds `limit` photos, the whole query is not matched at all: group 2 could not be shown, and `matched` and the score of group 1 then lack what it would have added. Group 3 is empty when `other_words` has no embedding (`worker_offline`, `timeout`, `not_ready`) and when there are no other words (`not_needed`). It comes last because meaning ranks every photo of a person, and would otherwise push out the photos whose tag or place is the whole query.
+*Results.* The groups and their order are in openapi.yaml. Inside a group: the score, then newest first (`taken_at DESC NULLS LAST, id DESC`). The score is as before, the sum of the weights of everything in `matched` plus the similarity, each kind once. Text matching of the whole query uses the original words (at most 8) and the same candidates (newest 1,000) as before; `other_words` is matched the same way but only within the photos of the people. A photo that shows the people and matches the whole query by text belongs in group 1, not 2. If group 1 already holds 1,000 photos, the whole query is not matched: group 2 could not be shown, `matched` and the score of group 1 then lack what it would have added, and `total_is_minimum` is true. Group 3 holds only photos that reach the cut-off ("Cut-off for meaning"). It is empty when `other_words` has no embedding (`worker_offline`, `timeout`, `not_ready`) and when there are no other words (`not_needed`). It comes last because meaning is less certain than text, and a common word can still match thousands of photos of a person, which would push out the photos whose tag or place is the whole query.
 
 *Meaning.* The text embedded, `query_key` and the `embed_text` payload are `other_words`, so recognised names are not sent to the worker or stored. With only names there is no embedding lookup, no job, no wait and no look at the model: `not_needed`. The known cost: for a person called Rose, "rose" no longer finds flowers by meaning, only by text.
 
-*Speed* (no migration). `id, name, search_key, merged_into_id` of `persons` are read in one query and matched in the API, without a cache or index. Confirmed faces are checked for the candidates only, in one query (`faces_person`). Each name gives all its person IDs, with merged ones, to one `EXISTS` on `faces`, like `person_ids`, with separate parameters, because `person_status` of the filter may include suggestions. Never run one query per person. For the similarity, HNSW with a narrow filter stops after `hnsw.max_scan_tuples` and loses photos, so up to 5,000 photos of the people (`_EXACT_LIMIT`, after the filter) are ranked by exact distance, without the index (0.05 to 0.09 ms per photo in the test runs). Above 5,000 the HNSW index is used, with the people as a condition and `hnsw.max_scan_tuples` raised to 40,000 for that transaction (`_INDEX_SCAN_LIMIT`; the default is 20,000); it gives the nearest `limit` photos. If it returns fewer, because the person's photos lie far from the text, the newest 5,000 photos of the people are also ranked exactly and merged in. This fills the list, but older photos the scan did not reach can then be missing. Only photos found in one of these ways get a similarity.
+*Speed* (no migration). `id, name, search_key, merged_into_id` of `persons` are read in one query and matched in the API, without a cache or index. Confirmed faces are checked for the candidates only, in one query (`faces_person`). Each name gives all its person IDs, with merged ones, to one `EXISTS` on `faces`, like `person_ids`, with separate parameters, because `person_status` of the filter may include suggestions. Never run one query per person. For the similarity, HNSW with a narrow filter stops after `hnsw.max_scan_tuples` and loses photos, so up to 5,000 photos of the people (`_EXACT_LIMIT`, after the filter) are ranked by exact distance, without the index (0.05 to 0.09 ms per photo in the test runs). Above 5,000 the HNSW index is used, with the people as a condition and `hnsw.max_scan_tuples` raised to 40,000 for that transaction (`_INDEX_SCAN_LIMIT`; the default is 20,000); it gives the nearest 1,000 photos. If it returns fewer and none of them is below 0.08, the scan ended before the cut-off, so the newest 5,000 photos of the people are also ranked exactly and merged in, and `total_is_minimum` is true; older photos the scan did not reach can then be missing. If one is below 0.08, the rest is too and nothing more is needed. Only photos found in one of these ways get a similarity.
 
-Measured 2026-12-16 on the dev PC with synthetic data (5,000 persons, 100,000 photos; query embeddings already stored, so no wait for the worker; `backend/api/tests/perf_search_people.py`), median / slowest of 5 runs:
+Measured 2026-12-16 on the dev PC with synthetic data (5,000 persons, 100,000 photos; query embeddings already stored, so no wait for the worker; `backend/api/tests/perf_search_people.py`, `limit` 200), median / slowest of 5 runs. Both columns are from one run and read people's names; "before" is the search without the cut-off, with the nearest `limit` photos as candidates:
 
-| Query | Now | Before names were read |
+| Query | Now | Before the cut-off |
 |---|---|---|
-| One full name | 230 / 873 ms | 329 / 345 ms |
-| One person in 30,000 photos | 205 / 288 ms | 235 / 426 ms |
-| Two names | 306 / 597 ms | 184 / 225 ms |
-| A name that fits about 70 people | 164 / 241 ms | 257 / 300 ms |
-| Name and a word | 463 / 538 ms | 361 / 546 ms |
-| Person in 30,000 photos and a word | 554 / 943 ms | 401 / 472 ms |
-| Name that fits about 70 people and a word | 564 / 816 ms | 247 / 295 ms |
-| Two names and a word | 436 / 579 ms | 343 / 432 ms |
-| No name, one word | 255 / 380 ms | 258 / 631 ms |
-| No name, two words | 361 / 414 ms | 322 / 477 ms |
+| One full name | 482 / 522 ms | 335 / 696 ms |
+| One person in 30,000 photos | 218 / 265 ms | 132 / 192 ms |
+| Two names | 235 / 290 ms | 206 / 266 ms |
+| A name that fits about 70 people | 120 / 125 ms | 291 / 391 ms |
+| Name and a word | 368 / 501 ms | 375 / 441 ms |
+| Person in 30,000 photos and a word | 709 / 1,175 ms | 4,186 / 4,463 ms |
+| Name that fits about 70 people and a word | 838 / 993 ms | 678 / 765 ms |
+| Two names and a word | 408 / 550 ms | 573 / 753 ms |
+| No name, one word | 285 / 507 ms | 217 / 589 ms |
+| No name, two words | 754 / 982 ms | 340 / 453 ms |
 
-The row "Person in 30,000 photos and a word" was measured before the longer index scan and the fallback were added. The index path as it is now, from `backend/api/tests/perf_search_bursts.py` (100,000 photos in bursts of 20 near-identical ones; median / slowest of 3 runs; "found" is how many of the exact nearest photos were returned):
+Reading the names is 41 to 81 ms of this (median). The times of one query differ between runs by up to about half, so small differences mean nothing.
 
-| Photos of the person | `limit` 200 | Found | `limit` 500 | Found |
-|---|---|---|---|---|
-| 6,000, farthest from the text | 1,193 / 2,725 ms | 200 | 522 / 742 ms | 500 |
-| 30,000, farthest from the text | 1,831 / 1,836 ms | 200 | 1,659 / 1,884 ms | 499 |
-| About 6,000, spread evenly | 715 / 716 ms | 200 | 1,194 / 2,502 ms | 500 |
-| 30,000, spread evenly | 524 / 532 ms | 186 | 874 / 1,060 ms | 489 |
+The index path (a person in more than 5,000 photos, and a word), from `backend/api/tests/perf_search_bursts.py` (100,000 photos in bursts of 20 near-identical ones; median / slowest of 3 runs). Every case filled the limit with exactly the nearest photos:
 
-Every case filled the limit; with the default scan length the second one returned nothing.
+| Photos of the person | `limit` 200 | `limit` 500 |
+|---|---|---|
+| 6,000, farthest from the text | 1,046 / 1,109 ms | 550 / 569 ms |
+| 30,000, farthest from the text | 1,573 / 1,936 ms | 1,379 / 1,384 ms |
+| About 6,000, spread evenly | 835 / 952 ms | 766 / 789 ms |
+| 30,000, spread evenly | 505 / 520 ms | 614 / 619 ms |
 
-Reading the names is 50 to 94 ms of the times in the first table (median). The NAS has not been measured and will be slower.
+The NAS has not been measured and will be slower.
 
-**Several people chosen in the app** use the filter `person_ids` (all of them, at most 20, confirmed faces only by default). `queryAssets`, `getTimeline`, `AssetSelection` and saved views share the same `AssetFilter`, so lists, counts, date strip and bulk edits agree and need no change. The filter cannot say "any of these people"; only a search can, for a name that fits several.
+**Several people chosen in the app** use the filter `person_ids` (all of them, at most 20, confirmed faces only by default). `queryAssets`, `getTimeline`, `AssetSelection` and saved views share the same `AssetFilter`, so lists, counts, date strip and bulk edits agree and need no change. For "any of these people" there is `person_any`: a list of entries, all of which must be shown, each by any one of its people. It is one `EXISTS` on `faces` per entry, with the merged people resolved for all entries in one query, and the same `person_status` as `person_ids`. Like `person_ids` it is not checked against `persons`: an unknown or deleted person is nobody, never 404, and a saved view stores the IDs as sent and follows merges when it is opened. (A person with a confirmed face cannot be deleted.) It is a condition of its own for `AssetSelection`.
+
+**A search of names only** is shown by the app as a normal list: `person_any` with the IDs of each entry of `people`, added to the filter in use, through `queryAssets` and `getTimeline`, with no limit and in date order. This equals group 1 while `include_suggested_people` is false. The list holds only photos that show the people; photos of group 2 (say, a tag "Anna's birthday" on a photo without her face) are left out, and the app does not offer them. If `person_count` of an entry is above 100, the filter cannot hold the name and the app keeps the search results.
 
 ## Undo
 

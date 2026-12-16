@@ -36,6 +36,7 @@ Envelope: `Event` (`type`, `at`, `data`).
 | `set.changed` | `SetChangedEvent` | A set's details or photos changed, or it was deleted or restored (undo) | Everyone (every set is shared) |
 | `person.changed` | `PersonChangedEvent` | A person was added, renamed, merged or deleted (`deleted`), or their confirmed or suggested faces changed (also from `suggest_people`) | Everyone |
 | `face_clusters.changed` | `FaceClustersChangedEvent` | `cluster_faces` replaced every group of unnamed faces | Everyone |
+| `face_cluster_suggestions.changed` | `FaceClusterSuggestionsChangedEvent` | `suggest_groups`, or a `reject` of a group, changed the suggested name of at least one group; the groups stay the same | Everyone |
 | `question.changed` | `Question` | A question was asked, answered or dismissed | Everyone |
 | `job.changed` | `Job` | A `move_files` or `undo_file_batch` job progressed (at most once a second) or ended | The user who started it, and the admin |
 | `scan.changed` | `Scan` | A scan progressed (at most once a second) or ended | Admin |

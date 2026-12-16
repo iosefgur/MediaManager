@@ -156,11 +156,11 @@ async def test_longest_match_first_and_name_fits_two_people(client, users, w):
     assert texts(r) == ["anna levi", "anna cohen"] and ids(r) == []  # nobody shows both
 
 
-async def test_more_than_twenty_people_listed_but_all_used(client, users, w):
-    ids_ = [await w.person(f"Dana {chr(97 + i)}x") for i in range(22)]
+async def test_more_than_a_hundred_people_listed_but_all_used(client, users, w):
+    ids_ = [await w.person(f"Dana {chr(97 + i // 26)}{chr(97 + i % 26)}x") for i in range(102)]
     photos = [await w.photo([p]) for p in ids_]
     r = await search(client, users, "dana", limit=500)
-    assert r["people"][0]["person_count"] == 22 and len(r["people"][0]["persons"]) == 20
+    assert r["people"][0]["person_count"] == 102 and len(r["people"][0]["persons"]) == 100
     assert set(ids(r)) == set(photos)
 
 
@@ -287,7 +287,7 @@ async def test_names_plus_words_with_worker_online_offline_and_timeout(client, u
     await w.tag(a1, "srch zzbeach")
     await w.tag(elsewhere, "srch anna zzbeach")
     await w.tag(nothing, "srch zzbeach")
-    for photo, vec in ((a1, unit(768, (0, 1.0))), (a2, unit(768, (0, 1.0), (1, 0.5))), (a3, unit(768, (5, 1.0))),
+    for photo, vec in ((a1, unit(768, (0, 1.0))), (a2, unit(768, (0, 1.0), (1, 0.5))), (a3, unit(768, (0, 1.0), (5, 6.0))),
                        (hidden, unit(768, (0, 1.0))), (elsewhere, unit(768, (0, 1.0))), (nothing, unit(768, (0, 1.0)))):
         await embed(engine, em, photo, vec)
 
@@ -364,7 +364,8 @@ async def test_person_with_few_photos_is_ranked_by_exact_distance(client, users,
     em = await make_model(engine, "embedding", EMBED_MODEL)
     await w.worker()
     mine = [await w.photo([anna]) for _ in range(4)]
-    vecs = [unit(768, (0, 1.0), (1, 4.0)), unit(768, (0, 1.0), (1, 1.0)), unit(768, (1, 1.0)), unit(768, (0, 1.0))]
+    vecs = [unit(768, (0, 1.0), (1, 4.0)), unit(768, (0, 1.0), (1, 1.0)), unit(768, (0, 1.0), (2, 8.0)),
+            unit(768, (0, 1.0))]
     for photo, vec in zip(mine, vecs, strict=True):
         await embed(engine, em, photo, vec)
     for n in range(60):  # many nearer photos of other people; an index scan would stop among them
@@ -438,7 +439,7 @@ async def test_a_person_with_very_many_photos_uses_the_index_and_the_same_order(
     mine = [await w.photo([anna], taken=datetime(2010 + n, 1, 1)) for n in range(4)]
     await w.tag(mine[0], "srch zzowl")
     for photo, vec in zip(mine, (unit(768, (0, 1.0), (1, 4.0)), unit(768, (0, 1.0), (1, 1.0)),
-                                 unit(768, (0, 1.0)), unit(768, (1, 1.0))), strict=True):
+                                 unit(768, (0, 1.0)), unit(768, (0, 1.0), (3, 8.0))), strict=True):
         await embed(engine, em, photo, vec)
     await query_vec(engine, em, "zzowl", unit(768, (0, 1.0)))
     small = [await search(client, users, "anna zzowl"), await search(client, users, "anna")]
@@ -457,7 +458,7 @@ async def test_index_path_fills_the_limit_when_the_scan_ends_early(client, users
     await w.worker()
     mine = [await w.photo([anna], taken=datetime(2010 + n, 1, 1)) for n in range(6)]
     for n, photo in enumerate(mine):
-        await embed(engine, em, photo, unit(768, (3, 1.0), (4 + n, 0.5)))  # far from the text
+        await embed(engine, em, photo, unit(768, (0, 1.0), (3, 8.0), (4 + n, 0.5)))  # far, but over the cut-off
     for n in range(40):  # nearer photos of nobody: the index scan meets them first
         await embed(engine, em, await w.photo([]), unit(768, (0, 1.0), (2, 0.01 * n)))
     await query_vec(engine, em, "zzfar", unit(768, (0, 1.0)))

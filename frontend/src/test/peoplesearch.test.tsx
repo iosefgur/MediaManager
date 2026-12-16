@@ -18,7 +18,7 @@ import { SearchReading } from '../components/SearchReading';
 import { personNames } from '../data/personNames';
 import { searchPage, type SearchInfo } from '../data/queries';
 import { DEFAULT_FILTER } from '../lib/filter';
-import { joinNames, remainingQuery } from '../lib/peopleText';
+import { joinNames, plain, remainingQuery } from '../lib/peopleText';
 import { useBrowse } from '../state/browse';
 import { scopeShown } from '../state/listNav';
 
@@ -34,20 +34,20 @@ beforeEach(() => {
   people.forEach((p) => personNames.set(p.id, p.name));
 });
 
-const info = (over: Partial<SearchInfo>): SearchInfo => ({ query: 'q', status: 'used', reads: true, people: [], otherWords: '', count: 3, ...over });
+const info = (over: Partial<SearchInfo>): SearchInfo => ({ query: 'q', status: 'used', reads: true, people: [], otherWords: '', count: 3, total: 3, totalIsMinimum: false, weakCount: 0, limit: 500, ...over });
 const named = (text: string, ...names: [number, string][]) => ({ text, persons: names.map(([id, name]) => ({ id, name })), personCount: names.length });
 
 describe('how a search was read', () => {
   it('lists the names and the other words, with no meaning message when only names were given', () => {
     render(<SearchReading search="q" info={info({ status: 'not_needed', people: [named('anna', [1, 'Anna']), named('ben', [2, 'Ben'])] })} />);
-    expect(screen.getByTestId('search-read')).toHaveTextContent('Photos showing Anna and Ben');
+    expect(plain(screen.getByTestId('search-read').textContent ?? '')).toContain('Photos showing Anna and Ben');
     expect(screen.queryByTestId('search-semantic')).toBeNull();
     expect(screen.queryByTestId('search-never-together')).toBeNull();
   });
 
   it('adds the other words, and with the worker off speaks only about them', () => {
     render(<SearchReading search="q" info={info({ status: 'worker_offline', people: [named('anna', [1, 'Anna'])], otherWords: 'beach' })} />);
-    expect(screen.getByTestId('search-read')).toHaveTextContent('Photos showing Anna, matching “beach”');
+    expect(plain(screen.getByTestId('search-read').textContent ?? '')).toContain('Photos showing Anna, matching “beach”');
     const m = screen.getByTestId('search-semantic').textContent!;
     expect(m).toContain('“beach”');
     expect(m).not.toMatch(/meaning search is unavailable/);
@@ -60,7 +60,7 @@ describe('how a search was read', () => {
 
   it('keeps the old messages without names, and ignores an old answer', () => {
     const { rerender } = render(<SearchReading search="q" info={info({ status: 'worker_offline', otherWords: 'q' })} />);
-    expect(screen.getByTestId('search-semantic')).toHaveTextContent('unavailable while the AI worker is off');
+    expect(plain(screen.getByTestId('search-semantic').textContent ?? '')).toContain('unavailable while the AI worker is off');
     rerender(<SearchReading search="other" info={info({ status: 'worker_offline' })} />);
     expect(screen.queryByTestId('search-reading')).toBeNull();
     rerender(<SearchReading search="q" info={info({ status: 'used' })} />);
@@ -69,7 +69,7 @@ describe('how a search was read', () => {
 
   it('says clearly when the people are never together', () => {
     render(<SearchReading search="q" info={info({ status: 'not_needed', count: 0, people: [named('anna', [1, 'Anna']), named('ben', [2, 'Ben'])] })} />);
-    expect(screen.getByTestId('search-never-together')).toHaveTextContent('No photo shows Anna and Ben together.');
+    expect(plain(screen.getByTestId('search-never-together').textContent ?? '')).toContain('No photo shows Anna and Ben together.');
   });
 
   it('does not claim "never together" when the other words could not be searched by meaning', () => {
@@ -79,9 +79,9 @@ describe('how a search was read', () => {
 
   it('shows a name that fits several people and lets the user pick one', async () => {
     useBrowse.setState({ search: 'q' });
-    const i = info({ status: 'not_needed', people: [named('noah', [5, 'Noah A'], [6, 'Noah B']), named('anna', [1, 'Anna'])], otherWords: 'beach' });
+    const i = info({ status: 'not_needed', people: [named('omer', [5, 'Omer A'], [6, 'Omer B']), named('anna', [1, 'Anna'])], otherWords: 'beach' });
     render(<SearchReading search="q" info={i} />);
-    expect(screen.getByTestId('search-ambiguous')).toHaveTextContent('noah: 2 people');
+    expect(plain(screen.getByTestId('search-ambiguous').textContent ?? '')).toContain('omer: 2 people');
     await userEvent.click(screen.getAllByTestId('search-pick')[1]!);
     expect(useBrowse.getState().filter.person_ids).toEqual([6]);
     expect(useBrowse.getState().search).toBe('anna, beach');
@@ -90,12 +90,12 @@ describe('how a search was read', () => {
   it('names the picked person in the reading as well', () => {
     useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [1] }, search: 'q' });
     render(<SearchReading search="q" info={info({ status: 'not_needed', people: [named('ben', [2, 'Ben'])] })} />);
-    expect(screen.getByTestId('search-read')).toHaveTextContent('Photos showing Anna and Ben');
+    expect(plain(screen.getByTestId('search-read').textContent ?? '')).toContain('Photos showing Anna and Ben');
   });
 
   it('picking the only unclear name leaves no search, only the person filter', async () => {
     useBrowse.setState({ search: 'q' });
-    render(<SearchReading search="q" info={info({ status: 'not_needed', people: [named('noah', [5, 'Noah A'], [6, 'Noah B'])] })} />);
+    render(<SearchReading search="q" info={info({ status: 'not_needed', people: [named('omer', [5, 'Omer A'], [6, 'Omer B'])] })} />);
     await userEvent.click(screen.getAllByTestId('search-pick')[0]!);
     expect(useBrowse.getState().search).toBe('');
     expect(useBrowse.getState().filter.person_ids).toEqual([5]);
@@ -105,8 +105,8 @@ describe('how a search was read', () => {
     post.mockResolvedValueOnce({ data: { items: [{ asset: { id: 1 } }], semantic_status: 'not_needed', people: [{ text: 'anna', persons: [{ id: 1, name: 'Anna' }], person_count: 1 }], other_words: '' }, response: { ok: true } });
     post.mockResolvedValueOnce({ data: { items: [], semantic_status: 'timeout' }, response: { ok: true } });
     const seen: SearchInfo[] = [];
-    await searchPage('Anna', DEFAULT_FILTER, (x) => seen.push(x))(null, new AbortController().signal);
-    await searchPage('beach', DEFAULT_FILTER, (x) => seen.push(x))(null, new AbortController().signal);
+    await searchPage('Anna', DEFAULT_FILTER, 'best', false, (x: SearchInfo) => seen.push(x))(null, new AbortController().signal);
+    await searchPage('beach', DEFAULT_FILTER, 'best', false, (x: SearchInfo) => seen.push(x))(null, new AbortController().signal);
     expect(seen[0]).toMatchObject({ status: 'not_needed', reads: true, otherWords: '', count: 1, people: [{ text: 'anna', personCount: 1 }] });
     expect(seen[1]).toMatchObject({ status: 'timeout', reads: false, otherWords: 'beach', people: [] });
   });
@@ -131,12 +131,12 @@ describe('several people shown together', () => {
   it('titles the view "Anna and Ben", and stays short with many names', () => {
     useBrowse.getState().showPeople([1, 2]);
     const { rerender } = render(<FolderTitle />);
-    expect(screen.getByTestId('folder-title-text')).toHaveTextContent('Anna and Ben');
+    expect(plain(screen.getByTestId('folder-title-text').textContent ?? '')).toContain('Anna and Ben');
     act(() => useBrowse.getState().showPeople([1, 2, 3, 4]));
     rerender(<FolderTitle />);
-    expect(screen.getByTestId('folder-title-text')).toHaveTextContent('Anna, Ben, אורי and 1 more');
-    expect(screen.getByTestId('folder-title-text')).toHaveAttribute('title', 'Anna, Ben, אורי and Carl');
-    expect(joinNames(['Anna', 'Ben', 'אורי'])).toBe('Anna, Ben and אורי');
+    expect(plain(screen.getByTestId('folder-title-text').textContent ?? '')).toContain('Anna, Ben, אורי and 1 more');
+    expect(plain(screen.getByTestId('folder-title-text').getAttribute('title') ?? '')).toBe('Anna, Ben, אורי and Carl');
+    expect(plain(joinNames(['Anna', 'Ben', 'אורי']))).toBe('Anna, Ben and אורי');
   });
 
   it('removing one chip keeps the other people', async () => {
@@ -170,14 +170,14 @@ describe('choosing people in the panel', () => {
     await userEvent.click(rows[0]!);
     expect(screen.getByTestId('people-show-together')).toBeDisabled();
     await userEvent.click(rows[2]!);
-    expect(screen.getByTestId('people-chosen-count')).toHaveTextContent('2 chosen');
+    expect(plain(screen.getByTestId('people-chosen-count').textContent ?? '')).toContain('2 chosen');
     expect(rows[2]).toHaveAttribute('aria-checked', 'true');
     await userEvent.click(screen.getByTestId('people-show-together'));
     expect(useBrowse.getState().filter.person_ids).toEqual([1, 3]);
     await waitFor(() => expect(screen.getAllByTestId('person-row')[2]).toHaveAttribute('data-shown', 'true'));
     expect(screen.queryByTestId('person-detail')).toBeNull();
     await userEvent.click(screen.getByTestId('people-choose-clear'));
-    expect(screen.getByTestId('people-chosen-count')).toHaveTextContent('0 chosen');
+    expect(plain(screen.getByTestId('people-chosen-count').textContent ?? '')).toContain('0 chosen');
     expect(screen.getByTestId('people-choose')).toHaveFocus();
     expect(post).not.toHaveBeenCalled();
   });
@@ -187,9 +187,9 @@ describe('choosing people in the panel', () => {
     screen.getAllByTestId('person-row')[1]!.focus();
     await userEvent.keyboard(' ');
     await userEvent.keyboard('{Enter}');
-    expect(screen.getByTestId('people-chosen-count')).toHaveTextContent('0 chosen');
+    expect(plain(screen.getByTestId('people-chosen-count').textContent ?? '')).toContain('0 chosen');
     await userEvent.keyboard(' ');
-    expect(screen.getByTestId('people-chosen-count')).toHaveTextContent('1 chosen');
+    expect(plain(screen.getByTestId('people-chosen-count').textContent ?? '')).toContain('1 chosen');
     await userEvent.click(screen.getByTestId('people-choose'));
     expect(screen.queryByTestId('people-choose-bar')).toBeNull();
     expect(useBrowse.getState().filter.person_ids).toBeUndefined();
@@ -200,7 +200,7 @@ describe('choosing people in the panel', () => {
     get.mockImplementation((path: string) => Promise.resolve({ data: path === '/people' ? { items: many } : { items: [] }, response: { ok: true } }));
     await open();
     for (const row of screen.getAllByTestId('person-row').slice(0, 21)) await userEvent.click(row);
-    expect(screen.getByTestId('people-chosen-count')).toHaveTextContent('20 chosen');
+    expect(plain(screen.getByTestId('people-chosen-count').textContent ?? '')).toContain('20 chosen');
     expect(screen.getAllByTestId('person-row')[21]).toHaveAttribute('aria-disabled', 'true');
   });
 });

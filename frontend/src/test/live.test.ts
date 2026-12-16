@@ -41,7 +41,7 @@ describe.skipIf(!url)('live server', () => {
     expect(dups.items.length).toBeGreaterThan(0);
 
     // /search is not served yet (404); the screen shows the error. Check it again when it is.
-    const searched = await searchPage('בצפון', {}, () => undefined)(null, new AbortController().signal).catch((e) => e);
+    const searched = await searchPage('בצפון', {}, 'taken_desc', false, () => undefined)(null, new AbortController().signal).catch((e) => e);
     expect(searched).toBeDefined();
 
     const tag = await call(api.POST('/tags', { body: { name: `בדיקה-${Date.now()}` } }));

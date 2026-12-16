@@ -162,6 +162,7 @@ function Backup-Database([string]$Container, [string]$Db) {
     New-Item -ItemType Directory -Force $BackupDir | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $file = Join-Path $BackupDir "$Db-$stamp.dump"
+    Write-Warn 'Backing up the database first. This can take a few minutes; please keep this window open.'
     Invoke-Quiet docker @('exec', $Container, 'pg_dump', '-U', 'postgres', '-Fc', '-f', "/tmp/$Db.dump", $Db) | Out-Null
     if ($LASTEXITCODE -ne 0) { Stop-WithError 'Database backup failed; nothing was changed.' }
     Invoke-Quiet docker @('cp', "${Container}:/tmp/$Db.dump", $file) | Out-Null

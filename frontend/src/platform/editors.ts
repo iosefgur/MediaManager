@@ -14,6 +14,7 @@ export async function listEditors(): Promise<EditorList> {
   return isTauri() ? parseEditorList(await invoke('editors_list')) : { editors: [], default: null };
 }
 export async function detectEditors(): Promise<EditorList> {
+  if (!isTauri()) throw new Error('Editors are only available in the desktop app.');
   return parseEditorList(await invoke('editors_detect'));
 }
 export async function addEditor(id: string, name: string, path: string, launch: LaunchStyle): Promise<EditorList> {

@@ -3,15 +3,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, call } from '../api/client';
 import { ApiError, errorMessage } from '../api/errors';
 import type { AssetSort, AssetSummary } from '../api/types';
-import { browsePage, duplicatesPage, searchPage, similarPage, type SearchInfo } from '../data/queries';
+import { browsePage, duplicatesPage, searchPage, similarPage, waitingPage, type SearchInfo } from '../data/queries';
 import { useGroupGuard } from '../data/groupGuard';
 import { usePager } from '../data/pager';
+import { useSearchRead } from '../data/searchRead';
 import { useTimeline } from '../data/timeline';
 import { usePersonNames } from '../data/personNames';
 import { joinNames } from '../lib/peopleText';
 import { t, type StringKey } from '../i18n/strings';
 import { DEFAULT_FILTER, filterKey } from '../lib/filter';
-import { countInfo } from '../lib/listCount';
+import { countInfo, countText, type CountInfo } from '../lib/listCount';
 import { clampThumb } from '../lib/thumbSize';
 import { loadPrefs, savePrefs } from '../platform/prefs';
 import { useBrowse } from '../state/browse';
@@ -23,6 +24,7 @@ import { gridApi, useNav } from '../state/nav';
 import { listApi, scopeIsPlain, scopeShown, showScope, useReveal } from '../state/listNav';
 import { toast } from '../state/toast';
 import { onAssetsChanged, useLive } from '../state/events';
+import { useSearchPlan } from '../state/searchPlan';
 import { useSelection } from '../state/selection';
 import { toastError } from '../state/toast';
 import { useUi } from '../state/ui';
@@ -30,7 +32,7 @@ import { useFolderKeys } from '../state/folderKeys';
 import { AddToSetDialog, BulkTagDialog } from './BulkDialogs';
 import { editMenuItem } from './editMenu';
 import { DateStrip, type StripTarget } from './DateStrip';
-import { FilterBar, SORTS, sortDisabledReason } from './FilterBar';
+import { FilterBar, SEARCH_SORTS, SORTS, sortDisabledReason } from './FilterBar';
 import { FilterChips, useFilterChips } from './FilterChips';
 import { FolderTitle } from './FolderTitle';
 import { LibraryToolbar } from './LibraryToolbar';
@@ -42,7 +44,7 @@ import { Viewer } from './Viewer';
 export function Library() {
   const user = useSession((s) => s.user);
   useFolderKeys();
-  const { filter, sort, search, mode, similarTo } = useBrowse();
+  const { filter, sort, search, mode, similarTo, searchSort, includeWeak } = useBrowse();
   const epoch = useLive((s) => s.epoch);
   const [searchInfo, setSearchInfo] = useState<SearchInfo | null>(null);
   const [cell, setCell] = useState(loadPrefs().thumbSize);
@@ -61,16 +63,22 @@ export function Library() {
   const returnFocus = useRef<HTMLElement | null>(null);
 
   const inSet = filter.set_id !== undefined;
-  const key = `${mode}|${similarTo ?? ''}|${search}|${sort}|${filterKey(filter)}`;
+  // A search of names only is a normal list like a folder; any other search is a ranked result list.
+  const read = useSearchRead(search, mode === 'browse');
+  const kind = mode === 'browse' ? read.kind : 'none';
+  const listFilter = useMemo(() => (kind === 'names' ? { ...filter, person_any: read.personAny } : filter), [kind, filter, read.personAny]);
+  const key = `${mode}|${similarTo ?? ''}|${search}|${kind}|${kind === 'results' ? `${searchSort}|${includeWeak}` : sort}|${filterKey(listFilter)}`;
   const fetchPage = useMemo(
     () =>
       mode === 'similar' && similarTo !== null
         ? similarPage(similarTo)
         : mode === 'duplicates'
         ? duplicatesPage()
-        : search
-          ? searchPage(search, filter, setSearchInfo)
-          : browsePage(filter, sort),
+        : kind === 'reading'
+          ? waitingPage()
+          : kind === 'results'
+            ? searchPage(search, filter, searchSort, includeWeak, setSearchInfo)
+            : browsePage(listFilter, sort),
     // `key` stands for mode, search, sort and filter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key],
@@ -80,13 +88,28 @@ export function Library() {
   const { patch, items } = pager;
   const pagerRef = useRef(pager);
   pagerRef.current = pager;
-  const dateSorted = !inSet && !search && mode === 'browse' && (sort === 'taken_desc' || sort === 'taken_asc');
-  const timeline = useTimeline(filter, mode === 'browse' && !search, epoch);
+  const listSort = kind === 'results' ? searchSort : sort;
+  const dateSorted = !inSet && mode === 'browse' && kind !== 'reading' && (listSort === 'taken_desc' || listSort === 'taken_asc');
+  const withTotal = mode === 'browse' && (kind === 'none' || kind === 'names');
+  const timeline = useTimeline(listFilter, withTotal, epoch);
+  useEffect(() => {
+    useSearchPlan.setState({ kind });
+    return () => useSearchPlan.setState({ kind: 'none' });
+  }, [kind]);
   // Several people and nothing else asked: an empty list means they are never together.
   const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey(filter) === filterKey({ ...DEFAULT_FILTER, person_ids: filter.person_ids });
   const togetherNames = usePersonNames(filter.person_ids ?? []);
   const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : t('noPhotos');
-  const count = countInfo({ mode, search: !!search, total: timeline?.total ?? null, loaded: items.length, more: pager.hasMore });
+  const foundInfo = kind === 'results' && searchInfo?.query === search ? searchInfo : null;
+  const count: CountInfo | null =
+    kind === 'results'
+      ? foundInfo
+        ? { kind: 'found', n: foundInfo.total, min: foundInfo.totalIsMinimum, shown: foundInfo.count }
+        : { kind: 'unknown' }
+      : kind === 'reading'
+        ? { kind: 'unknown' }
+        : countInfo({ mode, search: false, total: timeline?.total ?? null, loaded: items.length, more: pager.hasMore });
+  const readInfo = kind === 'names' ? read.info : searchInfo;
 
   useEffect(() => {
     useSelection.getState().clear();
@@ -210,7 +233,7 @@ export function Library() {
     try {
       if (p.hasMore) {
         // Ranked lists have one page; only a browsed list can start at its end.
-        if (browse.mode === 'browse' && !browse.search) {
+        if (browse.mode === 'browse' && (!browse.search || useSearchPlan.getState().kind === 'names')) {
           if (await p.jump({ at: 'end' })) focusOn('last');
         } else {
           await p.loadAll();
@@ -424,7 +447,7 @@ export function Library() {
       ];
     } else {
       const ui = useUi.getState();
-      const sortReason = sortDisabledReason(mode, search);
+      const sortReason = sortDisabledReason(mode, kind === 'reading' ? search : '');
       menu = [
         { id: 'g-all', label: t('selectAll'), hint: 'Ctrl+A', disabled: itemsRef.current.length === 0, onSelect: () => sel.selectAll(itemsRef.current.map((i) => i.id)) },
         { id: 'g-play', label: t('slideshowFromHere'), disabled: itemsRef.current.length === 0, onSelect: () => play(0) },
@@ -437,7 +460,10 @@ export function Library() {
           label: t('sortMenu'),
           hint: sortReason,
           disabled: !!sortReason,
-          submenu: (inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((v) => ({ id: `g-sort-${v}`, label: t(`sort_${v}` as StringKey), checked: sort === v, onSelect: () => useBrowse.getState().setSort(v) })),
+          submenu:
+            kind === 'results'
+              ? SEARCH_SORTS.map((v) => ({ id: `g-sort-${v}`, label: t(`sort_${v}` as StringKey), checked: searchSort === v, onSelect: () => useBrowse.getState().setSearchSort(v) }))
+              : (inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((v) => ({ id: `g-sort-${v}`, label: t(`sort_${v}` as StringKey), checked: sort === v, onSelect: () => useBrowse.getState().setSort(v) })),
         },
         { id: 'g-justified', label: t('layoutJustified'), checked: ui.layout === 'justified', onSelect: () => ui.setLayout('justified') },
         { id: 'g-square', label: t('layoutSquare'), checked: ui.layout === 'square', onSelect: () => ui.setLayout('square') },
@@ -469,7 +495,7 @@ export function Library() {
           <FilterBar />
         </div>
       )}
-      <SearchReading info={searchInfo} search={search} />
+      <SearchReading info={readInfo} search={search} kind={kind} countLabel={countText(count)} empty={kind === 'names' ? pager.ready && items.length === 0 : undefined} includeWeak={includeWeak} />
       {inSet && sort === 'set_order' && <p className="hint pad">{t('reorderHint')}</p>}
       {selected.size > 0 && (
         <div className="selection-bar" role="toolbar" aria-label={t('selected', { count: selected.size })}>
@@ -521,7 +547,7 @@ export function Library() {
           else return false;
           return true;
         }}
-        strip={dateSorted && timeline && items.length > 0 ? <DateStrip data={timeline} sort={sort} onJump={(target) => void jumpToDate(target)} /> : undefined}
+        strip={dateSorted && timeline && items.length > 0 ? <DateStrip data={timeline} sort={listSort as AssetSort} onJump={(target) => void jumpToDate(target)} /> : undefined}
         onOpen={open}
         reorderable={inSet && sort === 'set_order'}
         onMove={(ids, before) => void moveInSet(ids, before)}

@@ -143,3 +143,11 @@ async def enqueue(
             },
         )
     ).scalar_one()
+
+
+async def queue_group_suggestions(conn: AsyncConnection, created_by: int | None = None) -> int:
+    """`suggest_groups` for all groups (migration 0014): one live job, 20 seconds after the first
+    decision, so decisions made one after another share a run. Call in the decision's transaction."""
+    return (
+        await conn.execute(text("SELECT queue_group_suggestions(:u)"), {"u": created_by})
+    ).scalar_one()

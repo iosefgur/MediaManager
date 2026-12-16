@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Query
 from pydantic import Field
@@ -39,6 +39,9 @@ _POLL_SECONDS = 0.1
 _MAX_WORDS = 8
 _TEXT_CANDIDATES = 1000
 _WEIGHTS = {"person": 2.0, "tag": 1.5, "place": 1.0, "description": 1.0, "file_name": 0.5}
+_STRONG, _WEAK = 0.10, 0.08  # cut-off for a photo found only by meaning (siglip2-base-patch16-224 / fp32-1)
+_MEANING_CANDIDATES = 1000  # the nearest photos looked at, whatever the limit
+_DEFAULT_SCAN_LIMIT = 20_000  # hnsw.max_scan_tuples as installed
 _EXACT_LIMIT = 5_000  # up to this many photos of the people are ranked by exact distance
 _INDEX_SCAN_LIMIT = 40_000  # hnsw.max_scan_tuples for the people path (the default is 20,000)
 _ACTIVE_EMBEDDING_MODEL = "(SELECT id FROM ai_models WHERE kind = 'embedding' AND is_active)"
@@ -48,6 +51,8 @@ class SearchBody(Body):
     query: Annotated[str, Field(min_length=1, max_length=300)]
     filter: AssetFilter = Field(default_factory=AssetFilter)
     limit: Annotated[int, Field(ge=1, le=500)] = 200
+    include_weak: bool = False
+    sort: Literal["best", "taken_desc", "taken_asc"] = "best"
 
 
 def _like_words(words: list[str], expr: str, params: dict) -> str:
@@ -246,7 +251,7 @@ def _search_people(found: list[names.Name], person_names: dict[int, str]) -> lis
         ordered = sorted(n.roots, key=lambda i: (not n.roots[i], person_names[i].casefold(), i))
         out.append({
             "text": n.text,
-            "persons": [{"id": i, "name": person_names[i]} for i in ordered[:20]],
+            "persons": [{"id": i, "name": person_names[i]} for i in ordered[:100]],
             "person_count": len(ordered),
         })
     return out
@@ -310,10 +315,61 @@ async def _exact_similarity(
     return {r.id: float(r.sim) for r in rows}
 
 
+async def _index_complete(
+    conn: AsyncConnection, found: list[tuple[int, float]], n: int, model_id: int, cut: float, scan: int
+) -> bool:
+    """True if nothing nearer than the cut-off can be missing from an index scan's answer.
+
+    The scan went past the cut-off if it returned a photo below it. Fewer than `n` rows with none
+    below means it ended: it saw everything only if the model has no more embeddings than it scans.
+    """
+    if any(sim < cut for _, sim in found):
+        return True
+    if len(found) >= n:
+        return False
+    count = (
+        await conn.execute(
+            text("SELECT count(*) FROM (SELECT 1 FROM asset_embeddings WHERE model_id = :m LIMIT :n) x"),
+            {"m": model_id, "n": scan + 1},
+        )
+    ).scalar_one()
+    return count <= scan
+
+
+async def _by_date(
+    conn: AsyncConnection, order: list[int], taken: dict[int, datetime | None], sort: str
+) -> list[int]:
+    """`order` sorted as `AssetSort` does: undated last, ties by ID."""
+    if sort == "best":
+        return order
+    missing = [i for i in order if i not in taken]
+    taken = {**taken, **await _taken_at(conn, missing)}
+    if sort == "taken_asc":
+        return sorted(order, key=lambda i: (taken[i] is None, taken[i].timestamp() if taken[i] else 0.0, i))
+    return sorted(order, key=lambda i: (taken[i] is None, -taken[i].timestamp() if taken[i] else 0.0, -i))
+
+
+def _result(
+    body: SearchBody, items: list[dict], matched: dict[int, list[str]], order: list[int], *,
+    status: str, total: int, minimum: bool, weak: int, people: list[dict], other: str,
+) -> dict:
+    items = [{"asset": items[i], "matched": matched[i]} for i in order if i in items]
+    return {
+        "items": items,
+        "total": max(total, len(items)),
+        "total_is_minimum": minimum,
+        "weak_count": weak if status == "used" and not body.include_weak else 0,
+        "semantic_status": status,
+        "people": people,
+        "other_words": other,
+    }
+
+
 async def _search_with_people(
     body: SearchBody, user, engine: AsyncEngine, key: str,
     found: list[names.Name], other: str, person_names: dict[int, str],
 ) -> dict:
+    cut = _WEAK if body.include_weak else _STRONG
     async with engine.connect() as conn:
         by_name = [sorted(n.roots) for n in found]
         flat = sorted({i for ids in by_name for i in ids})
@@ -335,9 +391,10 @@ async def _search_with_people(
         shown = " AND ".join(conds)
         taken: dict[int, datetime | None] = {}
         kinds: dict[int, list[str]] = {}  # group 1
+        minimum = False
         # The photos that show the people: up to _EXACT_LIMIT of them are listed here and used by ID
         # below; with more, the database collects them where it needs them.
-        # (With names only nothing needs the list: the newest `limit` photos are asked for directly.)
+        # (With names only nothing needs the list: the newest photos are asked for directly.)
         everyone = await _people_ids(conn, where, p, shown) if other else []
         small = bool(other) and len(everyone) <= _EXACT_LIMIT
         if small:
@@ -354,13 +411,21 @@ async def _search_with_people(
                 own = {}
             for i, (k, t) in own.items():
                 kinds[i], taken[i] = ["person", *[x for x in k if x != "person"]], t
+            capped = len(own) >= _TEXT_CANDIDATES
         else:
-            for i, t in await _people_photos(conn, where, p, shown, body.limit):
+            newest = await _people_photos(conn, where, p, shown, _TEXT_CANDIDATES)
+            for i, t in newest:
                 kinds[i], taken[i] = ["person"], t
-        # 2. other photos that match the whole query by text; those that show the people move to 1
+            capped = len(newest) >= _TEXT_CANDIDATES
+        # 2. other photos that match the whole query by text; those that show the people move to 1.
+        # Not done when group 1 is full, nor for a names-only search that asks for one photo (the app
+        # reads the names that way): the counts are then a minimum.
         second: dict[int, list[str]] = {}
-        if len(kinds) < body.limit:
+        if capped or (not other and body.limit == 1):
+            minimum = True
+        else:
             whole = await _text_matches(conn, key.split()[:_MAX_WORDS], where, p)
+            minimum = len(whole) >= _TEXT_CANDIDATES
             if small:
                 pids = set(p["pids"])
                 showing = {i for i in whole if i in pids}
@@ -385,44 +450,50 @@ async def _search_with_people(
         if other and model_id is not None and everyone:
             if small:  # exact distance: an index scan with a narrow filter would stop early and lose photos
                 sims = await _exact_similarity(conn, p["pids"], model_id, other[:500])
+                ranked = sorted(sims.values(), reverse=True)[:_MEANING_CANDIDATES]
+                complete = len(sims) <= _MEANING_CANDIDATES or ranked[-1] < cut
             else:
                 near = await _nearest(
                     conn, [*where, shown], p,
                     "SELECT embedding FROM query_embeddings WHERE model_id = :model AND query_key = :qkey",
-                    model_id, body.limit, {"qkey": other[:500]}, max_scan=_INDEX_SCAN_LIMIT,
+                    model_id, _MEANING_CANDIDATES, {"qkey": other[:500]}, max_scan=_INDEX_SCAN_LIMIT,
                 )
                 sims = dict(near)
-                if len(sims) < body.limit:
-                    # The scan ended early (the person's photos lie far from the text, or in bursts):
-                    # rank the newest photos of the person exactly, so the limit is still filled.
+                complete = await _index_complete(
+                    conn, near, _MEANING_CANDIDATES, model_id, cut, _INDEX_SCAN_LIMIT
+                )
+                if len(near) < _MEANING_CANDIDATES and not any(v < _WEAK for v in sims.values()):
+                    # The scan ended before the cut-off (the person's photos lie far from the text, or
+                    # in bursts): rank the newest photos of the people exactly, so the limit is filled.
                     newest = await _people_photos(conn, where, p, shown, _EXACT_LIMIT)
                     extra = await _exact_similarity(conn, [i for i, _ in newest], model_id, other[:500])
                     for i, v in extra.items():
                         sims.setdefault(i, v)
                     taken.update({i: t for i, t in newest if i not in taken})
+                    complete = False
                 taken.update({i: t for i, t in (await _taken_at(conn, list(sims))).items() if i not in taken})
+            minimum = minimum or not complete
             for i in kinds:
-                if i in sims:
+                if sims.get(i, 0.0) >= cut:
                     kinds[i].insert(0, "meaning")
 
         def score(i: int, k: list[str]) -> float:
-            return sum(_WEIGHTS[x] for x in k if x != "meaning") + sims.get(i, 0.0) * ("meaning" in k)
+            return sum(_WEIGHTS[x] for x in k if x != "meaning") + sims.get(i, 0.0)
 
+        nearest = sorted(sims, key=lambda i: -sims[i])[:_MEANING_CANDIDATES]
+        meaning_only = [i for i in nearest if i not in kinds and i not in second]
+        group3 = [i for i in meaning_only if sims[i] >= cut]
+        weak = sum(1 for i in meaning_only if _WEAK <= sims[i] < _STRONG) if not body.include_weak else 0
         group1 = sorted(kinds, key=lambda i: _recent_key(score(i, kinds[i]), i, taken.get(i)))
         group2 = sorted(second, key=lambda i: _recent_key(score(i, second[i]), i, taken.get(i)))
-        group3 = sorted(
-            (i for i in sims if i not in kinds),
-            key=lambda i: _recent_key(_WEIGHTS["person"] + sims[i], i, taken.get(i)),
-        )
-        matched = {**{i: k for i, k in kinds.items()}, **second, **{i: ["meaning", "person"] for i in group3}}
+        group3 = sorted(group3, key=lambda i: _recent_key(_WEIGHTS["person"] + sims[i], i, taken.get(i)))
+        matched = {**kinds, **second, **{i: ["meaning", "person"] for i in group3}}
+        total = len(kinds) + len(second) + len(group3)
         order = [*group1, *group2, *group3][: body.limit]
+        order = await _by_date(conn, order, taken, body.sort)
         summaries = await _summaries(conn, order, user.id)
-    return {
-        "items": [{"asset": summaries[i], "matched": matched[i]} for i in order if i in summaries],
-        "semantic_status": status,
-        "people": _search_people(found, person_names),
-        "other_words": other,
-    }
+    return _result(body, summaries, matched, order, status=status, total=total, minimum=minimum,
+                   weak=weak, people=_search_people(found, person_names), other=other)
 
 
 @router.post("/search", operation_id="searchAssets", **role("member"))
@@ -437,31 +508,43 @@ async def search_assets(body: SearchBody, user: User, engine: Engine) -> dict:
         found, other, person_names = await _recognise(conn, key)
     if found:
         return await _search_with_people(body, user, engine, key, found, other, person_names)
+    cut = _WEAK if body.include_weak else _STRONG
     words = key.split()[:_MAX_WORDS]
     status, model_id = await _semantic_status(engine, user.id, key)
 
     async with engine.begin() as conn:
         where, p = await build_where(conn, body.filter, user)
         matches = await _text_matches(conn, words, where, p)
-        scores = {i: sum(_WEIGHTS[n] for n in kinds) for i, (kinds, _) in matches.items()}
+        minimum = len(matches) >= _TEXT_CANDIDATES
+        taken = {i: t for i, (_, t) in matches.items()}
         matched = {i: list(kinds) for i, (kinds, _) in matches.items()}
+        sims: dict[int, float] = {}
         if model_id is not None:
-            found_near = await _nearest(
+            near = await _nearest(
                 conn, where, p,
                 "SELECT embedding FROM query_embeddings WHERE model_id = :model AND query_key = :qkey",
-                model_id, body.limit, {"qkey": key},
+                model_id, _MEANING_CANDIDATES, {"qkey": key},
             )
-            for asset_id, sim in found_near:
-                scores[asset_id] = scores.get(asset_id, 0.0) + sim
-                matched.setdefault(asset_id, []).insert(0, "meaning")
+            sims = dict(near)
+            minimum = minimum or not await _index_complete(
+                conn, near, _MEANING_CANDIDATES, model_id, cut, _DEFAULT_SCAN_LIMIT
+            )
+        scores = {i: sum(_WEIGHTS[n] for n in kinds) for i, (kinds, _) in matches.items()}
+        weak = 0
+        for i, sim in sims.items():
+            if i in matches:
+                scores[i] += sim
+                if sim >= cut:
+                    matched[i].insert(0, "meaning")
+            elif sim >= cut:
+                scores[i], matched[i] = sim, ["meaning"]
+            elif sim >= _WEAK and not body.include_weak:
+                weak += 1
         order = sorted(scores, key=lambda i: (-scores[i], -i))[: body.limit]
+        order = await _by_date(conn, order, taken, body.sort)
         summaries = await _summaries(conn, order, user.id)
-    return {
-        "items": [{"asset": summaries[i], "matched": matched[i]} for i in order if i in summaries],
-        "semantic_status": status,
-        "people": [],
-        "other_words": key,
-    }
+    return _result(body, summaries, matched, order, status=status, total=len(scores), minimum=minimum,
+                   weak=weak, people=[], other=key)
 
 
 @router.get("/assets/{id}/similar", operation_id="listSimilarAssets", **role("member"))

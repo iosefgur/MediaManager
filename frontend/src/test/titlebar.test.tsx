@@ -37,7 +37,7 @@ afterEach(() => {
   listApi.current = null;
 });
 
-const text = () => screen.getByTestId('folder-title-text').textContent;
+const text = () => (screen.getByTestId('folder-title-text').textContent ?? '').replace(/[\u2068\u2069]/g, '');
 
 describe('title bar in every view', () => {
   it('says what is shown, with the count', () => {

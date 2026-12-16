@@ -87,6 +87,8 @@ pub fn set_server(net: State<Net>, origin: String) -> Result<String, String> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
+        // The server closes idle connections after 5 s; never reuse one that is about to be closed.
+        .pool_idle_timeout(Duration::from_secs(4))
         .build()
         .map_err(|e| e.to_string())?;
     *net.client.lock().unwrap() = Some(client);

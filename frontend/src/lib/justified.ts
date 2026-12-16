@@ -1,7 +1,7 @@
 import type { AssetSummary } from '../api/types';
 import { dayOf, type Row } from './gridRows';
 
-/** Photos wider or taller than this ratio are cropped a little, so one panorama cannot make a row of slivers. */
+/** A photo wider or taller than this ratio gets a tile of this shape and is shown whole inside it (bands around it), so one panorama cannot make a row of slivers. */
 export const MIN_ASPECT = 0.5;
 export const MAX_ASPECT = 3;
 const DEFAULT_ASPECT = 1.5;

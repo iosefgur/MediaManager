@@ -85,7 +85,7 @@ async def test_job_summary_list_and_retry(client, users, engine, settings):
         write = await enqueue(conn, "write_xmp", "asset:3")
         await conn.execute(text("UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = :i"), {"i": write})
     rows = {r["job_type"]: r for r in (await client.get("/jobs/summary", headers=member)).json()["items"]}
-    assert len(rows) == 15  # incl. undo_file_batch
+    assert len(rows) == 16  # incl. undo_file_batch and suggest_groups
     assert (rows["make_previews"]["failed"], rows["derive_tags"]["queued"], rows["derive_tags"]["executor"]) == (1, 1, "nas")
 
     assert (await client.get("/jobs", headers=member)).status_code == 403

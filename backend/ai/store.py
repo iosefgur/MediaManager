@@ -272,4 +272,6 @@ async def store_clusters(conn: AsyncConnection, model_id: int, clusters: list[li
                 {"fids": [p[0] for p in chunk], "cids": [p[1] for p in chunk]},
             )
     await publish(conn, "face_clusters.changed", {"cluster_count": len(kept)})
+    if kept:  # new groups have no suggested name until suggest_groups ran
+        await conn.execute(text("SELECT queue_group_suggestions()"))
     return len(kept)

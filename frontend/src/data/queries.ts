@@ -40,28 +40,79 @@ export interface SearchInfo {
   reads: boolean;
   /** What was searched besides the names (the whole query from an older server). */
   otherWords: string;
+  /** Photos in the answer. */
   count: number;
+  /** Photos found, which can be more than `count`; `count` from a server that sends no total. */
+  total: number;
+  /** There may be more than `total` (a server limit was reached). */
+  totalIsMinimum: boolean;
+  /** Photos that a weak match of meaning would add. */
+  weakCount: number;
+  /** The most photos asked for. */
+  limit: number;
+}
+
+/** The most photos a search lists; its answer is one ranked page. */
+export const SEARCH_LIMIT = 500;
+
+type RawSearch = {
+  items: unknown[];
+  semantic_status: SemanticStatus;
+  people?: { text: string; persons: { id: number; name: string }[]; person_count: number }[];
+  other_words?: string;
+  total?: number;
+  total_is_minimum?: boolean;
+  weak_count?: number;
+};
+
+function toInfo(query: string, limit: number, result: RawSearch): SearchInfo {
+  // A server from before names in searches sends neither field.
+  const reads = Array.isArray(result.people) && typeof result.other_words === 'string';
+  return {
+    query,
+    status: result.semantic_status,
+    reads,
+    people: reads ? result.people!.map((p) => ({ text: p.text, persons: p.persons, personCount: p.person_count })) : [],
+    otherWords: reads ? result.other_words! : query,
+    count: result.items.length,
+    total: typeof result.total === 'number' ? result.total : result.items.length,
+    totalIsMinimum: result.total_is_minimum === true,
+    weakCount: typeof result.weak_count === 'number' ? result.weak_count : 0,
+    limit,
+  };
+}
+
+/** Which names a query holds, without waiting for photos: a search with one result asked for. */
+export async function readSearch(query: string, signal: AbortSignal): Promise<SearchInfo> {
+  const result = await call(api.POST('/search', { body: { query, limit: 1 }, signal }));
+  return toInfo(query, 1, result as RawSearch);
 }
 
 /** Search returns one ranked page, so there is no cursor. */
-export function searchPage(query: string, filter: AssetFilter, onResult: (info: SearchInfo) => void): FetchPage {
+export function searchPage(
+  query: string,
+  filter: AssetFilter,
+  sort: 'best' | 'taken_desc' | 'taken_asc',
+  includeWeak: boolean,
+  onResult: (info: SearchInfo) => void,
+): FetchPage {
   return async (_cursor, signal) => {
     const result = await call(
-      api.POST('/search', { body: { query, filter: normalizeFilter(filter), limit: 500 }, signal }),
+      api.POST('/search', { body: { query, filter: normalizeFilter(filter), limit: SEARCH_LIMIT, sort, ...(includeWeak ? { include_weak: true } : {}) }, signal }),
     );
-    // A server from before names in searches sends neither field.
-    const raw = result as { people?: { text: string; persons: { id: number; name: string }[]; person_count: number }[]; other_words?: string };
-    const reads = Array.isArray(raw.people) && typeof raw.other_words === 'string';
-    onResult({
-      query,
-      status: result.semantic_status,
-      reads,
-      people: reads ? raw.people!.map((p) => ({ text: p.text, persons: p.persons, personCount: p.person_count })) : [],
-      otherWords: reads ? raw.other_words! : query,
-      count: result.items.length,
-    });
+    onResult(toInfo(query, SEARCH_LIMIT, result as RawSearch));
     return { items: result.items.map((i) => i.asset), next: null, prev: null };
   };
+}
+
+/** A list that is not known yet: it stays loading until the query changes (the request is then cancelled). */
+export function waitingPage(): FetchPage {
+  return (_cursor, signal) =>
+    new Promise((_resolve, reject) => {
+      const stop = () => reject(new DOMException('Aborted', 'AbortError'));
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop, { once: true });
+    });
 }
 
 /** Photos that look like one photo; one ranked page, no cursor. Works while the AI worker is off. */

@@ -2,7 +2,8 @@ import type { AssetSort, Tag } from '../api/types';
 import { tagNames, useTagNames } from '../data/tagNames';
 import { t, type StringKey } from '../i18n/strings';
 import { isNarrowed } from '../lib/filter';
-import { useBrowse } from '../state/browse';
+import { useBrowse, type SearchSort } from '../state/browse';
+import { useSearchPlan } from '../state/searchPlan';
 import { TagPicker } from './TagPicker';
 
 /** Why the sort cannot be chosen in this view, or undefined when it can. */
@@ -12,6 +13,9 @@ export function sortDisabledReason(mode: string, search: string): string | undef
   if (search) return t('reasonSortSearch');
   return undefined;
 }
+
+/** Orders of search results: newest and oldest first, or by match. */
+export const SEARCH_SORTS: SearchSort[] = ['taken_desc', 'taken_asc', 'best'];
 
 export const SORTS: AssetSort[] = ['taken_desc', 'taken_asc', 'added_desc', 'name_asc'];
 
@@ -32,7 +36,10 @@ export function FilterBar() {
   const tagIds = filter.tag_ids ?? NO_TAGS;
   const inSet = filter.set_id !== undefined;
   const search = useBrowse((s) => s.search);
-  const sortReason = sortDisabledReason(mode, search);
+  const kind = useSearchPlan((s) => s.kind);
+  const searchSort = useBrowse((s) => s.searchSort);
+  const setSearchSort = useBrowse((s) => s.setSearchSort);
+  const sortReason = sortDisabledReason(mode, kind === 'reading' ? search : '');
 
   const nameOf = useTagNames(tagIds);
 
@@ -78,15 +85,25 @@ export function FilterBar() {
             <option value="false">{t('gpsNo')}</option>
           </select>
         </label>
-        <label className={on(sort !== 'taken_desc' && !sortReason)} title={sortReason}>
+        <label className={on((kind === 'results' ? searchSort !== 'taken_desc' : sort !== 'taken_desc') && !sortReason)} title={sortReason}>
           {t('sort')}
-          <select value={sort} disabled={!!sortReason} aria-describedby={sortReason ? 'sort-reason' : undefined} onChange={(e) => setSort(e.target.value as AssetSort)}>
-            {(inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((s) => (
-              <option key={s} value={s}>
-                {t(`sort_${s}` as StringKey)}
-              </option>
-            ))}
-          </select>
+          {kind === 'results' ? (
+            <select value={searchSort} data-testid="search-sort" onChange={(e) => setSearchSort(e.target.value as SearchSort)}>
+              {SEARCH_SORTS.map((s) => (
+                <option key={s} value={s}>
+                  {t(`sort_${s}` as StringKey)}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select value={sort} disabled={!!sortReason} aria-describedby={sortReason ? 'sort-reason' : undefined} onChange={(e) => setSort(e.target.value as AssetSort)}>
+              {(inSet ? (['set_order', ...SORTS] as AssetSort[]) : SORTS).map((s) => (
+                <option key={s} value={s}>
+                  {t(`sort_${s}` as StringKey)}
+                </option>
+              ))}
+            </select>
+          )}
           {sortReason && (
             <span id="sort-reason" className="hint">
               {sortReason}

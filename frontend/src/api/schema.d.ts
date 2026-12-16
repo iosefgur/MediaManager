@@ -151,7 +151,7 @@ export interface paths {
         put?: never;
         /**
          * Photo counts per year, month or day for a filter, used to size the scroll bar. Changes nothing.
-         * @description The bucket counts plus `undated_count` are the number of photos `queryAssets` lists for the same filter, whatever the filter (also `set_id`, `person_ids` and `face_cluster_id`), the sort and `group_by`. Use this sum as the total of a list. Each photo is counted once.
+         * @description The bucket counts plus `undated_count` are the number of photos `queryAssets` lists for the same filter, whatever the filter (also `set_id`, `person_ids`, `person_any` and `face_cluster_id`), the sort and `group_by`. Use this sum as the total of a list. Each photo is counted once.
          */
         post: operations["getTimeline"];
         delete?: never;
@@ -432,13 +432,30 @@ export interface paths {
          *     1. Photos that show the people and, if `other_words` is not empty, match it by text.
          *     2. Other photos that match the whole query by text, as without recognised names. So a name
          *        that is also a tag, a place or an ordinary word still finds those photos.
-         *     3. Other photos that show the people, nearest to `other_words` by meaning.
+         *     3. Other photos that show the people and match `other_words` by meaning, nearest first.
+         *        Empty unless `semantic_status` is `used`.
          *
          *     If nobody is in a photo with all the others, groups 1 and 3 are empty; the answer is still 200.
          *
+         *     **Cut-off.** A photo found only by meaning is listed only if its similarity to the text is
+         *     at least 0.10 (strong), or at least 0.08 with `include_weak`. This holds with and without
+         *     recognised names. Photos found by text (`tag`, `person`, `place`, `description`, `file_name`)
+         *     are never cut. `weak_count` says how many more photos `include_weak` would find; `items` may
+         *     be empty while it is above 0, and the client then offers them. Weak photos rank last, so with
+         *     `total` at or above `limit` they would not be shown.
+         *
+         *     **Number and date order.** There is one page only. `total` is the number of photos found,
+         *     which may be more than the `items` returned. `sort` changes only the order of the returned
+         *     photos: the best `limit` photos are chosen first and then sorted by date.
+         *
+         *     **Only names.** When `other_words` is empty, the client can show all photos of the people,
+         *     without a limit and with the date strip, through `queryAssets` and `getTimeline`: the filter
+         *     of the search plus `person_any` with the person IDs of each entry of `people`. That list
+         *     holds only photos that show the people (group 1), not those of group 2.
+         *     To read only the names first, send `limit` 1: for a query of only names the server then skips
+         *     group 2, and `total_is_minimum` is always true.
+         *
          *     The search never waits longer than 3 seconds for the worker, and never fails because of it.
-         *     Results are ranked, so there is one page only and no total: show the number of items, as
-         *     "best N" when it equals `limit`.
          */
         post: operations["searchAssets"];
         delete?: never;
@@ -774,7 +791,7 @@ export interface paths {
         put?: never;
         /**
          * Merge this person into another. This cannot be undone.
-         * @description Runs `merge_persons` and queues `suggest_people` for the surviving person in the same transaction. Sends `person.changed` for both, and `resync` with `merge`.
+         * @description Runs `merge_persons` and queues `suggest_people` for the surviving person and `suggest_groups` in the same transaction. Sends `person.changed` for both, and `resync` with `merge`.
          */
         post: operations["mergePerson"];
         delete?: never;
@@ -792,7 +809,7 @@ export interface paths {
         };
         /**
          * Faces to review, best match first, then newest. Give at least one condition.
-         * @description Conditions combine with AND; none at all is 422 `validation_failed`. Typical uses: a person's confirmed faces (`person_id`, `status=confirmed`), suggestions for a person to review (`person_id`, `status=suggested`), all suggestions (`status=suggested`), a group (`cluster_id`), the faces of one photo (`asset_id`, also in `getAsset`), and unnamed faces outside any group (`status=none`, `ungrouped=true`). `suggested` faces come by `match_score`, highest first; all others newest first. Only faces of the active face model, on photos that are not hidden. A cluster ID from before a regrouping is 404.
+         * @description Conditions combine with AND; none at all is 422 `validation_failed`. Typical uses: a person's confirmed faces (`person_id`, `status=confirmed`), suggestions for a person to review (`person_id`, `status=suggested`), all suggestions (`status=suggested`), a group to review (`cluster_id`, `undecided=true`; not `status=none`, which leaves out faces that carry a suggestion), the faces of one photo (`asset_id`, also in `getAsset`), and unnamed faces outside any group (`status=none`, `ungrouped=true`). `suggested` faces come by `match_score`, highest first; all others newest first. Only faces of the active face model, on photos that are not hidden. A cluster ID from before a regrouping is 404.
          */
         get: operations["listFaces"];
         put?: never;
@@ -833,7 +850,7 @@ export interface paths {
         put?: never;
         /**
          * Name faces, reject suggestions, or mark strangers and false detections.
-         * @description Each item succeeds or fails on its own, so the answer is 200 even if some failed. `confirm` and `reject` need `person_id`; `reject` means "not this person" and is remembered. `clear` removes the decision. In the same transaction the server queues new suggestions (`suggest_people`): for each person a face was confirmed as, and for the photo of each face rejected or cleared. They arrive later, with `person.changed` (docs/architecture.md, "AI worker").
+         * @description Each item succeeds or fails on its own, so the answer is 200 even if some failed. `confirm` and `reject` need `person_id`; `reject` means "not this person" and is remembered. `clear` removes the decision. In the same transaction the server queues new suggestions (`suggest_people`): for each person a face was confirmed as, and for the photo of each face rejected or cleared. They arrive later, with `person.changed` (docs/architecture.md, "AI worker"). It also queues `suggest_groups`, which brings the suggested names of the groups up to date. A suggestion that arrives while somebody reviews a face changes its revision: on `revision_conflict` with a returned face that is still undecided, the client may send the decision again with the new revision.
          */
         post: operations["decideFaces"];
         delete?: never;
@@ -850,8 +867,12 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Groups of unnamed faces that look alike, largest first.
+         * Groups of unnamed faces that look alike, those with a suggested name first.
          * @description Made by `cluster_faces` on the AI worker; each run replaces every group and sends `face_clusters.changed`, after which old IDs are 404. Groups with fewer than two faces still undecided are left out. `sample_face_ids` are undecided faces of the group, highest detection score first. Faces found after the last run belong to no group until the next one.
+         *
+         *     A group with a `suggestion` comes first, highest `score` first; the others follow, largest first; ties by ID. A suggestion names nobody: "yes" is `decideFaceCluster` with `confirm`, "no" is `reject`, both with its `person_id`. Suggestions are brought up to date after faces are decided, people merged and groups replaced: usually within 30 seconds, in the background, with `face_cluster_suggestions.changed`. New groups have none until then. If that happens between two pages, groups can be repeated or left out; start again at the first page.
+         *
+         *     A face stays in its group until a person decides about it. Faces that carry a suggestion of their own (`person_status: suggested`) are undecided, so they count in `face_count` and `photo_count`, can be sample faces and are included in a decision about the group.
          */
         get: operations["listFaceClusters"];
         put?: never;
@@ -874,8 +895,12 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Name every undecided face in a group, or mark them all as strangers.
-         * @description A group never gains faces after it is made, so this cannot name a face you did not have the chance to see. Regrouping replaces all groups; an old ID then returns 404. `confirm` needs `person_id` (to name a new person, `createPerson` first) and queues `suggest_people` for that person in the same transaction.
+         * Name every undecided face in a group, say who it is not, or mark them all as strangers.
+         * @description A group never gains faces after it is made, so this cannot name a face you did not have the chance to see. Regrouping replaces all groups; an old ID then returns 404. Faces in `exclude_face_ids` are never changed. `confirm` and `reject` need `person_id`; `ignore` takes none.
+         *
+         *     `confirm` names the faces (to name a new person, `createPerson` first) and queues `suggest_people` for that person and `suggest_groups` in the same transaction. Left out, and counted in `skipped`: faces somebody said are not this person (unless `include_rejected`); faces on a photo where this person is already confirmed on another face; and, if the group has several faces on one photo, all but the one most like the group. They stay undecided in the group. To name such a face anyway, use `decideFaces`.
+         *
+         *     `reject` means "this group is not that person": it is stored for each face, as `reject` of `decideFaces`, so it also holds after regrouping. The faces stay undecided and in the group, their own suggestions of that person are removed, and the group gets the next best suggestion or none before the answer is sent. `changed` counts the faces newly refused, `skipped` those refused before or excluded. It cannot be undone with `undoChange`, but `confirm` with `include_rejected` names the faces after all.
          */
         post: operations["decideFaceCluster"];
         delete?: never;
@@ -1430,7 +1455,7 @@ export interface paths {
         put?: never;
         /**
          * Lease jobs. Waits up to wait_seconds if there are none.
-         * @description All jobs in one answer have the same type, so one model can do the batch: of the types asked for, the one whose best queued job has the highest priority (then the oldest), and up to `limit` of its jobs by priority, then age. An empty list is normal. Every call sets the worker's `last_seen_at` and `job_types`; a worker seen in the last 60 seconds counts as online. Loops, batch sizes and rotation: docs/architecture.md, "AI worker".
+         * @description All jobs in one answer have the same type, so one model can do the batch: of the types asked for, the one whose best queued job has the highest priority (then the oldest), and up to `limit` of its jobs by priority, then age. An empty list is normal. Every call sets the worker's `last_seen_at`, and its `job_types` to the types offered in the last 60 seconds by all its loops together; a worker seen in the last 60 seconds counts as online. Loops, batch sizes and rotation: docs/architecture.md, "AI worker".
          *
          *     `models` names the model the worker uses for each kind its job types need: `face` for `detect_faces` and `cluster_faces`, `embedding` for `embed_image` and `embed_text` (missing: 422 `validation_failed`). Before leasing, the server calls `use_ai_model` for each: the first model of a kind becomes the active one; if another model of that kind is active and already has results, the answer is 409 `model_mismatch` with `details` `{"kind", "active": ModelRef}`, no job is leased, and the worker must stop offering those job types until it is reconfigured. Captions (`caption`) are specified later.
          *
@@ -1651,10 +1676,12 @@ export interface components {
             set_id?: components["schemas"]["Id"];
             /** @description Has all of these tags (rejected ones do not count). */
             tag_ids?: components["schemas"]["Id"][];
-            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. Cannot say "one of these people". */
+            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. An unknown or deleted ID is nobody, so the filter then lists nothing. For "one of these people" use person_any. */
             person_ids?: components["schemas"]["Id"][];
+            /** @description For each entry, shows at least one of its people: `[[1, 2], [3]]` means (1 or 2) and 3. One person may satisfy several entries. An empty outer array is no condition. Merged people and `include_suggested_people` work as in `person_ids`; unknown or deleted IDs are nobody, so they are ignored beside known ones, and an entry with no known person lists nothing. Never 404. With `person_ids`, both conditions must hold. A saved view stores it as sent, as it does `person_ids`. */
+            person_any?: components["schemas"]["Id"][][];
             /**
-             * @description Also accept names that nobody has confirmed.
+             * @description Also accept names that nobody has confirmed; for person_ids and person_any.
              * @default false
              */
             include_suggested_people?: boolean;
@@ -1991,13 +2018,21 @@ export interface components {
         SearchPerson: {
             /** @description The words of the query that were read as this name, in search form (lower case), without the Hebrew prefix for "and". */
             text: string;
-            /** @description Who the name can be: people whose whole name it is first, then by name and ID. Merged people are given as the surviving person, with that person's name, each person once. At most 20 are listed; the search uses all of them. */
+            /** @description Who the name can be: people whose whole name it is first, then by name and ID. Merged people are given as the surviving person, with that person's name, each person once. At most 100 are listed, as many as an entry of the filter `person_any` takes; the search uses all. */
             persons: {
                 id: components["schemas"]["Id"];
                 name: string;
             }[];
-            /** @description How many people the name fits, also when more than 20. */
+            /** @description How many people the name fits, also when more than 100; `person_any` then cannot stand for the name. */
             person_count: number;
+        };
+        /** @description Only the best person is given, also if several fit. It is never applied without a person's `confirm`. Never a person who was refused for a quarter or more of the group's undecided faces, or who is already confirmed on the photos of that many. */
+        GroupSuggestion: {
+            /** @description Never a merged person. */
+            person_id: components["schemas"]["Id"];
+            person_name: string;
+            /** @description Cosine similarity of the group and the person's most similar confirmed face; at least the limit for suggestions (0.50 by default). */
+            score: number;
         };
         /** @enum {string} */
         PersonStatus: "none" | "suggested" | "confirmed" | "ignored" | "not_a_face";
@@ -2194,7 +2229,7 @@ export interface components {
             finished_at: string | null;
         };
         /** @enum {string} */
-        JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_places" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
+        JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_groups" | "suggest_places" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
         /** @enum {string} */
         JobStatus: "queued" | "running" | "done" | "failed" | "cancelled";
         Job: {
@@ -2221,6 +2256,7 @@ export interface components {
         WorkerInfo: {
             id: components["schemas"]["Id"];
             name: string;
+            /** @description Every type the worker offered in the last 60 seconds of its activity, over all its claim loops; not only those of its latest `claimJobs`. */
             job_types: components["schemas"]["WorkerJobType"][];
             /** Format: date-time */
             last_seen_at: string | null;
@@ -2370,6 +2406,10 @@ export interface components {
             data?: components["schemas"]["FaceClustersChangedEvent"];
         } | {
             /** @constant */
+            type?: "face_cluster_suggestions.changed";
+            data?: components["schemas"]["FaceClusterSuggestionsChangedEvent"];
+        } | {
+            /** @constant */
             type?: "question.changed";
             data?: components["schemas"]["Question"];
         } | {
@@ -2410,6 +2450,10 @@ export interface components {
              * @default false
              */
             deleted?: boolean;
+        };
+        /** @description The suggested names of some groups changed; the groups and their IDs are the same. Fetch listFaceClusters again, and keep an open group open. */
+        FaceClusterSuggestionsChangedEvent: {
+            changed_count: number;
         };
         /** @description All groups were replaced; earlier cluster IDs are gone. Fetch listFaceClusters again. */
         FaceClustersChangedEvent: {
@@ -3188,11 +3232,22 @@ export interface operations {
                     filter?: components["schemas"]["AssetFilter"];
                     /** @default 200 */
                     limit?: number;
+                    /**
+                     * @description True: also photos found only by meaning with a similarity from 0.08 up to 0.10.
+                     * @default false
+                     */
+                    include_weak?: boolean;
+                    /**
+                     * @description Order of the returned photos. `best`: as described above. `taken_desc` and `taken_asc`: the same photos by date, ordered as `AssetSort` (undated last, ties by ID); the groups are then mixed.
+                     * @default best
+                     * @enum {string}
+                     */
+                    sort?: "best" | "taken_desc" | "taken_asc";
                 };
             };
         };
         responses: {
-            /** @description Best matches first. */
+            /** @description The best matches, in the order of `sort`. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3205,9 +3260,15 @@ export interface operations {
                         other_words: string;
                         items: {
                             asset: components["schemas"]["AssetSummary"];
-                            /** @description Why the photo is listed. `person` is always there when the photo shows the recognised people; the others come from `other_words` or the whole query. */
+                            /** @description Why the photo is listed. `person` is always there when the photo shows the recognised people; the others come from `other_words` or the whole query. `meaning` only if the similarity reaches the cut-off in use. */
                             matched: ("meaning" | "tag" | "person" | "place" | "description" | "file_name")[];
                         }[];
+                        /** @description Photos found with the cut-off in use, each counted once; never less than the number of `items`. The server looks at no more than 1,000 photos found by text and 1,000 by meaning. */
+                        total: number;
+                        /** @description True: there may be more photos than `total`, because one of those limits was reached or the index scan ended early. Show it with a plus, for example "1,000+". */
+                        total_is_minimum: boolean;
+                        /** @description Photos that `include_weak` would add to `total` (at least this many). 0 when `include_weak` is true or `semantic_status` is not `used`. */
+                        weak_count: number;
                         /** @enum {string} */
                         semantic_status: "used" | "worker_offline" | "timeout" | "not_ready" | "not_needed";
                     };
@@ -4006,6 +4067,8 @@ export interface operations {
                 cluster_id?: components["schemas"]["Id"];
                 asset_id?: components["schemas"]["Id"];
                 status?: components["schemas"]["PersonStatus"];
+                /** @description True: only faces nobody has decided (`none` and `suggested`; `decided_by` is null). */
+                undecided?: boolean;
                 /** @description True for faces in no group only. */
                 ungrouped?: boolean;
                 cursor?: components["parameters"]["Cursor"];
@@ -4133,6 +4196,8 @@ export interface operations {
                             /** @description Photos that `queryAssets` lists for the filter `face_cluster_id` = this group and nothing else. Can be 0 if the files are all missing. */
                             photo_count: number;
                             sample_face_ids: components["schemas"]["Id"][];
+                            /** @description The person this group looks most like; null if nobody is close enough. */
+                            suggestion: components["schemas"]["GroupSuggestion"] | null;
                         }[];
                         next_cursor: string | null;
                     };
@@ -4155,9 +4220,14 @@ export interface operations {
             content: {
                 "application/json": {
                     /** @enum {string} */
-                    action: "confirm" | "ignore";
+                    action: "confirm" | "reject" | "ignore";
                     person_id?: components["schemas"]["Id"];
                     exclude_face_ids?: components["schemas"]["Id"][];
+                    /**
+                     * @description With `confirm` only (else 422): also name faces that somebody said are not this person. The client asks first.
+                     * @default false
+                     */
+                    include_rejected?: boolean;
                 };
             };
         };

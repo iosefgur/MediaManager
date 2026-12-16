@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 import { errorMessage } from '../api/errors';
 import type { EditorList, LaunchStyle } from '../lib/editors';
-import { addEditor, detectEditors, listEditors, removeEditor, setDefaultEditor } from '../platform/editors';
+import { addEditor, editingAvailable, detectEditors, listEditors, removeEditor, setDefaultEditor } from '../platform/editors';
 import { toastError } from './toast';
 
 const DETECTED_KEY = 'mm.editors.detected';
@@ -35,7 +35,8 @@ export const useEditors = create<EditorsState>((set, get) => ({
       } catch {
         // Fine: then it looks each time.
       }
-      if (first && list.editors.length === 0) await get().detect();
+      // Only the desktop app has editors to look for; in a browser this would only raise an error toast.
+      if (first && list.editors.length === 0 && editingAvailable()) await get().detect();
     } catch {
       set({ loaded: true });
     }
