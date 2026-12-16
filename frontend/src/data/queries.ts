@@ -22,19 +22,44 @@ export function browsePage(filter: AssetFilter, sort: AssetSort): FetchPage {
   };
 }
 
-export type SemanticStatus = 'used' | 'worker_offline' | 'timeout' | 'not_ready';
+export type SemanticStatus = 'used' | 'worker_offline' | 'timeout' | 'not_ready' | 'not_needed';
+
+/** One name the server read in the query. With several persons the name fits all of them. */
+export interface SearchedPerson {
+  text: string;
+  persons: { id: number; name: string }[];
+  personCount: number;
+}
+
+/** What a search did, as the server reports it. `people` and `otherWords` are empty from an older server. */
+export interface SearchInfo {
+  query: string;
+  status: SemanticStatus;
+  people: SearchedPerson[];
+  /** True when the server sent `people` and `other_words`; false for an older server. */
+  reads: boolean;
+  /** What was searched besides the names (the whole query from an older server). */
+  otherWords: string;
+  count: number;
+}
 
 /** Search returns one ranked page, so there is no cursor. */
-export function searchPage(
-  query: string,
-  filter: AssetFilter,
-  onStatus: (status: SemanticStatus) => void,
-): FetchPage {
+export function searchPage(query: string, filter: AssetFilter, onResult: (info: SearchInfo) => void): FetchPage {
   return async (_cursor, signal) => {
     const result = await call(
       api.POST('/search', { body: { query, filter: normalizeFilter(filter), limit: 500 }, signal }),
     );
-    onStatus(result.semantic_status);
+    // A server from before names in searches sends neither field.
+    const raw = result as { people?: { text: string; persons: { id: number; name: string }[]; person_count: number }[]; other_words?: string };
+    const reads = Array.isArray(raw.people) && typeof raw.other_words === 'string';
+    onResult({
+      query,
+      status: result.semantic_status,
+      reads,
+      people: reads ? raw.people!.map((p) => ({ text: p.text, persons: p.persons, personCount: p.person_count })) : [],
+      otherWords: reads ? raw.other_words! : query,
+      count: result.items.length,
+    });
     return { items: result.items.map((i) => i.asset), next: null, prev: null };
   };
 }

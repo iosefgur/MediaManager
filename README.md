@@ -31,9 +31,13 @@ Requirements: Docker Desktop, Python 3.12, Node.js, Rust (for building the app).
 
 0. Copy `config.example.psd1` to `config.local.psd1` and set `LibraryRoot` (the photo library, for example a NAS share `\\nas\photos`) and `DataDir` (a local folder for everything the app creates). Git ignores `config.local.psd1`.
 1. `install.bat`: creates the database container, the Python environment and the app (run again after updates).
-2. `server_start.bat`: starts the database and the API on port 8775.
-3. `client_start.bat`: opens the desktop app.
-4. `worker_start.bat` (optional): starts the AI worker for search and faces. The first run registers the worker with the admin account. Models are downloaded with `python -m backend.ai.worker.fetch_models` into a folder outside the repository.
+2. `media_mgr_start.bat`: starts whatever is not running yet (database, server, AI worker) and opens the app. `-NoWorker` leaves the worker out, `-Check` only reports.
+
+Or start the parts one by one:
+
+- `server_start.bat`: starts the database and the API on port 8775.
+- `client_start.bat`: opens the desktop app.
+- `worker_start.bat` (optional): starts the AI worker for search and faces. The first run registers the worker with the admin account. Models are downloaded with `python -m backend.ai.worker.fetch_models` into a folder outside the repository.
 
 Other scripts are in `tools/app/`: `scan.ps1` (full library scan), `requeue.ps1` (queue failed or missing jobs again; `-DryRun` counts first), `stop.ps1`.
 

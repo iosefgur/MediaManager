@@ -27,6 +27,9 @@ import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
 import { LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
 
+/** The filter `person_ids` takes at most this many people. */
+const MAX_TOGETHER = 20;
+
 type View = 'people' | 'groups' | 'suggestions';
 const VIEWS: View[] = ['people', 'groups', 'suggestions'];
 const VIEW_LABEL = { people: 'peopleNamed', groups: 'peopleGroups', suggestions: 'peopleSuggestions' } as const;
@@ -656,8 +659,21 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
   const people = useRemote(async (signal) => (await call(api.GET('/people', { signal }))).items, [epoch, reloadKey]);
   const [adding, setAdding] = useState(false);
   const showPerson = useBrowse((s) => s.showPerson);
-  const shownId = useBrowse((s) => (s.filter.person_ids?.length === 1 ? s.filter.person_ids[0] : undefined));
-  const marked = shownId ?? lastId;
+  const showPeople = useBrowse((s) => s.showPeople);
+  const shownIds = useBrowse((s) => s.filter.person_ids);
+  const shownOnly = shownIds?.length === 1 ? shownIds[0] : undefined;
+  const marked = shownOnly ?? lastId;
+  // Choosing several people to see together: for viewing only, it changes no name, face or group.
+  const [choosing, setChoosing] = useState(false);
+  const [chosen, setChosen] = useState<number[]>([]);
+  const toggleButton = useRef<HTMLButtonElement>(null);
+  const atLimit = chosen.length >= MAX_TOGETHER;
+  const toggle = (id: number) => setChosen((c) => (c.includes(id) ? c.filter((x) => x !== id) : c.length >= MAX_TOGETHER ? c : [...c, id]));
+  // A person who was merged or removed in the meantime is no longer chosen.
+  useEffect(() => {
+    const data = people.data;
+    if (data) setChosen((c) => (c.every((id) => data.some((p) => p.id === id)) ? c : c.filter((id) => data.some((p) => p.id === id))));
+  }, [people.data]);
   const menu = (p: Person): MenuItem[] => [
     { id: 'person-show', label: t('peopleShowPhotosN', { count: p.photo_count }), disabled: p.photo_count === 0, onSelect: () => showPerson(p.id) },
     { id: 'person-open', label: t('peopleOpenItem'), onSelect: () => onOpen(p) },
@@ -676,6 +692,44 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
         + {t('peopleNew')}
       </button>
       {people.data?.length === 0 && <p className="hint">{t('peopleNone')}</p>}
+      {(people.data?.length ?? 0) > 1 && (
+        <button
+          type="button"
+          data-testid="people-choose"
+          ref={toggleButton}
+          aria-pressed={choosing}
+          onClick={() => {
+            setChoosing(!choosing);
+            if (choosing) setChosen([]);
+          }}
+        >
+          {choosing ? t('peopleChooseDone') : t('peopleChoose')}
+        </button>
+      )}
+      {choosing && (
+        <div className="choose-bar" role="group" aria-label={t('peopleChooseGroup')} data-testid="people-choose-bar">
+          <p className="hint">{t('peopleChooseHint')}</p>
+          <div className="row wrap">
+            <strong aria-live="polite" data-testid="people-chosen-count">
+              {t('peopleChosenCount', { count: chosen.length })}
+            </strong>
+            <button
+              type="button"
+              className="primary"
+              data-testid="people-show-together"
+              disabled={chosen.length < 2}
+              title={chosen.length < 2 ? t('peopleChooseNeedTwo') : undefined}
+              onClick={() => showPeople(chosen)}
+            >
+              {chosen.length < 2 ? t('peopleShowTogether') : t('peopleShowTogetherN', { count: chosen.length })}
+            </button>
+            <button type="button" data-testid="people-choose-clear" disabled={chosen.length === 0} onClick={() => { setChosen([]); toggleButton.current?.focus(); }}>
+              {t('peopleChooseClear')}
+            </button>
+          </div>
+          {atLimit && <p className="hint" role="status">{t('peopleChosenLimit', { max: MAX_TOGETHER })}</p>}
+        </div>
+      )}
       <ul className="plain people-rows">
         {people.data?.map((p) => (
           <li key={p.id}>
@@ -685,12 +739,18 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
               className={`person-row${p.id === marked ? ' current' : ''}`}
               data-testid="person-row"
               data-person-id={p.id}
-              data-shown={p.id === shownId ? 'true' : undefined}
-              aria-current={p.id === marked ? 'true' : undefined}
-              onClick={() => onOpen(p)}
+              data-shown={shownIds?.includes(p.id) ? 'true' : undefined}
+              aria-current={!choosing && p.id === marked ? 'true' : undefined}
+              role={choosing ? 'checkbox' : undefined}
+              aria-checked={choosing ? chosen.includes(p.id) : undefined}
+              aria-disabled={choosing && atLimit && !chosen.includes(p.id) ? true : undefined}
+              aria-label={choosing ? t('peopleChooseRow', { name: p.name }) : undefined}
+              data-chosen={choosing && chosen.includes(p.id) ? 'true' : undefined}
+              onClick={() => (choosing ? toggle(p.id) : onOpen(p))}
               onContextMenu={(e) => showMenu(e, menu(p))}
               onKeyDown={(e) => menuKey(e, menu(p))}
             >
+              {choosing && <span className="tick" aria-hidden="true">{chosen.includes(p.id) ? '☑' : '☐'}</span>}
               {p.cover_face_id !== null ? <LazyFaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
               <span dir="auto" className="name">
                 {p.name}

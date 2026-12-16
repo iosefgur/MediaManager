@@ -80,10 +80,12 @@ async def test_text_matches_tags_people_places_descriptions_files(client, users,
                                 " VALUES (:a, 'human', :p, 'confirmed', :u, now())"), {"p": town, "a": placed, "u": users["ann"][0]})
     try:
         r = await search(client, users, "ZEBRA")
-        assert r["semantic_status"] == "not_ready"
+        # "Zebra Quark" has a confirmed face, so "zebra" reads as a name: names only, nothing embedded
+        assert r["semantic_status"] == "not_needed" and r["other_words"] == ""
         found = by_id(r)
         assert found == {zebra: ["file_name"], tagged: ["tag"], described: ["description"], placed: ["place"],
                          named: ["person"]}
+        assert [i["asset"]["id"] for i in r["items"]][0] == named  # photos of the person come first
         assert hidden not in found and other not in found
         # the order: people and tags before places and file names
         order = [i["asset"]["id"] for i in r["items"]]

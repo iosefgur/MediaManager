@@ -24,6 +24,8 @@ interface BrowseState {
   chooseFolder: (id: number, includeSubfolders?: boolean) => void;
   /** Show one person's photos: like chooseFolder, drops every other filter, the set, the search and the duplicate or similar view. */
   showPerson: (id: number) => void;
+  /** Show the photos with all of these people (at most 20): the same reset as `showPerson`. */
+  showPeople: (ids: number[]) => void;
   /** Show the photos of one group of unnamed faces, the same way. `count` (faces) is for the chip. */
   showGroup: (id: number, count?: number) => void;
   /** The shown group is gone (rebuilt): show all photos, with a short message when `notify`. */
@@ -64,6 +66,14 @@ export const useBrowse = create<BrowseState>((set) => ({
   showPerson: (id) =>
     set((s) => ({
       filter: { ...DEFAULT_FILTER, person_ids: [id] },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      search: '',
+      mode: 'browse',
+      similarTo: null,
+    })),
+  showPeople: (ids) =>
+    set((s) => ({
+      filter: { ...DEFAULT_FILTER, person_ids: [...new Set(ids)].slice(0, 20) },
       sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
       search: '',
       mode: 'browse',

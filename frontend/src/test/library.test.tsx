@@ -182,6 +182,18 @@ describe('the same menu in every view', () => {
   });
 });
 
+describe('an empty list of several people', () => {
+  it('says they are never together, unless another filter could be the cause', async () => {
+    post.mockImplementation((path: string) => (path === '/assets/query' ? ok({ items: [], next_cursor: null, prev_cursor: null }) : ok({ items: [], buckets: [], undated_count: 0 })));
+    get.mockImplementation(() => ok({ items: [{ id: 1, name: 'Anna' }, { id: 2, name: 'Ben' }] }));
+    act(() => useBrowse.getState().showPeople([1, 2]));
+    render(<Library />);
+    await waitFor(() => expect(screen.getByText(/No photo shows .* together/)).toBeInTheDocument());
+    act(() => useBrowse.getState().patchFilter({ favourite: true }));
+    await waitFor(() => expect(screen.getByText('No photos match.')).toBeInTheDocument());
+  });
+});
+
 describe('a face leads to its photo', () => {
   it('shows the person first when they are not shown, then selects the photo', async () => {
     render(<Library />);

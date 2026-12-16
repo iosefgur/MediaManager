@@ -634,11 +634,34 @@ paths:
       summary: Search by free text. Changes nothing.
       description: |
         Always searches tags, people, places, descriptions and file names. Also searches by meaning
-        (SigLIP) when the query can be embedded; `semantic_status` tells the client which happened:
-        - `used`: the AI worker embedded the query, or it was cached from an earlier search.
+        (SigLIP) when there is text to embed; `semantic_status` tells the client which happened:
+        - `used`: the AI worker embedded the text, or it was cached from an earlier search.
         - `worker_offline`: no worker can do it now. Results are text matches only.
         - `timeout`: the worker did not answer in 3 seconds. Searching again soon will usually work.
         - `not_ready`: no photo has an embedding of the active search model yet.
+        - `not_needed`: the query holds only people's names, so nothing was embedded and nothing was
+          waited for. This value comes before all others. It is not a problem to report to the user.
+
+        **People's names.** Names of people with at least one confirmed face are recognised in the
+        query, in full or by whole words of the name, the longest match first ("Anna Levi" before
+        "Anna"). Connecting words and punctuation around names are ignored, in English and Hebrew,
+        also the Hebrew "and" written as a prefix of the name. The exact rules are in
+        docs/architecture.md, "People's names in a search". `people` returns the recognised names and
+        `other_words` the rest of the query. A photo shows the people if it has, for every entry of
+        `people`, a confirmed face of one of its persons (merged people included, as in the filter
+        `person_ids`; `include_suggested_people` does not change this). `filter` applies to every
+        result as well.
+
+        **Order.** Without recognised names: text matches of the whole query and matches by meaning
+        together, by score. With recognised names, in this order, each photo once:
+        1. Photos that show the people and, if `other_words` is not empty, match it by text.
+        2. Other photos that match the whole query by text, as without recognised names. So a name
+           that is also a tag, a place or an ordinary word still finds those photos.
+        3. Other photos that show the people, nearest to `other_words` by meaning. Empty unless
+           `semantic_status` is `used`: without an embedding of `other_words` there is nothing to
+           rank them by.
+
+        If nobody is in a photo with all the others, groups 1 and 3 are empty; the answer is still 200.
 
         The search never waits longer than 3 seconds for the worker, and never fails because of it.
         Results are ranked, so there is one page only and no total: show the number of items, as
@@ -663,8 +686,20 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items, semantic_status]
+                required: [items, semantic_status, people, other_words]
                 properties:
+                  people:
+                    type: array
+                    maxItems: 20
+                    description: >-
+                      The names recognised in the query, in the order of the query; empty if none. A
+                      photo must match every entry, through any one of the persons of the entry.
+                    items: { $ref: '#/components/schemas/SearchPerson' }
+                  other_words:
+                    type: string
+                    description: >-
+                      What was searched by text and meaning besides the people, in search form (lower
+                      case). Empty if the query holds only names; the whole query if `people` is empty.
                   items:
                     type: array
                     items:
@@ -675,8 +710,11 @@ paths:
                         matched:
                           type: array
                           minItems: 1
+                          description: >-
+                            Why the photo is listed. `person` is always there when the photo shows the
+                            recognised people; the others come from `other_words` or the whole query.
                           items: { type: string, enum: [meaning, tag, person, place, description, file_name] }
-                  semantic_status: { type: string, enum: [used, worker_offline, timeout, not_ready] }
+                  semantic_status: { type: string, enum: [used, worker_offline, timeout, not_ready, not_needed] }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Invalid' }
@@ -2702,7 +2740,7 @@ components:
         include_subfolders: { type: boolean, default: true }
         set_id: { $ref: '#/components/schemas/Id' }
         tag_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: Has all of these tags (rejected ones do not count). }
-        person_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: Shows all of these people. }
+        person_ids: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/Id' }, description: 'Shows all of these people, in any number of faces. A merged person stands for the surviving one. Cannot say "one of these people".' }
         include_suggested_people: { type: boolean, default: false, description: Also accept names that nobody has confirmed. }
         face_cluster_id:
           $ref: '#/components/schemas/Id'
@@ -3050,6 +3088,31 @@ components:
             Photos that `queryAssets` lists for the filter `person_ids` = [this person] and nothing
             else: confirmed faces only, each photo once, without photos whose files are all missing.
         revision: { $ref: '#/components/schemas/Revision' }
+    SearchPerson:
+      type: object
+      required: [text, persons, person_count]
+      description: >-
+        One name recognised in a search. With several persons the name fits all of them and any one of
+        them is enough ("Anna" when there are two Annas). To narrow it, the client lets the user pick
+        one and puts that person in the filter `person_ids` instead of the name: it searches again for
+        the `text` of the other names and `other_words`, separated by commas, or uses `queryAssets` if nothing is left.
+      properties:
+        text: { type: string, description: 'The words of the query that were read as this name, in search form (lower case), without the Hebrew prefix for "and".' }
+        persons:
+          type: array
+          minItems: 1
+          maxItems: 20
+          description: >-
+            Who the name can be: people whose whole name it is first, then by name and ID. Merged people
+            are given as the surviving person, with that person's name, each person once. At most 20 are
+            listed; the search uses all of them.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { $ref: '#/components/schemas/Id' }
+              name: { type: string }
+        person_count: { type: integer, minimum: 1, description: 'How many people the name fits, also when more than 20.' }
     PersonStatus: { type: string, enum: [none, suggested, confirmed, ignored, not_a_face] }
     Box:
       type: object

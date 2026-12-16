@@ -409,11 +409,32 @@ export interface paths {
         /**
          * Search by free text. Changes nothing.
          * @description Always searches tags, people, places, descriptions and file names. Also searches by meaning
-         *     (SigLIP) when the query can be embedded; `semantic_status` tells the client which happened:
-         *     - `used`: the AI worker embedded the query, or it was cached from an earlier search.
+         *     (SigLIP) when there is text to embed; `semantic_status` tells the client which happened:
+         *     - `used`: the AI worker embedded the text, or it was cached from an earlier search.
          *     - `worker_offline`: no worker can do it now. Results are text matches only.
          *     - `timeout`: the worker did not answer in 3 seconds. Searching again soon will usually work.
          *     - `not_ready`: no photo has an embedding of the active search model yet.
+         *     - `not_needed`: the query holds only people's names, so nothing was embedded and nothing was
+         *       waited for. This value comes before all others. It is not a problem to report to the user.
+         *
+         *     **People's names.** Names of people with at least one confirmed face are recognised in the
+         *     query, in full or by whole words of the name, the longest match first ("Anna Levi" before
+         *     "Anna"). Connecting words and punctuation around names are ignored, in English and Hebrew,
+         *     also the Hebrew "and" written as a prefix of the name. The exact rules are in
+         *     docs/architecture.md, "People's names in a search". `people` returns the recognised names and
+         *     `other_words` the rest of the query. A photo shows the people if it has, for every entry of
+         *     `people`, a confirmed face of one of its persons (merged people included, as in the filter
+         *     `person_ids`; `include_suggested_people` does not change this). `filter` applies to every
+         *     result as well.
+         *
+         *     **Order.** Without recognised names: text matches of the whole query and matches by meaning
+         *     together, by score. With recognised names, in this order, each photo once:
+         *     1. Photos that show the people and, if `other_words` is not empty, match it by text.
+         *     2. Other photos that match the whole query by text, as without recognised names. So a name
+         *        that is also a tag, a place or an ordinary word still finds those photos.
+         *     3. Other photos that show the people, nearest to `other_words` by meaning.
+         *
+         *     If nobody is in a photo with all the others, groups 1 and 3 are empty; the answer is still 200.
          *
          *     The search never waits longer than 3 seconds for the worker, and never fails because of it.
          *     Results are ranked, so there is one page only and no total: show the number of items, as
@@ -1630,7 +1651,7 @@ export interface components {
             set_id?: components["schemas"]["Id"];
             /** @description Has all of these tags (rejected ones do not count). */
             tag_ids?: components["schemas"]["Id"][];
-            /** @description Shows all of these people. */
+            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. Cannot say "one of these people". */
             person_ids?: components["schemas"]["Id"][];
             /**
              * @description Also accept names that nobody has confirmed.
@@ -1965,6 +1986,18 @@ export interface components {
             /** @description Photos that `queryAssets` lists for the filter `person_ids` = [this person] and nothing else: confirmed faces only, each photo once, without photos whose files are all missing. */
             photo_count: number;
             revision: components["schemas"]["Revision"];
+        };
+        /** @description One name recognised in a search. With several persons the name fits all of them and any one of them is enough ("Anna" when there are two Annas). To narrow it, the client lets the user pick one and puts that person in the filter `person_ids` instead of the name: it searches again for the `text` of the other names and `other_words`, separated by commas, or uses `queryAssets` if nothing is left. */
+        SearchPerson: {
+            /** @description The words of the query that were read as this name, in search form (lower case), without the Hebrew prefix for "and". */
+            text: string;
+            /** @description Who the name can be: people whose whole name it is first, then by name and ID. Merged people are given as the surviving person, with that person's name, each person once. At most 20 are listed; the search uses all of them. */
+            persons: {
+                id: components["schemas"]["Id"];
+                name: string;
+            }[];
+            /** @description How many people the name fits, also when more than 20. */
+            person_count: number;
         };
         /** @enum {string} */
         PersonStatus: "none" | "suggested" | "confirmed" | "ignored" | "not_a_face";
@@ -3166,12 +3199,17 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /** @description The names recognised in the query, in the order of the query; empty if none. A photo must match every entry, through any one of the persons of the entry. */
+                        people: components["schemas"]["SearchPerson"][];
+                        /** @description What was searched by text and meaning besides the people, in search form (lower case). Empty if the query holds only names; the whole query if `people` is empty. */
+                        other_words: string;
                         items: {
                             asset: components["schemas"]["AssetSummary"];
+                            /** @description Why the photo is listed. `person` is always there when the photo shows the recognised people; the others come from `other_words` or the whole query. */
                             matched: ("meaning" | "tag" | "person" | "place" | "description" | "file_name")[];
                         }[];
                         /** @enum {string} */
-                        semantic_status: "used" | "worker_offline" | "timeout" | "not_ready";
+                        semantic_status: "used" | "worker_offline" | "timeout" | "not_ready" | "not_needed";
                     };
                 };
             };

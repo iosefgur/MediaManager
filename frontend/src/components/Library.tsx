@@ -3,12 +3,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, call } from '../api/client';
 import { ApiError, errorMessage } from '../api/errors';
 import type { AssetSort, AssetSummary } from '../api/types';
-import { browsePage, duplicatesPage, searchPage, similarPage, type SemanticStatus } from '../data/queries';
+import { browsePage, duplicatesPage, searchPage, similarPage, type SearchInfo } from '../data/queries';
 import { useGroupGuard } from '../data/groupGuard';
 import { usePager } from '../data/pager';
 import { useTimeline } from '../data/timeline';
+import { usePersonNames } from '../data/personNames';
+import { joinNames } from '../lib/peopleText';
 import { t, type StringKey } from '../i18n/strings';
-import { filterKey } from '../lib/filter';
+import { DEFAULT_FILTER, filterKey } from '../lib/filter';
 import { countInfo } from '../lib/listCount';
 import { clampThumb } from '../lib/thumbSize';
 import { loadPrefs, savePrefs } from '../platform/prefs';
@@ -33,6 +35,7 @@ import { FilterChips, useFilterChips } from './FilterChips';
 import { FolderTitle } from './FolderTitle';
 import { LibraryToolbar } from './LibraryToolbar';
 import { Grid } from './Grid';
+import { SearchReading } from './SearchReading';
 import { Slideshow } from './Slideshow';
 import { Viewer } from './Viewer';
 
@@ -41,7 +44,7 @@ export function Library() {
   useFolderKeys();
   const { filter, sort, search, mode, similarTo } = useBrowse();
   const epoch = useLive((s) => s.epoch);
-  const [semantic, setSemantic] = useState<SemanticStatus | null>(null);
+  const [searchInfo, setSearchInfo] = useState<SearchInfo | null>(null);
   const [cell, setCell] = useState(loadPrefs().thumbSize);
   const showFilters = useUi((s) => s.filtersOpen);
   const setShowFilters = useUi((s) => s.setFilters);
@@ -66,7 +69,7 @@ export function Library() {
         : mode === 'duplicates'
         ? duplicatesPage()
         : search
-          ? searchPage(search, filter, setSemantic)
+          ? searchPage(search, filter, setSearchInfo)
           : browsePage(filter, sort),
     // `key` stands for mode, search, sort and filter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -79,12 +82,16 @@ export function Library() {
   pagerRef.current = pager;
   const dateSorted = !inSet && !search && mode === 'browse' && (sort === 'taken_desc' || sort === 'taken_asc');
   const timeline = useTimeline(filter, mode === 'browse' && !search, epoch);
+  // Several people and nothing else asked: an empty list means they are never together.
+  const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey(filter) === filterKey({ ...DEFAULT_FILTER, person_ids: filter.person_ids });
+  const togetherNames = usePersonNames(filter.person_ids ?? []);
+  const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : t('noPhotos');
   const count = countInfo({ mode, search: !!search, total: timeline?.total ?? null, loaded: items.length, more: pager.hasMore });
 
   useEffect(() => {
     useSelection.getState().clear();
     useSelection.getState().setCursor(0);
-    if (!search) setSemantic(null);
+    if (!search) setSearchInfo(null);
   }, [key, search]);
 
   // Photos on screen that changed elsewhere: fetch their summaries again, in one go.
@@ -462,11 +469,7 @@ export function Library() {
           <FilterBar />
         </div>
       )}
-      {semantic && semantic !== 'used' && (
-        <p className="banner" role="status">
-          {t(`semantic_${semantic}` as StringKey)}
-        </p>
-      )}
+      <SearchReading info={searchInfo} search={search} />
       {inSet && sort === 'set_order' && <p className="hint pad">{t('reorderHint')}</p>}
       {selected.size > 0 && (
         <div className="selection-bar" role="toolbar" aria-label={t('selected', { count: selected.size })}>
@@ -522,7 +525,7 @@ export function Library() {
         onOpen={open}
         reorderable={inSet && sort === 'set_order'}
         onMove={(ids, before) => void moveInSet(ids, before)}
-        emptyText={t('noPhotos')}
+        emptyText={emptyText}
         showCopies={mode === 'duplicates'}
         onCellChange={changeCell}
         apiRef={gridApi}

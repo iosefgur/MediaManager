@@ -61,7 +61,8 @@ export const useFaceFocus = create<{ chosen: number | null; asset: number | null
 
 /** The main window already lists exactly this person's or group's photos (other filters may be on). */
 export function scopeShown(filter: AssetFilter, scope: RevealScope): boolean {
-  if ('person' in scope) return filter.person_ids?.length === 1 && filter.person_ids[0] === scope.person && filter.face_cluster_id === undefined;
+  if ('person' in scope) // Several people shown together are not one person's photos: the face then shows that person alone.
+  return filter.person_ids?.length === 1 && filter.person_ids[0] === scope.person && filter.face_cluster_id === undefined;
   if ('group' in scope) return filter.face_cluster_id === scope.group;
   return true;
 }

@@ -2,6 +2,7 @@ import { Fragment, useEffect, type ReactNode } from 'react';
 
 import { api, call } from '../api/client';
 import { usePersonNames } from '../data/personNames';
+import { allNames, joinNames } from '../lib/peopleText';
 import { t } from '../i18n/strings';
 import { countText, type CountInfo } from '../lib/listCount';
 import { folderTitleText } from '../lib/folderTitle';
@@ -90,12 +91,17 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
 
   let title: string;
   let trail: string[] = [];
+  let fullTitle: string | undefined;
   if (mode === 'similar') title = t('similarTitle');
   else if (mode === 'duplicates') title = t('duplicates');
   else if (search) title = t('titleSearch', { text: search });
   else if (setId !== undefined) title = setNames[setId] ?? t('titleSetFallback');
   else if (filter.face_cluster_id !== undefined) title = t('titleGroup');
-  else if (filter.person_ids && filter.person_ids.length > 0 && folderId === undefined) title = filter.person_ids.map(personName).join(', ');
+  else if (filter.person_ids && filter.person_ids.length > 0 && folderId === undefined) {
+    const names = filter.person_ids.map(personName);
+    title = joinNames(names);
+    fullTitle = allNames(names);
+  }
   else if (folderId !== undefined) {
     trail = folderTrail(folders, folderId);
     title = followDay ? formatDay(followDay) : folderTitleText(trail, t('titleUnknownFolder'));
@@ -120,7 +126,7 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
   return (
     <div className="folder-title" data-testid="folder-title" role="group" aria-label={t('folderTitleLabel')}>
       <div className="lt-main">
-        <h2 dir="auto" data-testid="folder-title-text" title={title}>
+        <h2 dir="auto" data-testid="folder-title-text" title={fullTitle ?? title}>
           {title}
         </h2>
         <div className="lt-sub">

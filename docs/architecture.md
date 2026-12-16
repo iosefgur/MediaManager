@@ -238,7 +238,7 @@ A runner uses only the SQL functions: `enqueue_job`, `claim_jobs`, `heartbeat_jo
 | `detect_faces`, `embed_image`, `describe_image` | PC | `asset:<id>` (`asset:<id>:gemini`) | Previews ready (`describe_image` jobs wait in the queue until captions are built) |
 | `cluster_faces` | PC | `library` | The NAS runner, every 6 hours, if there are new undecided faces ("AI worker") |
 | `answer_question` | PC | `question:<id>` | `askQuestion` |
-| `embed_text` | PC | `mm_search_key(query)` | `searchAssets`, when the query has no stored embedding |
+| `embed_text` | PC | The text to embed: `mm_search_key(query)`, or `other_words` if people were recognised | `searchAssets`, when that text has no stored embedding |
 
 The enqueue belongs in the same transaction as the change that causes it.
 
@@ -268,7 +268,7 @@ Code that stores worker results and makes suggestions runs on the NAS inside the
 - **Search model** (decided 2026-12-13): SigLIP 2 base fp32 for both the image and the text model, so photo and query embeddings come from the same weights. The int8 text model is rejected (see "Measurements"). One `ai_models` row of kind `embedding` covers both halves (`siglip2-base-patch16-224`, version `fp32-1`), so photo and query embeddings of one model row always match.
 - **Vector queries** must use the indexed expression, and filter by `model_id`: `ORDER BY embedding::halfvec(512) <=> $1::halfvec(512)` with `person_status = 'confirmed'`, or `halfvec(768)` for photos. Set `hnsw.iterative_scan = relaxed_order` so filters still return enough rows.
 - **Model change:** results of both versions can coexist in the tables, but only the active model of a kind is used and accepted (`use_ai_model`, "AI worker"). Changing a model that already has results needs an admin operation and a re-run that are not designed yet; until then the worker's model must stay as it is.
-- **Text search:** if the query is in `query_embeddings`, use it. Otherwise, if a worker that offers `embed_text` was seen in the last 60 seconds, enqueue the job and wait up to 3 seconds. Text matching always runs. `semantic_status` tells the client what happened. Keep the 5,000 most recently used queries.
+- **Text search:** people's names are read first ("People's names in a search"); the rest is the text to embed, and a query of names only needs none of this. If the text is in `query_embeddings`, use it. Otherwise, if a worker that offers `embed_text` was seen in the last 60 seconds, enqueue the job and wait up to 3 seconds. Text matching always runs. `semantic_status` tells the client what happened. Keep the 5,000 most recently used queries.
 - **Questions about a group** store one representative face. Do not ask about a group if any of its faces has a dismissed question.
 - **Captions** are English only for now: the server sends `languages: ["en"]` and accepts no other language. People may still write descriptions in Hebrew, and Hebrew names, folders and searches work as before. Hebrew captions come later without a schema change (`language` is kept).
 - **Gemini:** off by default, never a fallback. It runs only for jobs the admin starts with `provider: gemini`, and the server sends those jobs no names, places, dates or facts.
@@ -320,7 +320,71 @@ NAS jobs and worker jobs are separate queues (`job_types.executor`), so the work
 - Queued by: `detect_faces` results (above); `decideFaces` `confirm` (`person:<id>` per person), `reject` and `clear` (`asset:<id>` of the face's photo); `decideFaceCluster` `confirm` (`person:<id>`); `mergePerson` (`person:<surviving id>`). `ignore`, `not_a_face` and `deletePerson` queue nothing.
 - Sends `person.changed` for each person whose suggestions changed; `asset.changed` (`faces`) only for an `asset:` job.
 
-**Search** (`searchAssets`). Look up `query_embeddings` for the active embedding model and `mm_search_key(query)`, and set `last_used_at` if it is older than a minute. If it is missing and a worker whose `job_types` contain `embed_text` was seen in the last 60 s, queue `embed_text` with that key and wait as above. Photo vectors: `asset_embeddings` of the active model, `ORDER BY embedding::halfvec(768) <=> $1::halfvec(768)`. The daily clean-up keeps the 5,000 most recently used `query_embeddings`.
+**Search** (`searchAssets`). Recognise people's names (next paragraphs). Unless only names were given, look up `query_embeddings` for the active embedding model and the text to embed (`mm_search_key(query)`, or `other_words` if people were recognised), and set `last_used_at` if it is older than a minute. If it is missing and a worker whose `job_types` contain `embed_text` was seen in the last 60 s, queue `embed_text` with that key and wait as above. Photo vectors: `asset_embeddings` of the active model, `ORDER BY embedding::halfvec(768) <=> $1::halfvec(768)`. The daily clean-up keeps the 5,000 most recently used `query_embeddings`.
+
+**People's names in a search** (`searchAssets`, `SearchPerson` in openapi.yaml). Without this every word had to match inside one person, tag, place or path, so a query with two names found nothing. The server reads the names first, then searches the rest.
+
+*Words.* The query and the stored names (`persons.search_key`) are split the same way, starting from the `mm_search_key` form: letters, digits and combining marks make words; apostrophes and quotation marks (`'`, `’`, `‘`, `׳`, `"`, `״`, `“`, `”`) are dropped without splitting; anything else, also a hyphen, is a space. In the query only, `,` `;` `&` `+` `/` `|` are also a *break*.
+
+*Connecting words:* `and`, `with`, `of`, `the`, `a`, `in`, `at`, `on`; `ו`, `עם`, `ועם`, `גם`, `וגם`, `של`, `את`.
+
+*Recognising,* from left to right:
+
+1. A run of consecutive words fits a person if each word is a different whole word of their name, in any order ("levi anna" fits "Anna Ruth Levi"). A run does not cross a break, does not begin or end with a connecting word, and has at least one word of two or more letters (so "b" or "2014" alone is never a person).
+2. People merged into another count with their own old name too, and stand for the surviving person. Only people with at least one confirmed face (their own or of somebody merged into them) count; others would only empty the result.
+3. At each word take the longest run that fits anyone; it stands for everybody it fits. "anna" fits "Anna" and "Anna Levi" alike.
+4. If the first word of a run begins with `ו` and two or more letters follow, also try the run without that letter. Later words of a run are taken only as written, so `ו` before a name starts a new one. The longer run wins; if equal, the word as written ("ורד" is Vered if there is such a person, not "and Rad").
+5. Two names that fit exactly the same people count once, with the `text` of the first: "anna, ben" where one person "Anna Ben" is the only fit gives one entry, `anna`. At most 20 names; later ones stay in `other_words`.
+
+Different names may be satisfied by one person: "anna, levi" also finds photos of Anna Levi alone. Asking for different people would need a matching per photo, for little gain.
+
+*The rest* (`other_words`): remove the recognised words and every connecting word in an unbroken row next to one, then take the remaining pieces between spaces with their spelling kept ("st mary's"), without punctuation at their start and end, joined by one space. Only a break between the connecting word and the name keeps it: in "anna, ben, and carl" the "and" touches "carl", so nothing is left. Connecting words elsewhere stay ("anna bread and butter" leaves "bread and butter"). If nobody is recognised, `other_words` is the whole search key and the search works exactly as before.
+
+| Query | People | `people[].text` | `other_words` |
+|---|---|---|---|
+| `Anna and Ben` | Anna Levi, Ben Levi | `anna`, `ben` | empty |
+| `Anna Levi, Ben at the beach` | the same | `anna levi`, `ben` | `beach` |
+| `Anna, Ben, and Carl` | Anna Levi, Ben Levi, Carl | `anna`, `ben`, `carl` | empty |
+| `אנה ובן בים` | אנה, בן | `אנה`, `בן` | `בים` |
+| `Anna` | Anna Levi, Anna Cohen | `anna` (two persons) | empty |
+| `Rose garden` | Rose Cohen | `rose` | `garden` |
+| `ann` | Anna Levi | none (not a whole word) | `ann` |
+
+*Results.* The groups and their order are in openapi.yaml. Inside a group: the score, then newest first (`taken_at DESC NULLS LAST, id DESC`). The score is as before, the sum of the weights of everything in `matched` plus the similarity, each kind once. Text matching of the whole query uses the original words (at most 8) and the same candidates (newest 1,000) as before; `other_words` is matched the same way but only within the photos of the people. A photo that shows the people and matches the whole query by text belongs in group 1, not 2. If group 1 already holds `limit` photos, the whole query is not matched at all: group 2 could not be shown, and `matched` and the score of group 1 then lack what it would have added. Group 3 is empty when `other_words` has no embedding (`worker_offline`, `timeout`, `not_ready`) and when there are no other words (`not_needed`). It comes last because meaning ranks every photo of a person, and would otherwise push out the photos whose tag or place is the whole query.
+
+*Meaning.* The text embedded, `query_key` and the `embed_text` payload are `other_words`, so recognised names are not sent to the worker or stored. With only names there is no embedding lookup, no job, no wait and no look at the model: `not_needed`. The known cost: for a person called Rose, "rose" no longer finds flowers by meaning, only by text.
+
+*Speed* (no migration). `id, name, search_key, merged_into_id` of `persons` are read in one query and matched in the API, without a cache or index. Confirmed faces are checked for the candidates only, in one query (`faces_person`). Each name gives all its person IDs, with merged ones, to one `EXISTS` on `faces`, like `person_ids`, with separate parameters, because `person_status` of the filter may include suggestions. Never run one query per person. For the similarity, HNSW with a narrow filter stops after `hnsw.max_scan_tuples` and loses photos, so up to 5,000 photos of the people (`_EXACT_LIMIT`, after the filter) are ranked by exact distance, without the index (0.05 to 0.09 ms per photo in the test runs). Above 5,000 the HNSW index is used, with the people as a condition and `hnsw.max_scan_tuples` raised to 40,000 for that transaction (`_INDEX_SCAN_LIMIT`; the default is 20,000); it gives the nearest `limit` photos. If it returns fewer, because the person's photos lie far from the text, the newest 5,000 photos of the people are also ranked exactly and merged in. This fills the list, but older photos the scan did not reach can then be missing. Only photos found in one of these ways get a similarity.
+
+Measured 2026-12-16 on the dev PC with synthetic data (5,000 persons, 100,000 photos; query embeddings already stored, so no wait for the worker; `backend/api/tests/perf_search_people.py`), median / slowest of 5 runs:
+
+| Query | Now | Before names were read |
+|---|---|---|
+| One full name | 230 / 873 ms | 329 / 345 ms |
+| One person in 30,000 photos | 205 / 288 ms | 235 / 426 ms |
+| Two names | 306 / 597 ms | 184 / 225 ms |
+| A name that fits about 70 people | 164 / 241 ms | 257 / 300 ms |
+| Name and a word | 463 / 538 ms | 361 / 546 ms |
+| Person in 30,000 photos and a word | 554 / 943 ms | 401 / 472 ms |
+| Name that fits about 70 people and a word | 564 / 816 ms | 247 / 295 ms |
+| Two names and a word | 436 / 579 ms | 343 / 432 ms |
+| No name, one word | 255 / 380 ms | 258 / 631 ms |
+| No name, two words | 361 / 414 ms | 322 / 477 ms |
+
+The row "Person in 30,000 photos and a word" was measured before the longer index scan and the fallback were added. The index path as it is now, from `backend/api/tests/perf_search_bursts.py` (100,000 photos in bursts of 20 near-identical ones; median / slowest of 3 runs; "found" is how many of the exact nearest photos were returned):
+
+| Photos of the person | `limit` 200 | Found | `limit` 500 | Found |
+|---|---|---|---|---|
+| 6,000, farthest from the text | 1,193 / 2,725 ms | 200 | 522 / 742 ms | 500 |
+| 30,000, farthest from the text | 1,831 / 1,836 ms | 200 | 1,659 / 1,884 ms | 499 |
+| About 6,000, spread evenly | 715 / 716 ms | 200 | 1,194 / 2,502 ms | 500 |
+| 30,000, spread evenly | 524 / 532 ms | 186 | 874 / 1,060 ms | 489 |
+
+Every case filled the limit; with the default scan length the second one returned nothing.
+
+Reading the names is 50 to 94 ms of the times in the first table (median). The NAS has not been measured and will be slower.
+
+**Several people chosen in the app** use the filter `person_ids` (all of them, at most 20, confirmed faces only by default). `queryAssets`, `getTimeline`, `AssetSelection` and saved views share the same `AssetFilter`, so lists, counts, date strip and bulk edits agree and need no change. The filter cannot say "any of these people"; only a search can, for a name that fits several.
 
 ## Undo
 
