@@ -1,5 +1,4 @@
 import { clampThumb } from '../lib/thumbSize';
-import { isFitMode, type FitMode } from '../lib/fit';
 import { normalizeSaved, resolveTheme, type Resolved, type SavedTheme } from '../lib/themes';
 import { THEME_VARS, type ThemeVars } from '../lib/themeGen';
 import { defaultSlideshow, normalizeSlideshow, type SlideshowPrefs } from '../lib/slideshow';
@@ -25,18 +24,19 @@ export interface Prefs {
   sidebarOpen: boolean;
   /** Strip of neighbouring photos at the bottom of the viewer. */
   filmstrip: boolean;
-  fit: FitMode;
   /** Let fit modes enlarge a small photo beyond 100%. */
   fitUpscale: boolean;
   slideshow: SlideshowPrefs;
 }
 
-const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fit: 'window', fitUpscale: false, slideshow: defaultSlideshow };
+const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fitUpscale: false, slideshow: defaultSlideshow };
 
 export function loadPrefs(): Prefs {
   try {
     const raw = localStorage.getItem(KEY);
-    const parsed = raw ? (JSON.parse(raw) as Partial<Prefs>) : {};
+    // An older version also saved the fit mode; it is no longer a preference, so it is dropped here and on the next save.
+    const parsed = (raw ? JSON.parse(raw) : {}) as Partial<Prefs> & { fit?: unknown };
+    delete parsed.fit;
     const themeSet = parsed.themeSet === true && (parsed.theme === 'auto' || parsed.theme === 'light' || parsed.theme === 'dark');
     return {
       ...defaults,
@@ -49,7 +49,6 @@ export function loadPrefs(): Prefs {
       sidebarOpen: parsed.sidebarOpen !== false,
       filmstrip: parsed.filmstrip === true,
       thumbSize: clampThumb(Number(parsed.thumbSize ?? defaults.thumbSize) || defaults.thumbSize),
-      fit: isFitMode(parsed.fit) ? parsed.fit : defaults.fit,
       slideshow: normalizeSlideshow(parsed.slideshow),
     };
   } catch {

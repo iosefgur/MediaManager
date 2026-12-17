@@ -499,7 +499,7 @@ const en = {
   keyEdit: 'Edit in the default editor',
   keyNext: 'Next and previous photo',
   keyRefit: 'Fit the photo to the window again (reset zoom and position)',
-  keyFit:'Fit window, width, height, fill, 100%',
+  keyFit: 'Fit window, width, height, fill, 100% (this photo only; each photo opens whole)',
   keyUpscale: 'Enlarge small photos',
   keyZoom: 'Zoom, fit, 100%',
   keyRotate: 'Rotate the view',

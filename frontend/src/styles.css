@@ -306,20 +306,27 @@ main:focus { outline: none; }
 .chip-btn { border: 0; background: none; padding: 0 5px; min-block-size: 0; }
 
 /* Viewer: the photo fills the window on black. The chrome appears on mouse movement and fades after about 2 s. */
-.viewer { position: fixed; inset: 0; z-index: 50; background: var(--viewer-bg); color: var(--viewer-text); overflow: hidden; outline: none; }
+.viewer { --info-w: min(340px, 90%); position: fixed; inset: 0; z-index: 50; background: var(--viewer-bg); color: var(--viewer-text); overflow: hidden; outline: none; }
 .viewer.idle { cursor: none; }
 .viewer button, .viewer select { background: rgba(30, 30, 33, 0.78); color: var(--viewer-text); border-color: rgba(255, 255, 255, 0.16); }
 .viewer button:hover:not(:disabled) { background: rgba(70, 70, 76, 0.9); }
 .viewer-stage { position: absolute; inset: 0; min-block-size: 0; display: grid; }
+/* With the info panel open the stage ends where the panel starts; the photo is fitted to what is left (the component sets only the block insets inline, so this inline-end rule applies). */
+.viewer-stage[data-info] { inset-inline-end: var(--info-w); }
 .viewer-chrome { position: absolute; inset: 0; pointer-events: none; transition: opacity 0.25s; }
 .viewer-chrome > * { pointer-events: auto; }
 .viewer.idle .viewer-chrome { opacity: 0; }
 .viewer.idle .viewer-chrome:focus-within { opacity: 1; }
 .viewer-bar { position: absolute; white-space: nowrap; inset-block-start: 10px; inset-inline: 0; margin-inline: auto; inline-size: max-content; max-inline-size: calc(100% - 24px); display: flex; align-items: center; gap: 4px; padding: 5px 8px; flex-wrap: wrap; justify-content: center; background: rgba(12, 12, 14, 0.62); backdrop-filter: blur(8px); border-radius: 12px; }
-.viewer-chrome[data-info] .viewer-bar { inset-inline-end: min(340px, 90%); max-inline-size: calc(100% - min(340px, 90%) - 12px); }
+.viewer-chrome[data-info] .viewer-bar { inset-inline-end: var(--info-w); max-inline-size: calc(100% - var(--info-w) - 12px); }
+.viewer-chrome[data-info] .nav.next { inset-inline-end: calc(var(--info-w) + 10px); }
 /* Narrow windows: the info drawer is a bottom sheet above the filmstrip; the bar keeps the full width and the photo fits in what is left. */
 @media (max-width: 760px) {
-  .viewer:has(.info-drawer) .viewer-stage { inset-block-end: calc(var(--film-h, 0px) + 40%) !important; }
+  .viewer-stage[data-info] { inset-inline-end: 0; }
+  .viewer .viewer-chrome[data-info] .nav.next { inset-inline-end: 10px; }
+  /* The arrows are centred on the space above the sheet (below the top bar, above the filmstrip and the sheet), not on the whole window. */
+  .viewer .viewer-chrome[data-info] .nav { inset-block-start: calc((var(--bar-h, 0px) + 100% - var(--film-h, 0px) - 40%) / 2); }
+  .viewer-stage[data-info] { inset-block-end: calc(var(--film-h, 0px) + 40%) !important; }
   .viewer .info-drawer { inset-block-start: auto; inset-inline: 0; inline-size: auto; block-size: 40%; border-inline-start: 0; border-block-start: 1px solid #333338; }
   .viewer .viewer-chrome[data-info] .viewer-bar { inset-inline-end: 0; max-inline-size: calc(100% - 24px); }
 }
@@ -345,7 +352,7 @@ main:focus { outline: none; }
 .film-item { flex: none; inline-size: 84px; block-size: 56px; padding: 0 !important; border: 2px solid transparent !important; border-radius: 3px !important; overflow: hidden; position: relative; opacity: 0.75; }
 .film-item.current { border-color: var(--accent) !important; opacity: 1; }
 .film-item .thumb-img, .film-item .thumb-ph { inline-size: 100%; block-size: 100%; }
-.info-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; inline-size: min(340px, 90%); background: rgba(18, 18, 20, 0.94); backdrop-filter: blur(10px); border-inline-start: 1px solid #333338; overflow: auto; z-index: 3; }
+.info-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; inline-size: var(--info-w); background: rgba(18, 18, 20, 0.94); backdrop-filter: blur(10px); border-inline-start: 1px solid #333338; overflow: auto; z-index: 3; }
 .drawer-close { position: absolute; inset-block-start: 4px; inset-inline-end: 6px; z-index: 1; }
 .info { padding: 12px; }
 .info h3 { color: #b4b4bb; font-size: 0.78em; text-transform: uppercase; letter-spacing: 0.06em; margin-block-start: 12px; }

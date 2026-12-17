@@ -17,7 +17,7 @@ vi.mock('../data/previews', () => ({ loadViewerImage: vi.fn(() => new Promise(()
 import { InfoPanel } from '../components/InfoPanel';
 import { GROUPS } from '../components/ShortcutsDialog';
 import { Viewer } from '../components/Viewer';
-import { loadPrefs, savePrefs } from '../platform/prefs';
+import { savePrefs } from '../platform/prefs';
 
 const detail = {
   id: 2,
@@ -56,15 +56,16 @@ describe('removing a tag in the info panel', () => {
 
 describe('Fit to window (L)', () => {
   const item = { id: 2, asset_type: 'image', width: 10, height: 10, taken_at: null, taken_precision: null, edit_version: 0, previews_ready: true, read_error: null, is_favourite: false, rating: null } as AssetSummary;
-  beforeEach(() => savePrefs({ fit: 'width' }));
-  it('the L key fits to the window and the button does the same', async () => {
+  it('the L key and the button both fit to the window', async () => {
     render(<Viewer items={[item]} startId={2} hasMore={false} loadMore={() => undefined} onPatch={() => undefined} onClose={() => undefined} />);
-    expect(loadPrefs().fit).toBe('width');
+    expect(screen.getByTestId('viewer-fit-window')).toHaveAttribute('aria-pressed', 'true');
+    await userEvent.click(screen.getByTestId('viewer-fit-height'));
+    expect(screen.getByTestId('viewer-fit-height')).toHaveAttribute('aria-pressed', 'true');
     await userEvent.keyboard('l');
-    expect(loadPrefs().fit).toBe('window');
-    savePrefs({ fit: 'height' });
+    expect(screen.getByTestId('viewer-fit-window')).toHaveAttribute('aria-pressed', 'true');
+    await userEvent.click(screen.getByTestId('viewer-fit-width'));
     await userEvent.click(screen.getByTestId('viewer-refit'));
-    expect(loadPrefs().fit).toBe('window');
+    expect(screen.getByTestId('viewer-fit-window')).toHaveAttribute('aria-pressed', 'true');
   });
   it('is listed in the shortcuts', () => {
     expect(JSON.stringify(GROUPS)).toContain('keyRefit');

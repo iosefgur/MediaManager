@@ -80,7 +80,14 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   const started = useRef(performance.now());
   const logged = useRef({ first: false, sharp: false });
   const zoom = useRef<ZoomApi | null>(null);
-  const [fitMode, setFitModeState] = useState<FitMode>(() => loadPrefs().fit);
+  // The fit mode belongs to one photo: it is stored with the photo's id, so on the next photo it reads
+  // 'window' in the very same render (no flash of the old mode). It is not a saved preference.
+  const [fitRec, setFitRec] = useState<{ id: number; mode: FitMode } | null>(null);
+  const fitMode: FitMode = fitRec && fitRec.id === id ? fitRec.mode : 'window';
+  // Coming back to a photo opens it whole again: the record of the one left is dropped.
+  useEffect(() => setFitRec((r) => (r && r.id !== id ? null : r)), [id]);
+  // The photo whose details could not be read; the info panel then gives its space back.
+  const [detailFailed, setDetailFailed] = useState<number | null>(null);
   const [upscale, setUpscaleState] = useState(() => loadPrefs().fitUpscale);
   const [percent, setPercent] = useState<number | null>(null);
   const tagInput = useRef<HTMLInputElement>(null);
@@ -122,10 +129,9 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   useEffect(() => onNavigate?.(id), [id, onNavigate]);
 
   const chooseFit = useCallback((mode: FitMode) => {
-    setFitModeState(mode);
-    savePrefs({ fit: mode });
+    setFitRec({ id, mode });
     zoom.current?.fit();
-  }, []);
+  }, [id]);
   const toggleUpscale = useCallback(() => {
     setUpscaleState((v) => {
       savePrefs({ fitUpscale: !v });
@@ -191,9 +197,14 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   useEffect(() => {
     const controller = new AbortController();
     call(api.GET('/assets/{id}', { params: { path: { id } }, signal: controller.signal }))
-      .then(setDetail)
+      .then((d) => {
+        setDetail(d);
+        setDetailFailed(null);
+      })
       .catch((e) => {
-        if (!isAbort(e)) toastError(errorMessage(e));
+        if (isAbort(e)) return;
+        setDetailFailed(id);
+        toastError(errorMessage(e));
       });
     return () => controller.abort();
   }, [id, epoch, reloadDetail]);
@@ -480,6 +491,9 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
     if (v.shownPx > 1500) setWantFull(true);
   }, []);
   const src = shown && shown.id === id ? shown.url : null;
+  // The panel's space is kept from the moment it is asked for, so stepping to another photo does not make the photo jump.
+  // A failed reload of a photo whose details are already shown keeps the panel; only a photo with none gives the space back.
+  const infoOn = showInfo && !(detailFailed === id && !(detail && detail.id === id));
 
   let placeholder: string | null = null;
   if (!src) {
@@ -544,6 +558,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       data-testid="viewer"
       data-chrome={chromeOn ? 'on' : 'off'}
       ref={root}
+      style={{ '--film-h': `${filmH}px`, '--bar-h': `${barH}px` } as React.CSSProperties}
       role="dialog"
       aria-modal="true"
       aria-label={t('viewerLabel')}
@@ -553,7 +568,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       onFocus={wake}
       onContextMenu={(e) => showMenu(e, viewerMenu())}
     >
-      <main className="viewer-stage" data-testid="viewer-stage-area" style={{ insetBlockStart: barH, insetBlockEnd: filmH, '--film-h': `${filmH}px` } as React.CSSProperties}>
+      <main className="viewer-stage" data-testid="viewer-stage-area" data-info={infoOn ? '' : undefined} style={{ insetBlockStart: barH, insetBlockEnd: filmH, '--film-h': `${filmH}px` } as React.CSSProperties}>
         {src ? (
           <ZoomImage
             key={id}
@@ -569,7 +584,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       </main>
       <div
         className="viewer-chrome"
-        data-info={showInfo && detail && detail.id === id ? '' : undefined}
+        data-info={infoOn ? '' : undefined}
         onMouseEnter={() => {
           hovering.current = true;
           wake();
@@ -661,12 +676,16 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
         </button>
         {filmstrip && <Filmstrip items={items} index={index} onGo={go} />}
       </div>
-      {showInfo && detail && detail.id === id && (
+      {infoOn && (
         <div className="info-drawer" data-testid="info-drawer" style={{ insetBlockEnd: filmH }}>
           <button type="button" className="icon-btn drawer-close" aria-label={t('close')} onClick={() => setShowInfo(false)}>
             ×
           </button>
-          <InfoPanel asset={detail} tagInput={tagInput} onChanged={() => setReloadDetail((n) => n + 1)} />
+          {detail && detail.id === id ? (
+            <InfoPanel asset={detail} tagInput={tagInput} onChanged={() => setReloadDetail((n) => n + 1)} />
+          ) : (
+            <div className="stage-ph" role="status">{t('loading')}</div>
+          )}
         </div>
       )}
     </div>
