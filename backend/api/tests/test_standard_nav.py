@@ -309,7 +309,7 @@ async def test_photo_count_of_people_and_groups(client, users, engine):
     people = {p["id"]: p for p in (await client.get("/people", headers=users["ann"][1])).json()["items"]}
     assert merged not in people
     assert people[pid]["photo_count"] == 3  # a0, a1, a5
-    assert people[solo]["photo_count"] == 2 and people[pid]["confirmed_count"] == 4  # faces and photos differ
+    assert people[solo]["photo_count"] == 2 and people[pid]["confirmed_count"] == 3  # faces and photos differ; the missing file's face is not counted
     for p in people.values():
         flt = {"person_ids": [p["id"]]}
         assert p["photo_count"] == await timeline_total(client, users, flt) == await listed(client, users, flt), p["name"]
@@ -320,7 +320,7 @@ async def test_photo_count_of_people_and_groups(client, users, engine):
     assert set(groups) == {cluster, other}
     assert groups[cluster]["face_count"] > groups[cluster]["photo_count"]
     assert groups[cluster]["photo_count"] == 2  # a2 and a3; not the missing or the hidden one
-    assert groups[cluster]["face_count"] == 4
+    assert groups[cluster]["face_count"] == 3  # a2, a3, a3; the missing file's face is not counted
     for g in groups.values():
         flt = {"face_cluster_id": g["id"]}
         assert g["photo_count"] == await timeline_total(client, users, flt) == await listed(client, users, flt)

@@ -88,7 +88,7 @@ describe('how a search was read', () => {
   });
 
   it('names the picked person in the reading as well', () => {
-    useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [1] }, search: 'q' });
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [1] }, search: 'q', picked: [1] });
     render(<SearchReading search="q" info={info({ status: 'not_needed', people: [named('ben', [2, 'Ben'])] })} />);
     expect(plain(screen.getByTestId('search-read').textContent ?? '')).toContain('Photos showing Anna and Ben');
   });

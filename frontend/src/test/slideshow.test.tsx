@@ -201,3 +201,35 @@ describe('slideshow player', () => {
     for (let i = 1; i < seen.length; i++) expect(seen[i]).not.toBe(seen[i - 1]);
   });
 });
+
+describe('slideshow date caption', () => {
+  const dated = (id: number) => ({ ...photo(id), taken_at: '2020-05-17T10:00:00Z', taken_precision: 'day' }) as unknown as AssetSummary;
+
+  it('shows the date, toggles with the I key and the button, and is absent without a date', async () => {
+    render(<SlidePlayer items={[dated(1), photo(2)]} settings={settings({ caption: true })} controls />);
+    await settle();
+    expect(screen.getByTestId('slideshow-caption').textContent).toMatch(/2020/);
+    fireEvent.keyDown(screen.getByTestId('slideshow'), { key: 'i' });
+    expect(screen.queryByTestId('slideshow-caption')).toBeNull();
+    fireEvent.click(screen.getByTestId('slideshow-caption-toggle'));
+    expect(screen.getByTestId('slideshow-caption')).toBeTruthy();
+    fireEvent.keyDown(screen.getByTestId('slideshow'), { key: 'ArrowRight' });
+    await settle(2000);
+    expect(screen.queryByTestId('slideshow-caption')).toBeNull();
+  });
+
+  it('options checkbox has its own test id and the caption and toolbar sit above the frames', async () => {
+    vi.useRealTimers();
+    render(<Slideshow items={items} onClose={() => undefined} />);
+    expect(screen.getByTestId('slideshow-caption-option')).toBeTruthy();
+    expect(screen.queryByTestId('slideshow-caption')).toBeNull();
+    // @ts-expect-error node modules have no types in this project
+    const { readFileSync } = (await import('node:fs')) as { readFileSync: (p: string, e: string) => string };
+    const css = readFileSync('src/styles.css', 'utf8');
+    expect(css.length).toBeGreaterThan(1000);
+    const z = (sel: string) => Number(new RegExp(`^${sel.replace(/\./g, '\\.')} \\{[^}]*z-index: (\\d+)`, 'm').exec(css)?.[1]);
+    expect(z('.ss-caption')).toBeGreaterThan(z('.ss-frame.in'));
+    expect(z('.ss-bar')).toBeGreaterThan(z('.ss-caption'));
+    expect(/^\.ss-caption \{[^}]*text-align: right/m.test(css)).toBe(true);
+  });
+});

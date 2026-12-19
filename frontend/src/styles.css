@@ -478,8 +478,8 @@ body:has(.backdrop):has(.toasts .toast) .dialog { max-block-size: calc(100vh - 1
 @keyframes ss-kb3 { from { transform: scale(1.14) translate(-2%, 1%); } to { transform: scale(1) translate(0, 0); } }
 @media (prefers-reduced-motion: reduce) { .ss-frame, .ss-img { animation: none !important; } }
 .ss-msg { position: absolute; inset: 0; display: grid; place-items: center; color: #aab3c5; }
-.ss-caption { position: absolute; inset-inline: 0; inset-block-end: 0; margin: 0; padding: 18px 24px; background: linear-gradient(transparent, rgba(0, 0, 0, 0.65)); text-align: center; font-size: 1.15em; }
-.ss-bar { position: absolute; inset-block-start: 0; inset-inline: 0; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px; background: linear-gradient(rgba(0, 0, 0, 0.6), transparent); transition: opacity 0.3s; }
+.ss-caption { position: absolute; z-index: 5; pointer-events: none;inset-inline: 0; inset-block-end: 0; margin: 0; padding: 18px 24px; background: linear-gradient(transparent, rgba(0, 0, 0, 0.65)); text-align: right; font-size: 1.15em; }
+.ss-bar { position: absolute; z-index: 6;inset-block-start: 0; inset-inline: 0; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px; background: linear-gradient(rgba(0, 0, 0, 0.6), transparent); transition: opacity 0.3s; }
 .ss-bar.gone { opacity: 0; pointer-events: none; }
 .ss-bar button { background: #222833; color: #eceff4; border-color: #3d4656; }
 .ss-bar button[aria-pressed='true'] { background: #3b4a68; }
@@ -644,3 +644,21 @@ body:has(.viewer, .slideshow) .fs-exit { display: none; }
 .group-suggest-text { flex: 1 1 8em; min-inline-size: 0; overflow-wrap: anywhere; }
 .group-suggest-buttons { display: flex; gap: 6px; flex: none; }
 .group-suggest-buttons button { min-block-size: 28px; }
+.groups-bar { inset-block-start: 0; margin-block-start: 0; z-index: 5; gap: 4px; padding: 4px 6px; }
+.groups-bar .row { gap: 4px 6px; min-block-size: 34px; align-items: center; }
+.panel:has(.groups-root) { overflow-anchor: none; }
+.groups-actions { display: grid; }
+.groups-actions > * { grid-area: 1 / 1; min-inline-size: 0; }
+.groups-message { min-block-size: 1.4em; overflow-wrap: anywhere; }
+.groups-bar button { min-block-size: 26px; padding-block: 1px; }
+.groups-bar p { margin: 0; }
+.group-card { scroll-margin-block-start: var(--bar-h, 0px); }
+.group-pick { display: flex; align-items: center; gap: 4px; flex: none; }
+.group-pick input { inline-size: 18px; block-size: 18px; margin: 0; accent-color: var(--accent); }
+.group-pick input:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+
+.search-scope { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 8px; min-inline-size: 0; }
+.search-scope button { max-inline-size: 100%; overflow-wrap: anywhere; text-align: start; }
+
+/* A long search is on its way (see lib/busy.ts): progress cursor, input still works. */
+html.busy-progress, html.busy-progress * { cursor: progress !important; }

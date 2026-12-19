@@ -4,7 +4,7 @@ import type { AssetFilter, AssetSort } from '../api/types';
 import type { GridApi } from '../components/Grid';
 import { filterKey } from '../lib/filter';
 import { NavHistory } from '../lib/navHistory';
-import { useBrowse, type BrowseMode, type SearchSort } from './browse';
+import { useBrowse, type BrowseMode, type SearchBefore, type SearchSort } from './browse';
 
 /** Everything that makes up "where the user is". Thumbnail size and viewer zoom are not in it. */
 export interface NavSnapshot {
@@ -13,6 +13,8 @@ export interface NavSnapshot {
   search: string;
   searchSort?: SearchSort;
   includeWeak?: boolean;
+  before?: SearchBefore | null;
+  picked?: number[];
   mode: BrowseMode;
   similarTo?: number | null;
   viewerId: number | null;
@@ -46,12 +48,12 @@ let history = new NavHistory<NavSnapshot>(HISTORY_CAP);
 let restoring = false;
 
 export function snapshotKey(s: NavSnapshot): string {
-  return JSON.stringify([filterKey(s.filter), s.sort, s.search, s.search ? [s.searchSort ?? 'taken_desc', s.includeWeak === true] : null, s.mode, s.similarTo ?? null, s.viewerId]);
+  return JSON.stringify([filterKey(s.filter), s.sort, s.search, s.search ? [s.searchSort ?? 'taken_desc', s.includeWeak === true, s.before ? [filterKey(s.before.filter), s.before.sort] : null, s.picked ?? []] : null, s.mode, s.similarTo ?? null, s.viewerId]);
 }
 
 function take(): NavSnapshot {
   const b = useBrowse.getState();
-  return { filter: b.filter, sort: b.sort, search: b.search, searchSort: b.searchSort, includeWeak: b.includeWeak, mode: b.mode, similarTo: b.similarTo, viewerId: useNav.getState().viewerId };
+  return { filter: b.filter, sort: b.sort, search: b.search, searchSort: b.searchSort, includeWeak: b.includeWeak, before: b.before, picked: b.picked, mode: b.mode, similarTo: b.similarTo, viewerId: useNav.getState().viewerId };
 }
 
 const scroll = () => gridApi.current?.getScroll() ?? 0;
@@ -70,7 +72,7 @@ function apply(entry: { snapshot: NavSnapshot; scroll: number }): void {
   restoring = true;
   try {
     const s = entry.snapshot;
-    useBrowse.setState({ filter: s.filter, sort: s.sort, search: s.search, searchSort: s.searchSort ?? 'taken_desc', includeWeak: s.includeWeak === true, mode: s.mode, similarTo: s.similarTo ?? null });
+    useBrowse.setState({ filter: s.filter, sort: s.sort, search: s.search, searchSort: s.searchSort ?? 'taken_desc', includeWeak: s.includeWeak === true, before: s.before ?? null, picked: s.picked ?? [], mode: s.mode, similarTo: s.similarTo ?? null });
     useNav.setState({ viewerId: s.viewerId, pendingScroll: entry.scroll });
   } finally {
     restoring = false;

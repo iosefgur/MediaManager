@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.core.db import sqlstate
+
 log = logging.getLogger(__name__)
 
 
@@ -62,6 +64,12 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def _unexpected(_: Request, exc: Exception) -> JSONResponse:
+        state = sqlstate(exc)
+        if state is not None and state.startswith("40"):
+            # Cancelled by the database (deadlock 40P01, serialization failure 40001) after the routes
+            # tried again: not an outage. Only the code is logged: no parameters, no names.
+            log.warning("transaction cancelled by the database (SQLSTATE %s)", state)
+            return JSONResponse(_body("unavailable", "the database is busy, try again"), 503)
         if isinstance(exc, OperationalError | InterfaceError | ConnectionError) or (
             isinstance(exc, DBAPIError) and exc.connection_invalidated
         ):

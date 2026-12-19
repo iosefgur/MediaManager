@@ -17,7 +17,9 @@ export function useGroupGuard(error: unknown): boolean {
   useEffect(() => {
     if (replaced === seen.current) return;
     seen.current = replaced;
-    const g = useBrowse.getState().filter.face_cluster_id;
+    const st = useBrowse.getState();
+    // The group of the selection offered for a search is replaced too.
+    const g = st.filter.face_cluster_id ?? st.before?.filter.face_cluster_id;
     if (g !== undefined && !isDeciding(g)) useBrowse.getState().dropGroup(true);
   }, [replaced]);
   const gone = groupId !== undefined && error instanceof ApiError && error.status === 404;

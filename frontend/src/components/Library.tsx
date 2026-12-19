@@ -13,6 +13,7 @@ import { joinNames } from '../lib/peopleText';
 import { t, type StringKey } from '../i18n/strings';
 import { DEFAULT_FILTER, filterKey } from '../lib/filter';
 import { countInfo, countText, type CountInfo } from '../lib/listCount';
+import { limitOf } from '../lib/searchScope';
 import { clampThumb } from '../lib/thumbSize';
 import { loadPrefs, savePrefs } from '../platform/prefs';
 import { useBrowse } from '../state/browse';
@@ -38,13 +39,14 @@ import { FolderTitle } from './FolderTitle';
 import { LibraryToolbar } from './LibraryToolbar';
 import { Grid } from './Grid';
 import { SearchReading } from './SearchReading';
+import { SearchScopeBar } from './SearchScope';
 import { Slideshow } from './Slideshow';
 import { Viewer } from './Viewer';
 
 export function Library() {
   const user = useSession((s) => s.user);
   useFolderKeys();
-  const { filter, sort, search, mode, similarTo, searchSort, includeWeak } = useBrowse();
+  const { filter, sort, search, mode, similarTo, searchSort, includeWeak, picked } = useBrowse();
   const epoch = useLive((s) => s.epoch);
   const [searchInfo, setSearchInfo] = useState<SearchInfo | null>(null);
   const [cell, setCell] = useState(loadPrefs().thumbSize);
@@ -99,7 +101,8 @@ export function Library() {
   // Several people and nothing else asked: an empty list means they are never together.
   const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey(filter) === filterKey({ ...DEFAULT_FILTER, person_ids: filter.person_ids });
   const togetherNames = usePersonNames(filter.person_ids ?? []);
-  const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : t('noPhotos');
+  const searchLimited = !!search && mode === 'browse' && limitOf(filter, picked) !== null;
+  const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : searchLimited ? t('noPhotosLimited') : t('noPhotos');
   const foundInfo = kind === 'results' && searchInfo?.query === search ? searchInfo : null;
   const count: CountInfo | null =
     kind === 'results'
@@ -495,6 +498,7 @@ export function Library() {
           <FilterBar />
         </div>
       )}
+      <SearchScopeBar />
       <SearchReading info={readInfo} search={search} kind={kind} countLabel={countText(count)} empty={kind === 'names' ? pager.ready && items.length === 0 : undefined} includeWeak={includeWeak} />
       {inSet && sort === 'set_order' && <p className="hint pad">{t('reorderHint')}</p>}
       {selected.size > 0 && (

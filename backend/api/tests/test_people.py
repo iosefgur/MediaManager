@@ -209,6 +209,33 @@ async def test_groups_list_and_decision(client, users, engine):
     assert (await client.get("/face-clusters", headers=bob)).json()["items"] == [{"id": big, "face_count": 2, "photo_count": 2, "sample_face_ids": [bf[1], bf[0]], "suggestion": None}]
 
 
+async def test_faces_on_photos_without_present_file_agree_with_photo_list(client, users, engine):
+    ann = H(users, "ann")
+    fm = await make_model(engine, "face", FACE_MODEL)
+    p = await make_person(engine, "P", users["ann"][0])
+    ok = [await make_asset(engine, f"v{i}.jpg") for i in range(2)]
+    gone = await make_asset(engine, "gone.jpg")
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE asset_files SET status = 'missing', missing_since = now() WHERE asset_id = :a"), {"a": gone})
+    c = await make_cluster(engine, fm)
+    f_ok = [await make_face(engine, ok[i], fm, unit(512, (i, 1.0)), cluster=c) for i in range(2)]
+    f_gone = await make_face(engine, gone, fm, unit(512, (5, 1.0)), cluster=c)
+    sug = await make_face(engine, gone, fm, unit(512, (6, 1.0)), person=p, status="suggested")
+    # the photo list does not know the photo ...
+    r = await client.post("/assets/query", headers=ann, json={"filter": {"face_cluster_id": c}, "start": {"asset_id": gone}})
+    assert r.status_code == 404
+    # ... so the face lists, group counts and the person's counts must not know it either
+    for params in ({"cluster_id": c}, {"asset_id": gone}, {"status": "suggested"}, {"person_id": p}, {"undecided": True}):
+        got = [f["id"] for f in (await client.get("/faces", headers=ann, params=params)).json()["items"]]
+        assert f_gone not in got and sug not in got, params
+    got = [f["id"] for f in (await client.get("/faces", headers=ann, params={"cluster_id": c})).json()["items"]]
+    assert sorted(got) == sorted(f_ok)
+    g = (await client.get("/face-clusters", headers=ann)).json()["items"]
+    assert [(x["face_count"], x["photo_count"], sorted(x["sample_face_ids"])) for x in g] == [(2, 2, sorted(f_ok))]
+    me = (await client.get(f"/people/{p}", headers=ann)).json()
+    assert me["suggested_count"] == 0
+
+
 async def test_merge_is_admin_only_and_checked(client, users, engine):
     ann, root = H(users, "ann"), H(users, "root")
     fm = await make_model(engine, "face", FACE_MODEL)
@@ -254,3 +281,89 @@ async def test_face_image_crop_and_cache(client, users, engine, settings):
     r = await client.get(f"/faces/{fb}/image", headers=ann)
     assert (r.status_code, r.json()["code"]) == (404, "preview_not_ready")
     assert (await client.get("/faces/999999/image", headers=ann)).status_code == 404
+
+
+async def test_face_image_disk_cache(client, users, engine, settings, monkeypatch):
+    import asyncio as aio
+    import time
+
+    from backend.api import people as people_mod
+
+    ann = H(users, "ann")
+    fm = await make_model(engine, "face", FACE_MODEL)
+    aid = await make_asset(engine, "a.jpg", with_preview=(1600, 900), settings=settings)
+    f = await make_face(engine, aid, fm, unit(512, (0, 1.0)), box=(0.4, 0.4, 0.1, 0.2))
+    calls = []
+    real = people_mod._crop
+
+    def counting(data, box):
+        calls.append(box)
+        return real(data, box)
+
+    monkeypatch.setattr(people_mod, "_crop", counting)
+    before = set((settings.data_dir / "facecrops").rglob("*.webp"))
+    first = await client.get(f"/faces/{f}/image", headers=ann)
+    assert first.status_code == 200 and len(calls) == 1
+    files = set((settings.data_dir / "facecrops").rglob("*.webp")) - before
+    assert len(files) == 1 and not list((settings.data_dir / "facecrops").rglob("*.tmp"))
+    second = await client.get(f"/faces/{f}/image", headers=ann)
+    assert second.content == first.content and len(calls) == 1
+    assert (await client.get(f"/faces/{f}/image", headers={**ann, "If-None-Match": first.headers["etag"]})).status_code == 304
+    # a changed box makes a new crop
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE faces SET x = 0.1 WHERE id = :i"), {"i": f})
+    third = await client.get(f"/faces/{f}/image", headers=ann)
+    assert len(calls) == 2 and third.headers["etag"] != first.headers["etag"]
+    # a changed revision makes a new crop
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE faces SET revision = revision + 1 WHERE id = :i"), {"i": f})
+    await client.get(f"/faces/{f}/image", headers=ann)
+    assert len(calls) == 3
+    # concurrent first requests all get the same complete file
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE faces SET revision = revision + 1 WHERE id = :i"), {"i": f})
+    rs = await aio.gather(*[client.get(f"/faces/{f}/image", headers=ann) for _ in range(8)])
+    assert {r.status_code for r in rs} == {200} and len({r.content for r in rs}) == 1
+    from io import BytesIO
+
+    from PIL import Image
+
+    Image.open(BytesIO(rs[0].content)).load()
+    assert not list((settings.data_dir / "facecrops").rglob("*.tmp"))
+
+
+def test_face_crop_timing(tmp_path):
+    import time
+    from io import BytesIO
+
+    from PIL import Image
+
+    from backend.api import people as people_mod
+
+    buf = BytesIO()
+    Image.effect_noise((1600, 900), 60).convert("RGB").save(buf, "WEBP", quality=80)
+    preview = tmp_path / "p.webp"
+    preview.write_bytes(buf.getvalue())
+    box = (0.4, 0.4, 0.1, 0.2)
+    n = 30
+    t = time.perf_counter()
+    for _ in range(n):
+        people_mod._crop(preview.read_bytes(), box)
+    uncached = (time.perf_counter() - t) / n
+    c = tmp_path / "c" / "x.webp"
+    people_mod._cached_crop(c, preview, box)
+    t = time.perf_counter()
+    for _ in range(n):
+        people_mod._cached_crop(c, preview, box)
+    cached = (time.perf_counter() - t) / n
+    import pathlib
+
+    out = pathlib.Path(__file__).resolve().parents[3] / ".work" / "group-scroll"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "backend.md").write_text(
+        f"# Face crop cache timing (synthetic 1600x900 noise preview, {n} runs)\n\n"
+        f"- uncached (read + crop + webp encode): {uncached * 1000:.2f} ms\n"
+        f"- cached (read small file): {cached * 1000:.3f} ms\n",
+        encoding="utf-8",
+    )
+    assert cached < uncached

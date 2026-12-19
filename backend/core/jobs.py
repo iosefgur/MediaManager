@@ -74,6 +74,34 @@ class JobContext:
             yield conn
         self.finished = True
 
+    @asynccontextmanager
+    async def finish_last(self) -> AsyncIterator[AsyncConnection]:
+        """Like `finish()`, but `finish_job` runs LAST, at the end of the transaction.
+
+        Use it where the handler locks or updates rows that API decisions lock before they enqueue a
+        job (faces, face_clusters, persons): the job row is then locked after those rows, as in the
+        decision, so the two cannot wait for each other. Yields the connection for the work; when the
+        block ends without error `finish_job` is called on the same connection. If the answer is not
+        "finished" (lease lost, job already finished) `LeaseLost` is raised and the whole transaction,
+        including everything the handler stored, is rolled back. An exception in the block also rolls
+        back and the job is not finished. Same rule as `finish()`: use it exactly once, last.
+
+        The job row is not locked while the work runs, so `heartbeat()` (and the runner's own) is never
+        blocked by it. A decision that enqueues the same job meanwhile sets `rerun`, which `finish_job`
+        sees under its row lock and requeues the job instead of marking it done.
+        """
+        async with self.engine.begin() as conn:
+            yield conn
+            result = (
+                await conn.execute(
+                    text("SELECT finish_job(:id, :tok)"),
+                    {"id": self.job_id, "tok": self.lease_token},
+                )
+            ).scalar_one()
+            if result != "finished":
+                raise LeaseLost
+        self.finished = True
+
 
 Handler = Callable[[JobContext], Awaitable[None]]
 

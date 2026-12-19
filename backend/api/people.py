@@ -9,7 +9,10 @@ New suggestions are queued (`suggest_people`) in the transaction of the decision
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import os
+import threading
 from typing import Annotated, Literal
 
 from fastapi import Query, Request, Response
@@ -34,6 +37,7 @@ from backend.api.common import (
 )
 from backend.api.errors import ApiError
 from backend.api.guard import Config, Engine, User, new_router, role
+from backend.core.db import is_retryable, run_transaction
 from backend.core.events import publish, publish_asset_changes
 from backend.core.jobs import enqueue, queue_group_suggestions
 
@@ -46,6 +50,14 @@ PersonStatus = Literal["none", "suggested", "confirmed", "ignored", "not_a_face"
 _ACTIVE_FACE_MODEL = "(SELECT id FROM ai_models WHERE kind = 'face' AND is_active)"
 
 # ---------------------------------------------------------------- People
+
+def _listed(a: str) -> str:
+    """The photo list's rule: a present file outside [Originals]. Lists and counts use it."""
+    return (
+        f"EXISTS (SELECT 1 FROM asset_files lf WHERE lf.asset_id = {a}.id"
+        " AND lf.status = 'present' AND NOT lf.in_originals)"
+    )
+
 
 # Photos `queryAssets` lists for person_ids = [p]: confirmed faces of p and of everybody merged into
 # p (the filter's rule), each photo once, with a present copy outside [Originals]. One grouped
@@ -66,14 +78,14 @@ SELECT p.id, p.name, p.revision, p.merged_into_id,
   coalesce(p.cover_face_id, (
     SELECT cf.id FROM faces cf JOIN assets ca ON ca.id = cf.asset_id
     WHERE cf.person_id = p.id AND cf.person_status = 'confirmed' AND cf.model_id = {_ACTIVE_FACE_MODEL}
-      AND {visible_asset('ca')}
+      AND {_listed('ca')}
     ORDER BY cf.detection_score DESC, cf.id LIMIT 1)) AS cover_face_id,
   (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
     WHERE f.person_id = p.id AND f.person_status = 'confirmed' AND f.model_id = {_ACTIVE_FACE_MODEL}
-      AND {visible_asset('a')}) AS confirmed_count,
+      AND {_listed('a')}) AS confirmed_count,
   (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
     WHERE f.person_id = p.id AND f.person_status = 'suggested' AND f.model_id = {_ACTIVE_FACE_MODEL}
-      AND {visible_asset('a')}) AS suggested_count,
+      AND {_listed('a')}) AS suggested_count,
   coalesce((SELECT n FROM photo_counts WHERE root = p.id), 0) AS photo_count
 FROM persons p
 """
@@ -224,7 +236,7 @@ async def update_person(id: PathId, body: UpdatePersonBody, user: User, engine: 
 
 @router.delete("/people/{id}", operation_id="deletePerson", status_code=204, **role("member"))
 async def delete_person(id: PathId, revision: RevisionParam, user: User, engine: Engine) -> Response:
-    async with engine.begin() as conn:
+    async def work(conn: AsyncConnection) -> None:
         row = await _locked_person(conn, id)
         if row["merged_into_id"] is not None:
             raise ApiError(409, "person_merged", "this person was merged into another")
@@ -255,6 +267,8 @@ async def delete_person(id: PathId, revision: RevisionParam, user: User, engine:
         await conn.execute(text("DELETE FROM persons WHERE id = :id"), {"id": id})
         await audit(conn, user.id, "person.delete", "person", id)
         await publish(conn, "person.changed", {"person_id": id, "merged_into_id": None, "deleted": True})
+
+    await run_transaction(engine, work)
     return Response(status_code=204)
 
 
@@ -268,7 +282,8 @@ class MergeBody(Body):
 async def merge_person(id: PathId, body: MergeBody, user: User, engine: Engine) -> dict:
     if body.into_person_id == id:
         raise ApiError(422, "validation_failed", "a person cannot be merged into themselves")
-    async with engine.begin() as conn:
+
+    async def work(conn: AsyncConnection) -> dict:
         rows = (
             await conn.execute(
                 text(
@@ -291,6 +306,8 @@ async def merge_person(id: PathId, body: MergeBody, user: User, engine: Engine) 
                     text("SELECT merge_persons(:s, :t)"), {"s": id, "t": body.into_person_id}
                 )
         except DBAPIError as exc:
+            if is_retryable(exc):  # cancelled by the database: run the whole transaction again
+                raise
             raise ApiError(409, "person_merged", "these people cannot be merged") from exc
         await enqueue(
             conn, "suggest_people", f"person:{body.into_person_id}",
@@ -302,6 +319,8 @@ async def merge_person(id: PathId, body: MergeBody, user: User, engine: Engine) 
         await _announce_person(conn, body.into_person_id)
         await publish(conn, "resync", {"reason": "merge"})
         return await _load_person(conn, body.into_person_id)
+
+    return await run_transaction(engine, work)
 
 
 # ---------------------------------------------------------------- Faces
@@ -316,7 +335,10 @@ _FACE_FROM = (
     " JOIN ai_models m ON m.id = f.model_id AND m.kind = 'face' AND m.is_active"
     " LEFT JOIN persons pe ON pe.id = f.person_id"
 )
-_FACE_VISIBLE = visible_asset("a")
+_FACE_VISIBLE = visible_asset("a")  # decisions: any photo that is not hidden, even if its files are gone
+
+
+_FACE_LISTED = _listed("a")
 
 
 def face_dict(row) -> dict:
@@ -353,7 +375,7 @@ async def list_faces(
     by_score = status == "suggested"
     fp = fingerprint("faces", person_id, cluster_id, asset_id, status, ungrouped, undecided)
     after = decode_cursor(cursor, fp, "text" if by_score else "none")
-    where = [_FACE_VISIBLE]
+    where = [_FACE_LISTED]
     p: dict = {"lim": limit + 1}
     for column, name, value in (
         ("f.person_id", "person_id", person_id),
@@ -436,6 +458,36 @@ def _crop(data: bytes, box: tuple[float, float, float, float]) -> bytes:
         return out.getvalue()
 
 
+def _crop_cache_path(data_dir, face_id: int, revision: int, box, mtime_ns: int):
+    """Local cache file of one crop; a changed box, revision or rebuilt preview gives a new name."""
+    key = "|".join(map(str, (face_id, revision, *box, mtime_ns)))
+    digest = hashlib.sha256(key.encode()).hexdigest()[:32]
+    return data_dir / "facecrops" / digest[:2] / f"{face_id}.{digest}.webp"
+
+
+def _cached_crop(cached, preview, box) -> bytes:
+    try:
+        body = cached.read_bytes()
+        if body:
+            return body
+    except OSError:
+        pass
+    body = _crop(preview.read_bytes(), box)
+    tmp = cached.with_name(f"{cached.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(body)
+        os.replace(tmp, cached)
+    except OSError:
+        pass  # the cache is an optimisation; serve the crop anyway
+    finally:
+        try:
+            tmp.unlink()  # gone after a successful replace; left only on failure
+        except OSError:
+            pass
+    return body
+
+
 @router.get("/faces/{id}/image", operation_id="getFaceImage", **role("member"))
 async def get_face_image(
     id: PathId, request: Request, engine: Engine, settings: Config, user: User
@@ -463,9 +515,11 @@ async def get_face_image(
     headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
     if _not_modified(request, etag):
         return Response(status_code=304, headers=headers)
+    cached = _crop_cache_path(
+        settings.data_dir, id, row["revision"], (row["x"], row["y"], row["w"], row["h"]), stat.st_mtime_ns
+    )
     try:
-        data = await asyncio.to_thread(path.read_bytes)
-        body = await asyncio.to_thread(_crop, data, (row["x"], row["y"], row["w"], row["h"]))
+        body = await asyncio.to_thread(_cached_crop, cached, path, (row["x"], row["y"], row["w"], row["h"]))
     except FileNotFoundError:
         raise ApiError(404, "preview_not_ready", "the preview is not there") from None
     except OSError as exc:
@@ -597,14 +651,16 @@ def _touched() -> dict:
 
 @router.post("/faces/decisions", operation_id="decideFaces", **role("member"))
 async def decide_faces(body: DecideFacesBody, user: User, engine: Engine) -> dict:
-    touched = _touched()
-    results = []
-    async with engine.begin() as conn:
+    async def work(conn: AsyncConnection) -> dict:
+        touched = _touched()  # rebuilt for each try
+        results = []
         for d in body.decisions:
             try:
                 async with conn.begin_nested():  # a failed item leaves the others alone
                     results.append(await _decide_one(conn, user.id, d, touched))
-            except DBAPIError:
+            except DBAPIError as exc:
+                if is_retryable(exc):  # cancelled by the database: run the whole transaction again
+                    raise
                 results.append({"face_id": d.face_id, "result": "person_merged"})
         applied = sum(1 for r in results if r["result"] == "applied")
         if applied:
@@ -612,7 +668,9 @@ async def decide_faces(body: DecideFacesBody, user: User, engine: Engine) -> dic
             await audit(
                 conn, user.id, "faces.decide", "face", None, {"applied": applied, "count": len(results)}
             )
-    return {"results": results}
+        return {"results": results}
+
+    return await run_transaction(engine, work)
 
 
 # ---------------------------------------------------------------- Groups
@@ -624,7 +682,7 @@ _GROUPS_SQL = f"""
 SELECT g.id, g.face_count, g.photo_count, g.match_score, mp.id AS person_id, mp.name AS person_name,
   {_HAS_SUGGESTION} AS has_suggestion, ARRAY(
     SELECT sf.id FROM faces sf JOIN assets sa ON sa.id = sf.asset_id
-    WHERE sf.cluster_id = g.id AND sf.decided_by IS NULL AND {visible_asset('sa')}
+    WHERE sf.cluster_id = g.id AND sf.decided_by IS NULL AND {_listed('sa')}
     ORDER BY sf.detection_score DESC, sf.id LIMIT 9) AS sample_face_ids
 FROM (
   SELECT c.id, c.match_face_id, c.match_score, count(*) AS face_count,
@@ -633,7 +691,7 @@ FROM (
       AND pf.status = 'present' AND NOT pf.in_originals)) AS photo_count
   FROM face_clusters c JOIN faces f ON f.cluster_id = c.id AND f.decided_by IS NULL
     JOIN assets a ON a.id = f.asset_id
-  WHERE c.model_id = {_ACTIVE_FACE_MODEL} AND {visible_asset('a')}
+  WHERE c.model_id = {_ACTIVE_FACE_MODEL} AND {_listed('a')}
   GROUP BY c.id HAVING count(*) >= 2) g
   LEFT JOIN faces mf ON mf.id = g.match_face_id AND mf.person_status = 'confirmed'
     AND mf.model_id = {_ACTIVE_FACE_MODEL}
@@ -747,8 +805,8 @@ FROM m ORDER BY m.id
 async def decide_face_cluster(id: PathId, body: ClusterDecisionBody, user: User, engine: Engine) -> dict:
     from backend.ai.suggest import match_min
 
-    touched = _touched()
-    async with engine.begin() as conn:
+    async def work(conn: AsyncConnection) -> dict:
+        touched = _touched()  # rebuilt for each try
         cluster = (
             await conn.execute(
                 text(
@@ -860,9 +918,11 @@ async def decide_face_cluster(id: PathId, body: ClusterDecisionBody, user: User,
                     await publish(conn, "face_cluster_suggestions.changed", {"changed_count": changed})
                 await audit(conn, user.id, "face_cluster.decide", "face_cluster", id,
                             {"action": "reject", "faces": len(take)})
-    return {
-        "matched": len(faces),
-        "changed": len(take),
-        "skipped": len(faces) - len(take),
-        "change_id": None,
-    }
+        return {
+            "matched": len(faces),
+            "changed": len(take),
+            "skipped": len(faces) - len(take),
+            "change_id": None,
+        }
+
+    return await run_transaction(engine, work)

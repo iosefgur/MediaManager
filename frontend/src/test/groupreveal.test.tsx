@@ -1,0 +1,122 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+type Body = { filter: { person_ids?: number[]; favourite?: boolean; face_cluster_id?: number }; sort: string; cursor?: string; start?: Record<string, unknown>; limit: number };
+const post = vi.hoisted(() => vi.fn());
+const get = vi.hoisted(() => vi.fn());
+vi.mock('../api/client', async (orig) => ({ ...(await orig<object>()), api: { POST: post, GET: get, PUT: vi.fn() } }));
+vi.mock('../data/images', () => ({ thumbs: { cached: () => undefined, request: vi.fn(() => () => undefined) } }));
+vi.mock('../data/previews', () => ({ loadViewerImage: vi.fn(() => new Promise(() => undefined)) }));
+
+import type { AssetSummary } from '../api/types';
+import { Library } from '../components/Library';
+import { DEFAULT_FILTER } from '../lib/filter';
+import { useBrowse } from '../state/browse';
+import { useReveal } from '../state/listNav';
+import { useNav } from '../state/nav';
+import { useSelection } from '../state/selection';
+import { useToasts } from '../state/toast';
+
+class RO {
+  observe() {}
+  disconnect() {}
+  unobserve() {}
+}
+vi.stubGlobal('ResizeObserver', RO);
+
+const TOTAL = 1000;
+const SIZE = 200;
+const item = (id: number): AssetSummary =>
+  ({ id, asset_type: 'image', width: 10, height: 10, taken_at: '2024-01-01T00:00:00', taken_precision: 'day', edit_version: 0, previews_ready: true, read_error: null, is_favourite: false, rating: null }) as AssetSummary;
+
+const ok = (data: unknown) => Promise.resolve({ data, response: new Response('{}', { status: 200 }) });
+const fail = (status: number, code: string) => Promise.resolve({ error: { code, message: code }, response: new Response('{}', { status }) });
+
+/** Photos 1..1000, newest first. A person's photos are the multiples of 7, favourites the multiples of 10. */
+function visible(filter: Body['filter']): number[] {
+  return Array.from({ length: TOTAL }, (_, i) => i + 1).filter((id) => (!filter.person_ids || id % 7 === 0) && (filter.face_cluster_id === undefined || id % 3 === 0) && (!filter.favourite || id % 10 === 0));
+}
+
+let queries: Body[] = [];
+let oldServer = false;
+/** Pages before the first are never answered, so the window keeps a gap above it. */
+let holdPrev = false;
+function server(path: string, opts: { body: Body }) {
+  if (path === '/assets/timeline') return ok({ buckets: [{ period: '2024-01', count: 600 }, { period: '2023-05', count: 395 }], undated_count: 5 });
+  if (path !== '/assets/query') return ok({ items: [] });
+  const b = opts.body;
+  queries.push(b);
+  const list = visible(b.filter);
+  const at = (from: number, to: number) => {
+    const a = Math.max(0, from);
+    const page: Record<string, unknown> = { items: list.slice(a, to).map(item), next_cursor: to < list.length ? `n:${to}` : null };
+    if (!oldServer) page['prev_cursor'] = a > 0 ? `p:${a}` : null;
+    return ok(page);
+  };
+  if (b.cursor) {
+    const [dir, n] = b.cursor.split(':');
+    const i = Number(n);
+    if (dir === 'p' && holdPrev) return new Promise(() => undefined);
+    return dir === 'n' ? at(i, i + SIZE) : at(i - SIZE, i);
+  }
+  const s = b.start;
+  if (!s) return at(0, SIZE);
+  if ('asset_id' in s) {
+    const i = list.indexOf(s['asset_id'] as number);
+    return i < 0 ? fail(404, 'asset_not_in_list') : at(i, i + SIZE);
+  }
+  if ('at' in s && s['at'] === 'end') return at(list.length - SIZE, list.length);
+  return at(600, 600 + SIZE);
+}
+
+beforeEach(() => {
+  post.mockReset();
+  get.mockReset();
+  queries = [];
+  oldServer = false;
+  holdPrev = false;
+  post.mockImplementation(server);
+  get.mockResolvedValue({ data: { items: [] }, response: new Response('{}', { status: 200 }) });
+  useBrowse.setState({ filter: { ...DEFAULT_FILTER }, sort: 'taken_desc', search: '', mode: 'browse', similarTo: null });
+  useSelection.setState({ ids: new Set(), cursor: 0, anchor: null });
+  useReveal.setState({ request: null });
+  useToasts.setState({ toasts: [] });
+  useNav.setState({ viewerId: null, pendingScroll: null });
+});
+afterEach(() => {
+  document.body.innerHTML = '';
+});
+
+const selected = () => [...useSelection.getState().ids];
+/** Wait until the page has nothing loading: the first page is in and no request is outstanding. */
+async function settled(n: number) {
+  await waitFor(() => expect(queries.length).toBeGreaterThanOrEqual(n));
+  await waitFor(() => expect(screen.getByTestId('grid')).toBeInTheDocument());
+}
+
+
+describe('a face of a group leads to its photo', () => {
+  it('shows the group, then selects a photo beyond the first page', async () => {
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(900, { group: 7 }));
+    await waitFor(() => expect(useBrowse.getState().filter.face_cluster_id).toBe(7));
+    await waitFor(() => expect(selected()).toEqual([900]));
+    expect(useToasts.getState().toasts).toEqual([]);
+  });
+  it('selects a photo on the first page', async () => {
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(30, { group: 7 }, true));
+    await waitFor(() => expect(useNav.getState().viewerId).toBe(30));
+    expect(useToasts.getState().toasts).toEqual([]);
+  });
+  it('works when another group is already shown', async () => {
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, face_cluster_id: 8 } });
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(900, { group: 7 }));
+    await waitFor(() => expect(selected()).toEqual([900]));
+    expect(useToasts.getState().toasts).toEqual([]);
+  });
+});

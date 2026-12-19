@@ -10,15 +10,22 @@ the predicates `person_status = 'confirmed'` and `decided_by IS NULL`).
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from backend.ai.store import hidden_sql
+from backend.core.db import is_retryable, sqlstate
 from backend.core.events import publish, publish_asset_changes
 from backend.core.jobs import JobContext, JobError
+
+log = logging.getLogger(__name__)
 
 DEFAULT_MATCH_MIN = 0.50
 ASSET_NEIGHBOURS = 20
@@ -199,22 +206,10 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
     await _prepare(conn)
     threshold = match_min()
 
-    # Suggestions that a confirmation on the same photo has made pointless.
-    cleared = (
-        await conn.execute(
-            text(
-                "UPDATE faces f SET person_id = NULL, person_status = 'none', match_score = NULL"
-                " WHERE f.person_id = :p AND f.person_status = 'suggested' AND f.decided_by IS NULL"
-                " AND EXISTS (SELECT 1 FROM faces c WHERE c.asset_id = f.asset_id AND c.person_id = :p"
-                "             AND c.person_status = 'confirmed') RETURNING f.asset_id"
-            ),
-            {"p": pid},
-        )
-    ).scalars().all()
-    if cleared:
-        out.persons.add(pid)
-        out.assets.update(cleared)
-
+    # Lock order: this job locks no face while it reads (up to 200 vector queries). Decisions lock
+    # faces `ORDER BY id`, so all faces that may change are locked here in one statement in that
+    # order, then everything is read again from the current state (READ COMMITTED) and only locked
+    # faces are changed: a person's decision made meanwhile always wins and nothing can deadlock.
     sources = (
         await conn.execute(
             text(
@@ -232,10 +227,50 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
         ):
             if sim >= threshold and (face_id not in best or sim > best[face_id][0]):
                 best[face_id] = (float(sim), asset_id)
+    assets_of_best = list({a for _s, a in best.values()})
+    # Every face this run may change, locked in one statement in ID order (as decisions do): the
+    # suggestions a confirmation has made pointless, the candidates, and this person's suggestions on
+    # the candidates' photos. Faces a person decided meanwhile (decided_by set) are not returned.
+    locked = set(
+        (
+            await conn.execute(
+                text(
+                    "SELECT f.id FROM faces f WHERE f.decided_by IS NULL AND ("  # noqa: S608
+                    " f.id = ANY(CAST(:best AS bigint[]))"
+                    " OR (f.person_id = :p AND f.person_status = 'suggested' AND ("
+                    "   f.asset_id = ANY(CAST(:assets AS bigint[]))"
+                    "   OR EXISTS (SELECT 1 FROM faces c WHERE c.asset_id = f.asset_id AND c.person_id = :p"
+                    "              AND c.person_status = 'confirmed'))))"
+                    " ORDER BY f.id FOR UPDATE OF f"
+                ),
+                {"best": list(best), "assets": assets_of_best, "p": pid},
+            )
+        ).scalars()
+    )
+    if not locked:
+        return out
+    lock_list = sorted(locked)
+
+    # Suggestions that a confirmation on the same photo has made pointless (state read after the lock).
+    cleared = (
+        await conn.execute(
+            text(
+                "UPDATE faces f SET person_id = NULL, person_status = 'none', match_score = NULL"
+                " WHERE f.id = ANY(CAST(:locked AS bigint[]))"
+                " AND f.person_id = :p AND f.person_status = 'suggested' AND f.decided_by IS NULL"
+                " AND EXISTS (SELECT 1 FROM faces c WHERE c.asset_id = f.asset_id AND c.person_id = :p"
+                "             AND c.person_status = 'confirmed') RETURNING f.asset_id"
+            ),
+            {"p": pid, "locked": lock_list},
+        )
+    ).scalars().all()
+    if cleared:
+        out.persons.add(pid)
+        out.assets.update(cleared)
     if not best:
         return out
 
-    ids = list(best)
+    ids = [i for i in best if i in locked]
     state = {
         r["id"]: r
         for r in (
@@ -243,7 +278,7 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
                 text(
                     "SELECT f.id, f.asset_id, f.person_id, f.match_score FROM faces f"  # noqa: S608
                     " WHERE f.id = ANY(:ids) AND f.decided_by IS NULL AND f.model_id = :m"
-                    " AND NOT " + hidden_sql("f.asset_id") + " FOR UPDATE OF f"
+                    " AND NOT " + hidden_sql("f.asset_id")
                 ),
                 {"ids": ids, "m": model},
             )
@@ -269,7 +304,7 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
             )
         ).scalars()
     )
-    # This person's suggestions that already sit on those photos, on other faces.
+    # This person's suggestions that already sit on those photos, on other (locked) faces.
     existing = {
         (r["asset_id"], r["id"]): r["match_score"]
         for r in (
@@ -277,8 +312,9 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
                 text(
                     "SELECT id, asset_id, match_score FROM faces WHERE person_id = :p"
                     " AND person_status = 'suggested' AND decided_by IS NULL AND asset_id = ANY(:a)"
+                    " AND id = ANY(CAST(:locked AS bigint[]))"
                 ),
-                {"p": pid, "a": asset_ids},
+                {"p": pid, "a": asset_ids, "locked": lock_list},
             )
         ).mappings()
     }
@@ -324,22 +360,53 @@ async def publish_outcome(conn: AsyncConnection, out: Outcome, *, asset_job: boo
         await publish_asset_changes(conn, sorted(out.assets), ["faces"])
 
 
+async def _finish_last_retrying(
+    ctx: JobContext, work: Callable[[AsyncConnection], Awaitable[None]], *, tries: int = 4
+) -> None:
+    """`ctx.finish_last()` around `work`; if the database cancels the transaction (deadlock 40P01,
+    serialization failure 40001) it is rolled back (nothing stored, job not finished) and run again
+    at once, a few times. `work` builds its state anew each try. `LeaseLost` and other errors pass."""
+    for attempt in range(1, tries + 1):
+        try:
+            async with ctx.finish_last() as conn:
+                await work(conn)
+            return
+        except Exception as exc:
+            if ctx.finished or attempt >= tries or not is_retryable(exc):
+                raise
+            log.warning(
+                "%s cancelled (SQLSTATE %s); try %d of %d", ctx.job_type, sqlstate(exc), attempt + 1, tries
+            )
+            await asyncio.sleep(random.uniform(0.02, 0.12) * attempt)
+
+
 async def suggest_people(ctx: JobContext) -> None:
-    """Handler of the NAS runner: `asset:<id>` jobs carry `asset_id`, `person:<id>` jobs `person_id`."""
+    """Handler of the NAS runner: `asset:<id>` jobs carry `asset_id`, `person:<id>` jobs `person_id`.
+
+    `finish_last`: the job row is locked last, after the faces, as decisions do (faces, then the job
+    they enqueue). Also when there is nothing to do: the early returns end the block, which finishes
+    the job. A decision that queued the same job meanwhile has set `rerun`, so the job runs again."""
     person_id = (ctx.payload or {}).get("person_id")
     if ctx.asset_id is None and not isinstance(person_id, int):
         raise JobError("bad_payload", "suggest_people needs an asset or a person", retry=False)
-    async with ctx.finish() as conn:
+
+    async def work(conn: AsyncConnection) -> None:
         if ctx.asset_id is not None:
             out = await suggest_for_asset(conn, ctx.asset_id)
         else:
             out = await suggest_for_person(conn, person_id)
         await publish_outcome(conn, out, asset_job=ctx.asset_id is not None)
 
+    await _finish_last_retrying(ctx, work)
+
 
 async def suggest_groups(ctx: JobContext) -> None:
-    """`suggest_groups` (`library`): compare every group with the confirmed faces (migration 0014)."""
-    async with ctx.finish() as conn:
+    """`suggest_groups` (`library`): compare every group with the confirmed faces (migration 0014).
+
+    The comparison reads without row locks; the function writes the changed groups in one UPDATE at
+    its end, so a group row is locked only from then until the commit (milliseconds)."""
+
+    async def work(conn: AsyncConnection) -> None:
         changed = (
             await conn.execute(
                 text("SELECT suggest_face_clusters(CAST(:p AS real))"), {"p": match_min()}
@@ -347,3 +414,5 @@ async def suggest_groups(ctx: JobContext) -> None:
         ).scalar_one()
         if changed > 0:
             await publish(conn, "face_cluster_suggestions.changed", {"changed_count": changed})
+
+    await _finish_last_retrying(ctx, work)

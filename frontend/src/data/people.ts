@@ -4,12 +4,12 @@ import { api, call } from '../api/client';
 import { isAbort } from '../api/errors';
 import type { Face } from '../api/types';
 
-const CAP = 400;
+const CAP = 2000;
 const cache = new Map<string, string>();
 
 /** Face crops go a few at a time, so they never crowd out the photo thumbnails. A request that is
  * still waiting when its view goes away is dropped from the queue; a running one is aborted. */
-const MAX_RUNNING = 4;
+const MAX_RUNNING = 8;
 let running = 0;
 const waiting: Array<() => void> = [];
 function pump(): void {
@@ -43,10 +43,11 @@ export function useFaceImage(faceId: number, revision: number): { url: string | 
   useEffect(() => {
     const hit = cache.get(key);
     if (hit) {
-      setState({ key, url: hit, failed: false });
+      // Already known (also after an aborted request): no new request, and no extra render when the state shows it.
+      setState((prev) => (prev.key === key && prev.url === hit && !prev.failed ? prev : { key, url: hit, failed: false }));
       return;
     }
-    setState({ key, url: null, failed: false });
+    setState((prev) => (prev.key === key && prev.url === null && !prev.failed ? prev : { key, url: null, failed: false }));
     const controller = new AbortController();
     const dequeue = queued(() =>
       call(api.GET('/faces/{id}/image', { params: { path: { id: faceId } }, parseAs: 'blob', signal: controller.signal }))

@@ -37,6 +37,16 @@ router = new_router()
 _WAIT_SECONDS = 3.0
 _POLL_SECONDS = 0.1
 _MAX_WORDS = 8
+# Punctuation at the start or end of a word is not part of the word (apostrophes, geresh, % and _ stay).
+_EDGE = ".,;:!?\"()[]{}“”„«»"
+
+
+def _text_words(key: str) -> list[str]:
+    """The words matched against tags, texts, places and names; edge punctuation removed.
+    A word that becomes empty is dropped; if every word would be dropped the words stay as typed."""
+    raw = key.split()
+    kept = [w for w in (x.strip(_EDGE) for x in raw) if w]
+    return (kept or raw)[:_MAX_WORDS]
 _TEXT_CANDIDATES = 1000
 _WEIGHTS = {"person": 2.0, "tag": 1.5, "place": 1.0, "description": 1.0, "file_name": 0.5}
 _STRONG, _WEAK = 0.10, 0.08  # cut-off for a photo found only by meaning (siglip2-base-patch16-224 / fp32-1)
@@ -402,7 +412,7 @@ async def _search_with_people(
             p["pids"] = [i for i, _ in everyone]
         # 1. photos of the people that match the other words by text; or all of them if none
         if other:
-            words_ = other.split()[:_MAX_WORDS]
+            words_ = _text_words(other)
             if not small:
                 own = await _text_matches(conn, words_, [*where, shown], p)
             elif everyone:
@@ -424,7 +434,7 @@ async def _search_with_people(
         if capped or (not other and body.limit == 1):
             minimum = True
         else:
-            whole = await _text_matches(conn, key.split()[:_MAX_WORDS], where, p)
+            whole = await _text_matches(conn, _text_words(key), where, p)
             minimum = len(whole) >= _TEXT_CANDIDATES
             if small:
                 pids = set(p["pids"])
@@ -509,7 +519,7 @@ async def search_assets(body: SearchBody, user: User, engine: Engine) -> dict:
     if found:
         return await _search_with_people(body, user, engine, key, found, other, person_names)
     cut = _WEAK if body.include_weak else _STRONG
-    words = key.split()[:_MAX_WORDS]
+    words = _text_words(key)
     status, model_id = await _semantic_status(engine, user.id, key)
 
     async with engine.begin() as conn:

@@ -1,5 +1,5 @@
 import { observeElementRect, useVirtualizer } from '@tanstack/react-virtual';
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { api, call } from '../api/client';
 import { ApiError, errorMessage, isAbort } from '../api/errors';
@@ -19,6 +19,8 @@ import { decideFaces } from '../data/people';
 import { personNames } from '../data/personNames';
 import { useRemote } from '../data/useRemote';
 import { t } from '../i18n/strings';
+import { bulkResultText, facesText, groupsText, leadingSuggested, pickOf, pickRange, reconcile, runBulk, summarize, type BulkItem, type BulkResult, type GroupPick } from '../lib/groupBulk';
+import { focusIndexAfter, pickAnchor, rowInView, scrollTargetAfterChange } from '../lib/listAnchor';
 import { iso } from '../lib/peopleText';
 import { canMergePeople } from '../lib/permissions';
 import { useBrowse } from '../state/browse';
@@ -30,7 +32,7 @@ import { useSelection } from '../state/selection';
 import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
-import { LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
+import { FaceThumb, LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
 
 /** The filter `person_ids` takes at most this many people. */
 const MAX_TOGETHER = 20;
@@ -327,7 +329,7 @@ function useNoHint(): { show: boolean; seen: () => void } {
  * server decides on the faces that are still undecided. Resolves to the result; a group that is
  * gone (404) resolves to null after the usual message.
  */
-async function sendGroupDecision(id: number, action: 'confirm' | 'reject' | 'ignore', personId?: number, exclude: number[] = []) {
+async function sendGroupDecision(id: number, action: 'confirm' | 'reject' | 'ignore', personId?: number, exclude: number[] = [], bulk = false) {
   // Named or ignored from the main window's view of this group: the regrouping that follows must not drop it.
   const shownHere = action !== 'reject' && useBrowse.getState().filter.face_cluster_id === id;
   if (shownHere) beginDecision(id);
@@ -341,13 +343,15 @@ async function sendGroupDecision(id: number, action: 'confirm' | 'reject' | 'ign
       result = await call(api.POST('/face-clusters/{id}/decision', { params: { path: { id } }, body }));
     }
     if (shownHere && useBrowse.getState().filter.face_cluster_id === id) {
-      if (action === 'confirm' && personId !== undefined) useBrowse.getState().showPerson(personId);
+      // A bulk run must not jump the main window to a person once per group.
+      if (action === 'confirm' && personId !== undefined && !bulk) useBrowse.getState().showPerson(personId);
       else useBrowse.getState().showAll();
     }
     return result;
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
-      toast(t('groupGone'));
+      // In a bulk run the one result message tells how many groups were gone.
+      if (!bulk) toast(t('groupGone'));
       if (shownHere) useBrowse.getState().dropGroup(false);
       return null;
     }
@@ -358,10 +362,11 @@ async function sendGroupDecision(id: number, action: 'confirm' | 'reject' | 'ign
 }
 
 /** "Looks like Dana?" with Yes and No. Both are off while an answer is on its way. */
-function GroupSuggestion({ suggestion, busy, onYes, onNo }: { suggestion: NonNullable<FaceCluster['suggestion']>; busy: boolean; onYes: () => void; onNo: () => void }) {
+function GroupSuggestion({ suggestion, busy, onYes, onNo, pick }: { suggestion: NonNullable<FaceCluster['suggestion']>; busy: boolean; onYes: () => void; onNo: () => void; pick?: ReactNode }) {
   const name = iso(suggestion.person_name);
   return (
     <div className="group-suggest" role="group" aria-label={t('groupSuggestLooks', { name })} data-testid="group-suggestion">
+      {pick}
       <span className="group-suggest-text" dir="auto">
         {t('groupSuggestLooks', { name })}
       </span>
@@ -516,6 +521,12 @@ function GroupDetail({ id, count, photos, suggestion, onBack, onChanged, onRefre
 const GROUP_PAGE = 50;
 /** The most groups one request may ask for (the contract's maximum), used to load the rest of the list in a few requests. */
 const GROUP_BULK = 500;
+/** Page size when reading only the groups that have a suggestion: small, so little more than they is loaded. */
+const GROUP_SUGGESTED_PAGE = 100;
+/** Refreshes caused by events are at least this far apart. */
+const REFRESH_EVERY_MS = 3000;
+/** Wait before a failed check of the selection after a reconnect is tried again. */
+const VERIFY_RETRY_MS = 2000;
 
 /** Groups of unnamed faces, 50 at a time (often 900 or more). A new grouping starts over. */
 function useGroups(epoch: number) {
@@ -567,24 +578,24 @@ function useGroups(epoch: number) {
    * Read every remaining page, keeping the order. Resolves true when the end was reached, false when
    * stopped or failed. If the groups were rebuilt (404 on the cursor) it starts over once.
    */
-  const loadAll = useCallback(async (): Promise<boolean> => {
-    if (state.current.cursor === null) return false;
+  const loadPages = useCallback(async (limit: number, enough?: (all: FaceCluster[]) => boolean): Promise<{ ok: boolean; items: FaceCluster[] }> => {
+    let acc: FaceCluster[] = state.current.items ?? [];
+    if (state.current.cursor === null) return { ok: false, items: acc };
     controller.current?.abort();
     bulk.current?.abort();
     const c = new AbortController();
     bulk.current = c;
     setLoading(true);
     let from: string | null = state.current.cursor;
-    let acc: FaceCluster[] = state.current.items ?? [];
     let restarted = false;
     setProgress(acc.length);
     try {
       for (;;) {
         let page;
         try {
-          page = await call(api.GET('/face-clusters', { params: { query: { limit: GROUP_BULK, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
+          page = await call(api.GET('/face-clusters', { params: { query: { limit, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
         } catch (e) {
-          if (isAbort(e)) return false;
+          if (isAbort(e)) return { ok: false, items: acc };
           if (from && !restarted && e instanceof ApiError && e.status === 404) {
             restarted = true;
             from = null;
@@ -592,7 +603,7 @@ function useGroups(epoch: number) {
             continue;
           }
           toastError(t('groupsLoadFailed'));
-          return false;
+          return { ok: false, items: acc };
         }
         const seen = new Set(acc.map((g) => g.id));
         acc = [...acc, ...page.items.filter((g) => !seen.has(g.id))];
@@ -600,7 +611,7 @@ function useGroups(epoch: number) {
         setItems(acc);
         setCursor(from);
         setProgress(acc.length);
-        if (from === null) return true;
+        if (from === null || enough?.(acc)) return { ok: true, items: acc };
       }
     } finally {
       if (bulk.current === c) {
@@ -610,8 +621,18 @@ function useGroups(epoch: number) {
       }
     }
   }, []);
+  const loadAll = useCallback(async (): Promise<boolean> => (await loadPages(GROUP_BULK)).ok, [loadPages]);
+  /** Read pages until a group without a suggestion appears (the suggested ones come first). Resolves to the loaded list, or null when stopped or failed. */
+  const loadSuggested = useCallback(async (): Promise<FaceCluster[] | null> => {
+    const have = state.current.items ?? [];
+    if (state.current.cursor === null || have.some((g) => !g.suggestion)) return have;
+    const r = await loadPages(GROUP_SUGGESTED_PAGE, (all) => all.some((g) => !g.suggestion));
+    return r.ok ? r.items : null;
+  }, [loadPages]);
 
   const refreshing = useRef<AbortController | null>(null);
+  /** A resync is reading the list: a plain refresh must not abort it (it would leave the check undone). */
+  const resyncing = useRef(false);
   /**
    * Bring the loaded groups up to date (new suggestions, a group that was named) without starting over:
    * the same number of groups is read again from the first page, and the list is replaced in place,
@@ -619,7 +640,7 @@ function useGroups(epoch: number) {
    */
   const refresh = useCallback(async () => {
     const want = state.current.items?.length ?? 0;
-    if (want === 0 || bulk.current) return;
+    if (want === 0 || bulk.current || resyncing.current) return;
     refreshing.current?.abort();
     const c = new AbortController();
     refreshing.current = c;
@@ -642,14 +663,53 @@ function useGroups(epoch: number) {
     }
   }, []);
 
+  /**
+   * After a reconnect or a resync: read the groups again from the first page, at least as many as were
+   * loaded and, when given, until every ID in `mustFind` was seen or the list ended. The list is replaced
+   * in place, so it does not shrink to the first page. Resolves to the new list, or null when not done.
+   */
+  const resync = useCallback(async (mustFind: number[]): Promise<{ items: FaceCluster[]; ended: boolean } | null> => {
+    const want = state.current.items?.length ?? 0;
+    if (want === 0 || bulk.current || resyncing.current) return null;
+    refreshing.current?.abort();
+    const c = new AbortController();
+    refreshing.current = c;
+    resyncing.current = true;
+    try {
+      let from: string | null = null;
+      let acc: FaceCluster[] = [];
+      for (;;) {
+        const page: { items: FaceCluster[]; next_cursor: string | null } = await call(api.GET('/face-clusters', { params: { query: { limit: GROUP_BULK, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
+        const seen = new Set(acc.map((g) => g.id));
+        acc = [...acc, ...page.items.filter((g) => !seen.has(g.id))];
+        from = page.next_cursor;
+        if (from === null) break;
+        if (acc.length >= want) {
+          const have = new Set(acc.map((g) => g.id));
+          if (mustFind.every((id) => have.has(id))) break;
+        }
+      }
+      if (c.signal.aborted || bulk.current) return null;
+      setItems(acc);
+      setCursor(from);
+      return { items: acc, ended: from === null };
+    } catch {
+      return null;
+    } finally {
+      resyncing.current = false;
+    }
+  }, []);
+
   return {
     items,
     loading,
     hasMore: cursor !== null,
     refresh,
+    resync,
     progress,
     loadMore: () => cursor && fetchPage(cursor),
     loadAll,
+    loadSuggested,
     stop: () => bulk.current?.abort(),
     reload: () => setN((x) => x + 1),
   };
@@ -667,8 +727,115 @@ function focusGroup(root: HTMLElement | null, id: number, tries = 12): void {
   if (tries > 0) requestAnimationFrame(() => focusGroup(root, id, tries - 1));
 }
 
+export interface GroupActs {
+  open: (g: FaceCluster) => void;
+  menu: (g: FaceCluster) => MenuItem[];
+  goTo: (index: number, align: 'start' | 'end' | 'auto') => void;
+  answer: (g: FaceCluster, action: 'confirm' | 'reject') => Promise<void>;
+  togglePick: (g: FaceCluster, range: boolean) => void;
+}
+
+/** One row of the groups list. Memoised: a scroll step that only moves the window leaves drawn rows alone. */
+export const GroupRow = memo(function GroupRow({ g, index, total, top, measure, current, shown, locked, busy, selecting, picked, acts }: {
+  g: FaceCluster;
+  index: number;
+  total: number;
+  top: number;
+  measure: (el: HTMLLIElement | null) => void;
+  current: boolean;
+  shown: boolean;
+  locked: boolean;
+  busy: boolean;
+  selecting: boolean;
+  picked: boolean;
+  acts: GroupActs;
+}) {
+  const shiftSpace = useRef(false);
+  return (
+    <li data-index={index} ref={measure} aria-setsize={total} aria-posinset={index + 1} style={{ transform: `translateY(${top}px)` }}>
+      <button
+        type="button"
+        className={`group-card${current ? ' current' : ''}`}
+        data-testid="group-card"
+        data-cluster-id={g.id}
+        data-shown={shown ? 'true' : undefined}
+        aria-current={current ? 'true' : undefined}
+        aria-label={t('groupOpen', { count: g.face_count })}
+        disabled={locked}
+        onClick={() => acts.open(g)}
+        onContextMenu={(e) => showMenu(e, acts.menu(g))}
+        onKeyDown={(e) => {
+          menuKey(e, acts.menu(g));
+          if (e.defaultPrevented) return;
+          if (e.key === 'ArrowDown' && index < total - 1) {
+            e.preventDefault();
+            acts.goTo(index + 1, 'auto');
+          } else if (e.key === 'ArrowUp' && index > 0) {
+            e.preventDefault();
+            acts.goTo(index - 1, 'auto');
+          } else if (e.key === 'Home' || e.key === 'End') {
+            // The first or last loaded group: scroll there, then focus its card.
+            e.preventDefault();
+            if (e.key === 'Home') acts.goTo(0, 'start');
+            else acts.goTo(total - 1, 'end');
+          }
+        }}
+      >
+        <span className="group-samples" aria-hidden="true">
+          {g.sample_face_ids.slice(0, 4).map((fid) => (
+            // The virtual list draws only rows near the view, so the crop is requested at once.
+            <FaceThumb key={fid} faceId={fid} revision={0} label="" />
+          ))}
+        </span>
+        <span className="count">{g.face_count}</span>
+      </button>
+      {g.suggestion && (
+        <GroupSuggestion
+          suggestion={g.suggestion}
+          busy={busy || locked}
+          onYes={() => void acts.answer(g, 'confirm')}
+          onNo={() => void acts.answer(g, 'reject')}
+          pick={
+            selecting ? (
+              <label className="group-pick">
+                <input
+                  type="checkbox"
+                  data-testid="group-pick"
+                  data-cluster-id={g.id}
+                  checked={picked}
+                  disabled={locked}
+                  aria-label={t('groupsPickLabel', { count: g.face_count, name: iso(g.suggestion.person_name) })}
+                  onChange={() => undefined}
+                  onClick={(e) => acts.togglePick(g, e.shiftKey)}
+                  onKeyDown={(e) => {
+                    if (e.key === ' ' && e.shiftKey) {
+                      e.preventDefault();
+                      shiftSpace.current = true;
+                      acts.togglePick(g, true);
+                    }
+                  }}
+                  onKeyUp={(e) => {
+                    // The key-up of Shift+Space would click the box again.
+                    if (e.key === ' ' && shiftSpace.current) {
+                      e.preventDefault();
+                      shiftSpace.current = false;
+                    }
+                  }}
+                />
+                <span aria-hidden="true">{t('groupsPick')}</span>
+              </label>
+            ) : undefined
+          }
+        />
+      )}
+    </li>
+  );
+});
+
 function GroupsView({ onNamed }: { onNamed: () => void }) {
-  const epoch = useLive((s) => s.clustersEpoch);
+  // Only `face_clusters.changed` makes every group ID invalid; a reconnect or resync reads the list again in place.
+  const epoch = useLive((s) => s.groupsReplaced);
+  const syncEpoch = useLive((s) => s.clustersEpoch);
   const suggestionsEpoch = useLive((s) => s.suggestionsEpoch);
   const groups = useGroups(epoch);
   const [open, setOpen] = useState<{ id: number; count: number; photos: number } | null>(null);
@@ -682,19 +849,259 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
   const [margin, setMargin] = useState(0);
   const [atLast, setAtLast] = useState(false);
   const [busy, setBusy] = useState<Set<number>>(new Set());
+  const answering = useRef<Set<number>>(new Set());
   const root = useRef<HTMLDivElement>(null);
   // A group that left the list (named, left out) or an opened group that was closed: keep the keyboard focus in the list.
   const [pending, setPending] = useState<{ id: number; index: number } | null>(null);
   const hint = useNoHint();
+  const hintAtStart = useRef(hint.show);
   const items = useMemo(() => groups.items ?? [], [groups.items]);
 
-  // Suggestions arrive in the background: read the loaded groups again, in place.
+  // Suggestions arrive in the background: read the loaded groups again, in place (at most every few seconds).
   const first = useRef(true);
-  const { refresh } = groups;
+  const { refresh, resync } = groups;
+  const lastRefresh = useRef(0);
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (first.current) first.current = false;
-    else void refresh();
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    const wait = REFRESH_EVERY_MS - (Date.now() - lastRefresh.current);
+    if (wait <= 0) {
+      lastRefresh.current = Date.now();
+      void refresh();
+    } else if (!refreshTimer.current) {
+      refreshTimer.current = setTimeout(() => {
+        refreshTimer.current = null;
+        lastRefresh.current = Date.now();
+        void refresh();
+      }, wait);
+    }
   }, [suggestionsEpoch, refresh]);
+  useEffect(
+    () => () => {
+      if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    },
+    [],
+  );
+
+  // Answering several groups at once. The selection keeps the person seen at the time of ticking.
+  const [selecting, setSelecting] = useState(false);
+  const [selection, setSelection] = useState<ReadonlyMap<number, GroupPick>>(() => new Map());
+  const [run, setRun] = useState<{ action: 'confirm' | 'reject'; done: number; total: number; stopping: boolean } | null>(null);
+  const [confirm, setConfirm] = useState<{ action: 'confirm' | 'reject'; items: BulkItem[] } | null>(null);
+  const [message, setMessage] = useState('');
+  const [loadingSelection, setLoadingSelection] = useState(false);
+  const anchor = useRef<number | null>(null);
+  const running = useRef(false);
+  const stopRequested = useRef(false);
+  const unmounted = useRef(false);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const selectButton = useRef<HTMLButtonElement>(null);
+  const stopButton = useRef<HTMLButtonElement>(null);
+  const locked = run !== null;
+  // Leaving the view during a run: the request in flight finishes, then the run stops.
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+      stopRequested.current = true;
+    };
+  }, []);
+  // Reconnect or resync: the list is read again in place, and every selected group is looked for through the
+  // list. Until that worked, the selection is not trusted: nothing is sent, and the check is repeated.
+  const syncSeen = useRef({ sync: syncEpoch, replaced: epoch });
+  const [unverified, setUnverified] = useState(false);
+  const [verifyTry, setVerifyTry] = useState(0);
+  const offlineNote = useRef(false);
+  useEffect(() => {
+    const was = syncSeen.current;
+    syncSeen.current = { sync: syncEpoch, replaced: epoch };
+    if (was.sync === syncEpoch || was.replaced !== epoch) return;
+    setUnverified(true);
+    setVerifyTry((n) => n + 1);
+    // The connection is back: the note that it was lost is out of date.
+    if (offlineNote.current) {
+      offlineNote.current = false;
+      const n = selectionRef.current.size;
+      setMessage(n > 0 ? t('groupsReconnected', { groups: groupsText(n) }) : '');
+    }
+  }, [syncEpoch, epoch]);
+  useEffect(() => {
+    if (!unverified || run) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    void (async () => {
+      const ids = [...selectionRef.current.keys()];
+      const got = await resync(ids);
+      if (!alive || unmounted.current) return;
+      if (!got) {
+        if (selectionRef.current.size === 0 && itemsRef.current.length === 0) {
+          setUnverified(false);
+          return;
+        }
+        // The server may still be starting, or another read was in the way: try again.
+        timer = setTimeout(() => setVerifyTry((n) => n + 1), VERIFY_RETRY_MS);
+        return;
+      }
+      const now = [...selectionRef.current.keys()];
+      const have = new Set(got.items.map((g) => g.id));
+      if (!got.ended && now.some((id) => !have.has(id))) {
+        // Groups ticked meanwhile were not looked for: read again with them.
+        setVerifyTry((n) => n + 1);
+        return;
+      }
+      const rec = reconcile(selectionRef.current, got.items, true);
+      if (rec.dropped.length > 0) {
+        setSelection(rec.selection);
+        setMessage(t('groupsResyncDropped', { groups: groupsText(rec.dropped.length) }));
+      }
+      setUnverified(false);
+    })();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [unverified, verifyTry, run, resync]);
+
+  // A group whose suggestion is no longer the one seen is deselected (not while a run is on: the run checks each group itself).
+  useEffect(() => {
+    if (run || !groups.items || selection.size === 0) return;
+    const r = reconcile(selection, groups.items, !groups.hasMore);
+    if (r.dropped.length > 0) {
+      setSelection(r.selection);
+      setMessage(t('groupsDeselected', { groups: groupsText(r.dropped.length) }));
+    }
+  }, [run, groups.items, groups.hasMore, selection]);
+  // The dialog shows, and sends, only what is still selected with the same person.
+  const liveItems = useMemo(() => (confirm ? confirm.items.filter((i) => selection.get(i.id)?.personId === i.personId) : []), [confirm, selection]);
+  useEffect(() => {
+    if (confirm && liveItems.length === 0) setConfirm(null);
+  }, [confirm, liveItems]);
+  // The select bar stays at the top of the panel; the list keeps its rows clear of it.
+  const barRef = useRef<HTMLDivElement>(null);
+  const [barHeight, setBarHeight] = useState(0);
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    // No scrolling: the toggle sits at the top of the list and focusing it would jump there.
+    if (run && !wasRunning.current) stopButton.current?.focus({ preventScroll: true });
+    else if (!run && wasRunning.current) selectButton.current?.focus({ preventScroll: true });
+    wasRunning.current = run !== null;
+  }, [run]);
+
+  const forget = (id: number) =>
+    setSelection((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Map(prev);
+      next.delete(id);
+      return next;
+    });
+  function togglePick(g: FaceCluster, range: boolean) {
+    if (running.current) return;
+    const from = anchor.current;
+    anchor.current = g.id;
+    setSelection((prev) => {
+      const next = new Map(prev);
+      if (range && from !== null) {
+        for (const x of pickRange(itemsRef.current, from, g.id)) next.set(x.id, pickOf(x)!);
+      } else if (next.has(g.id)) next.delete(g.id);
+      else {
+        const p = pickOf(g);
+        if (p) next.set(g.id, p);
+      }
+      return next;
+    });
+    setMessage('');
+  }
+  async function selectAllSuggested() {
+    if (running.current || loadingSelection) return;
+    setLoadingSelection(true);
+    try {
+      const all = await groups.loadSuggested();
+      if (!all || unmounted.current) return;
+      setSelection((prev) => {
+        const next = new Map(prev);
+        for (const g of leadingSuggested(all)) next.set(g.id, pickOf(g)!);
+        return next;
+      });
+      setMessage('');
+    } finally {
+      if (!unmounted.current) setLoadingSelection(false);
+    }
+  }
+  function leaveSelecting() {
+    if (running.current) return;
+    setSelecting(false);
+    setSelection(new Map());
+    setMessage('');
+    anchor.current = null;
+  }
+  function askConfirm(action: 'confirm' | 'reject') {
+    if (running.current || selection.size === 0) return;
+    const order = new Map(itemsRef.current.map((g, i) => [g.id, i]));
+    const list = [...selection].map(([id, p]) => ({ id, ...p })).sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || a.id - b.id);
+    setConfirm({ action, items: list });
+  }
+  async function startRun(action: 'confirm' | 'reject', list: BulkItem[]) {
+    if (running.current) return;
+    // Only what is still selected with the same person, as of now.
+    list = list.filter((i) => selectionRef.current.get(i.id)?.personId === i.personId);
+    if (list.length === 0) {
+      setConfirm(null);
+      return;
+    }
+    running.current = true;
+    stopRequested.current = false;
+    setConfirm(null);
+    setMessage('');
+    setRun({ action, done: 0, total: list.length, stopping: false });
+    const startEpoch = epochRef.current;
+    let result: BulkResult | null = null;
+    try {
+      result = await runBulk(list, {
+        action,
+        send: async (item) => {
+          const r = await sendGroupDecision(item.id, action, item.personId, [], true);
+          return r ? { changed: r.changed, skipped: r.skipped } : null;
+        },
+        suggestedNow: (id) => {
+          const g = itemsRef.current.find((x) => x.id === id);
+          return g ? (g.suggestion?.person_id ?? null) : undefined;
+        },
+        replaced: () => epochRef.current !== startEpoch,
+        stopRequested: () => stopRequested.current,
+        onProgress: (done, total) => {
+          if (!unmounted.current) setRun((r) => (r ? { ...r, done, total } : r));
+        },
+      });
+      if (action === 'reject' && result.done.length > 0) hint.seen();
+      if (action === 'confirm' && result.done.length > 0) onNamed();
+      if (unmounted.current) {
+        toast(bulkResultText(action, result, true));
+        return;
+      }
+      const settled = new Set([...result.done, ...result.gone, ...result.changed]);
+      // Groups answered, gone or skipped leave the selection (a rejected group comes back unselected); failed ones stay.
+      setSelection((prev) => {
+        if (result!.stopped === 'replaced') return new Map();
+        const next = new Map(prev);
+        for (const id of settled) next.delete(id);
+        return next;
+      });
+      offlineNote.current = result.stopped === 'offline';
+      setMessage(bulkResultText(action, result));
+      if (result.stopped !== 'replaced') await groups.refresh();
+    } finally {
+      running.current = false;
+      if (!unmounted.current) setRun(null);
+    }
+  }
 
   // Only the groups in view are drawn: with over a thousand groups the list must stay light.
   const scroller = useCallback(() => (list.current?.closest('.panel') as HTMLElement | null) ?? list.current?.parentElement ?? null, []);
@@ -704,6 +1111,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     estimateSize: () => GROUP_ROW,
     overscan: 8,
     scrollMargin: margin,
+    scrollPaddingStart: barHeight > 0 ? barHeight + 8 : 0,
     getItemKey: (i) => items[i]?.id ?? i,
     measureElement: (el) => Math.round(el.getBoundingClientRect().height) || GROUP_ROW,
     initialRect: { width: 300, height: 800 },
@@ -716,16 +1124,91 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       return observeElementRect(instance, (r) => cb(r.height > 0 ? r : { width: 300, height: 800 }));
     },
   });
-  // Runs after every render on purpose: what sits above the list can change; it sets state only when the offset moved.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // What can change the height of what sits above the list. A pure scroll re-render changes none of these, so it
+  // reads no layout (the offset is measured against the scroll position, so scrolling does not move it).
+  const aboveKey = `${open ? 1 : 0}|${selecting ? 1 : 0}|${selection.size}|${message}|${run ? 1 : 0}|${confirm ? 1 : 0}|${unverified ? 1 : 0}|${hint.show ? 1 : 0}|${items.length}|${groups.progress ?? ''}|${groups.hasMore ? 1 : 0}|${groups.loading ? 1 : 0}`;
   useLayoutEffect(() => {
     const el = list.current;
     const box = scroller();
     if (!el || !box) return;
     const m = Math.round(el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop);
     if (m !== margin) setMargin(m);
+    const h = barRef.current ? Math.round(barRef.current.getBoundingClientRect().height) : 0;
+    if (h !== barHeight) setBarHeight(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aboveKey, margin, barHeight, scroller]);
+
+  // The one mechanism that keeps the user's place: the first visible group stays where it is when the list changes
+  // (a group named or sorted away, more groups appended) or when something above the list changes height (the select
+  // bar, a message). The group held on to is one that still stands near its old place, never one sorted elsewhere.
+  const anchorRec = useRef<{ ids: number[]; delta: number; top: number } | null>(null);
+  // After a list change at the top, the position is held at 0 for a few frames (the browser or the virtual list may add to it).
+  const pinFrames = useRef(0);
+  const prevItems = useRef(items);
+  useEffect(() => {
+    const box = scroller();
+    if (!box) return;
+    const stop = () => {
+      pinFrames.current = 0;
+    };
+    const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+    events.forEach((e) => box.addEventListener(e, stop, { passive: true }));
+    return () => events.forEach((e) => box.removeEventListener(e, stop));
+  }, [scroller]);
+  const prevMargin = useRef(margin);
+  useLayoutEffect(() => {
+    const box = scroller();
+    if (!list.current || !box) {
+      anchorRec.current = null;
+      prevItems.current = items;
+      prevMargin.current = margin;
+      return;
+    }
+    const rec = anchorRec.current;
+    const itemsChanged = prevItems.current !== items;
+    const moved = prevMargin.current !== margin && box.scrollTop > 0;
+    if ((itemsChanged || moved) && rec) {
+      const id = pickAnchor(rec.ids, items.map((g) => g.id));
+      const idx = id === null ? -1 : items.findIndex((g) => g.id === id);
+      const m = idx >= 0 ? virtual.measurementsCache[idx] : undefined;
+      const anchored = m ? Math.max(0, Math.round(m.start - rec.delta)) : null;
+      const target = scrollTargetAfterChange(rec.top, box.scrollTop, anchored);
+      if (target !== null) box.scrollTop = target;
+      if (rec.top <= 1 && itemsChanged) {
+        pinFrames.current = 3;
+        const step = () => {
+          if (pinFrames.current <= 0) return;
+          pinFrames.current -= 1;
+          if (box.scrollTop !== 0) box.scrollTop = 0;
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      }
+    }
+    prevItems.current = items;
+    prevMargin.current = margin;
+    const pad = barHeight > 0 ? barHeight + 8 : 0;
+    const first = virtual.getVirtualItems().find((v) => v.end > box.scrollTop + pad);
+    anchorRec.current = first ? { ids: items.slice(first.index, first.index + 6).map((g) => g.id), delta: first.start - box.scrollTop, top: box.scrollTop } : null;
   });
 
+  /** Focus a card that is already drawn without scrolling; it is scrolled into view only if it is not visible. */
+  const focusInPlace = useCallback(
+    (id: number): boolean => {
+      const card = list.current?.querySelector<HTMLButtonElement>(`[data-cluster-id="${id}"]`);
+      if (!card) return false;
+      card.focus({ preventScroll: true });
+      const box = scroller();
+      if (box) {
+        const a = card.getBoundingClientRect();
+        const b = box.getBoundingClientRect();
+        const pad = barHeight > 0 ? barHeight + 8 : 0;
+        if (a.top < b.top + pad || a.bottom > b.bottom) card.scrollIntoView?.({ block: 'nearest' });
+      }
+      return true;
+    },
+    [scroller, barHeight],
+  );
   const goTo = useCallback(
     (index: number, align: 'start' | 'end' | 'auto') => {
       const g = items[index];
@@ -740,12 +1223,39 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     setPending(null);
     const active = document.activeElement;
     if (active && active !== document.body && root.current?.contains(active)) return;
-    const gone = !items.some((g) => g.id === pending.id);
-    // The group is still there: back to it. Gone: the next one, or the previous one when it was the last.
-    const at = gone ? Math.min(pending.index, items.length - 1) : items.findIndex((g) => g.id === pending.id);
-    if (at >= 0) goTo(at, 'auto');
-    else list.current?.focus();
-  }, [pending, open, groups.loading, items, goTo]);
+    // The group is still about where it was: back to it. Gone or sorted away: whatever stands there now (the last one when it was the last).
+    const at = focusIndexAfter(pending.id, pending.index, items.map((g) => g.id));
+    const target = at >= 0 ? items[at] : undefined;
+    if (target && focusInPlace(target.id)) return;
+    if (at < 0) {
+      list.current?.focus();
+      return;
+    }
+    // Not drawn yet. If the list's own positions put it in view, wait for it to be drawn: scrolling to it now would race with
+    // the position kept by the anchor. Only a card out of view is scrolled to.
+    const box = scroller();
+    const m = virtual.measurementsCache[at];
+    const inView = !!(box && m && rowInView(m.start, m.end, box.scrollTop, box.clientHeight || 800, barHeight > 0 ? barHeight + 8 : 0));
+    if (!inView) {
+      goTo(at, 'auto');
+      return;
+    }
+    let tries = 8;
+    const wait = () => {
+      if (target && focusInPlace(target.id)) return;
+      if (--tries > 0) requestAnimationFrame(wait);
+      else goTo(at, 'auto');
+    };
+    requestAnimationFrame(wait);
+  }, [pending, open, groups.loading, items, goTo, focusInPlace, scroller, virtual, barHeight]);
+  // Appending groups must neither scroll nor drop the keyboard focus on the page: the button keeps it; if it is gone, the list gets it.
+  const afterLoad = useRef(false);
+  useEffect(() => {
+    if (groups.loading || !afterLoad.current) return;
+    afterLoad.current = false;
+    const active = document.activeElement;
+    if (!active || active === document.body) list.current?.focus({ preventScroll: true });
+  }, [groups.loading]);
   const [jump, setJump] = useState<'last' | 'first' | null>(null);
   useEffect(() => {
     if (!jump || open) return;
@@ -761,8 +1271,18 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
   // A new grouping makes any open group's ID invalid.
   const firstEpoch = useRef(true);
   useEffect(() => {
-    if (firstEpoch.current) firstEpoch.current = false;
-    else setOpen(null);
+    if (firstEpoch.current) {
+      firstEpoch.current = false;
+      return;
+    }
+    setOpen(null);
+    // Every group ID known before is invalid now, also in an open confirmation.
+    setConfirm(null);
+    anchor.current = null;
+    if (selectionRef.current.size > 0 || running.current) {
+      setSelection(new Map());
+      setMessage(t('groupsReplacedSelection'));
+    }
   }, [epoch]);
 
   const openGroup = (g: FaceCluster) => {
@@ -773,10 +1293,13 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
 
   async function answer(g: FaceCluster, action: 'confirm' | 'reject') {
     const sug = g.suggestion;
-    if (!sug || busy.has(g.id)) return;
+    // A ref, not only state: two very fast clicks come before the state is drawn.
+    if (!sug || busy.has(g.id) || answering.current.has(g.id) || running.current) return;
+    answering.current.add(g.id);
     setBusy((b) => new Set(b).add(g.id));
     try {
       const result = await sendGroupDecision(g.id, action, sug.person_id);
+      forget(g.id);
       if (action === 'reject') hint.seen();
       else if (result) {
         namedToast(result.changed, sug.person_name);
@@ -789,6 +1312,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     } catch (e) {
       toastError(errorMessage(e));
     } finally {
+      answering.current.delete(g.id);
       setBusy((b) => {
         const next = new Set(b);
         next.delete(g.id);
@@ -797,6 +1321,22 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     }
   }
 
+  const menu = (g: FaceCluster): MenuItem[] => [
+    { id: 'group-show', label: t('peopleShowPhotosN', { count: g.photo_count }), disabled: g.photo_count === 0, onSelect: () => showGroup(g.id, g.face_count) },
+    { id: 'group-open', label: t('peopleOpenItem'), onSelect: () => openGroup(g) },
+  ];
+  const live = useRef<GroupActs | null>(null);
+  live.current = { open: openGroup, menu, goTo, answer, togglePick };
+  const acts = useMemo<GroupActs>(
+    () => ({
+      open: (g) => live.current!.open(g),
+      menu: (g) => live.current!.menu(g),
+      goTo: (i, a) => live.current!.goTo(i, a),
+      answer: (g, a) => live.current!.answer(g, a),
+      togglePick: (g, r) => live.current!.togglePick(g, r),
+    }),
+    [],
+  );
   if (open) {
     const current = items.find((g) => g.id === open.id);
     return (
@@ -810,75 +1350,132 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
           back();
         }}
         onChanged={() => {
-          groups.reload();
+          forget(open.id);
+          // With groups ticked, read the loaded groups again in place: starting over would lose the ones further down.
+          if (selectionRef.current.size > 0) void groups.refresh();
+          else groups.reload();
           onNamed();
         }}
-        onRefresh={() => void groups.refresh()}
+        onRefresh={() => {
+          forget(open.id);
+          void groups.refresh();
+        }}
       />
     );
   }
-  const menu = (g: FaceCluster): MenuItem[] => [
-    { id: 'group-show', label: t('peopleShowPhotosN', { count: g.photo_count }), disabled: g.photo_count === 0, onSelect: () => showGroup(g.id, g.face_count) },
-    { id: 'group-open', label: t('peopleOpenItem'), onSelect: () => openGroup(g) },
-  ];
   const anySuggestion = items.some((g) => g.suggestion);
+  const summary = confirm ? summarize(new Map(liveItems.map((i) => [i.id, i]))) : null;
+  const picked = selection.size;
   return (
-    <div data-testid="groups-view" ref={root}>
+    // Esc leaves selection mode; the keys of the controls inside are handled by the controls.
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions
+    <div
+      className="groups-root"
+      data-testid="groups-view"
+      ref={root}
+      style={{ '--bar-h': `${barHeight > 0 ? barHeight + 8 : 0}px` } as React.CSSProperties}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && selecting && !confirm && !running.current && !e.defaultPrevented) {
+          e.preventDefault();
+          e.stopPropagation();
+          leaveSelecting();
+          selectButton.current?.focus({ preventScroll: true });
+        }
+      }}
+    >
       {groups.items?.length === 0 && <p className="hint">{t('groupsNone')}</p>}
-      {anySuggestion && hint.show && (
-        <p className="hint" data-testid="group-no-hint">
+      {anySuggestion && (hint.show || hintAtStart.current) && (
+        // Hidden, not removed, after the first No: the list below must not move up.
+        <p className="hint" data-testid="group-no-hint" style={hint.show ? undefined : { visibility: 'hidden' }} aria-hidden={hint.show ? undefined : true}>
           {t('groupSuggestNoHint')}
         </p>
+      )}
+      {items.length > 0 && (
+        <button
+          type="button"
+          data-testid="groups-select"
+          ref={selectButton}
+          aria-pressed={selecting}
+          disabled={locked}
+          onClick={() => (selecting ? leaveSelecting() : setSelecting(true))}
+        >
+          {selecting ? t('groupsSelectDone') : t('groupsSelectMode')}
+        </button>
+      )}
+      {selecting && (
+        <>
+        <p className="hint" data-testid="groups-select-hint">{t('groupsSelectHint')}</p>
+        <div className="choose-bar groups-bar" ref={barRef} role="group" aria-label={t('groupsSelectBar')} data-testid="groups-select-bar">
+          <div className="row wrap">
+            <strong aria-live="polite" data-testid="groups-selected-count">
+              {t('groupsSelectedCount', { count: picked })}
+            </strong>
+            <button type="button" data-testid="groups-select-all" disabled={locked || loadingSelection} onClick={() => void selectAllSuggested()}>
+              {t('groupsSelectAll')}
+            </button>
+            <button type="button" data-testid="groups-select-clear" disabled={locked || picked === 0} onClick={() => { setSelection(new Map()); setMessage(''); anchor.current = null; }}>
+              {t('groupsSelectClear')}
+            </button>
+          </div>
+          {/* Both rows share one cell: the bar keeps its height when a run starts and ends. */}
+          <div className="groups-actions">
+            {run && (
+            <div className="row wrap" data-testid="groups-run">
+              <span role="status" aria-live="polite" data-testid="groups-run-progress">
+                {run.total === 1 ? t('groupsRunProgressOne', { done: run.done }) : t('groupsRunProgress', { done: run.done, total: run.total })}
+                {run.stopping ? ` ${t('groupsRunStopping')}` : ''}
+              </span>
+              <button
+                type="button"
+                data-testid="groups-run-stop"
+                ref={stopButton}
+                disabled={run.stopping}
+                onClick={() => {
+                  stopRequested.current = true;
+                  setRun((r) => (r ? { ...r, stopping: true } : r));
+                }}
+              >
+                {t('groupsStop')}
+              </button>
+            </div>
+            )}
+            <div className="groups-actions-buttons" style={run ? { visibility: 'hidden' } : undefined} aria-hidden={run ? true : undefined}>
+          <div className="row wrap">
+            <button type="button" className="primary" data-testid="groups-accept" tabIndex={run ? -1 : undefined} disabled={locked || unverified || picked === 0} onClick={() => askConfirm('confirm')}>
+              {t('groupsAccept', { count: picked })}
+            </button>
+            <button type="button" data-testid="groups-reject" disabled={locked || unverified || picked === 0} onClick={() => askConfirm('reject')}>
+              {t('groupsReject', { count: picked })}
+            </button>
+          </div>
+            </div>
+          </div>
+          <p className="groups-message" role="status" aria-live="polite" data-testid="groups-message">
+            {message || (unverified && picked > 0 ? t('groupsVerifying') : '')}
+          </p>
+        </div>
+        </>
       )}
       <ul className="plain group-list virtual" ref={list} aria-label={t('groupsList')} tabIndex={-1} style={{ blockSize: virtual.getTotalSize() }}>
         {virtual.getVirtualItems().map((row) => {
           const g = items[row.index];
           if (!g) return null;
           return (
-            <li
+            <GroupRow
               key={g.id}
-              data-index={row.index}
-              ref={virtual.measureElement}
-              aria-setsize={items.length}
-              aria-posinset={row.index + 1}
-              style={{ transform: `translateY(${row.start - virtual.options.scrollMargin}px)` }}
-            >
-              <button
-                type="button"
-                className={`group-card${g.id === marked ? ' current' : ''}`}
-                data-testid="group-card"
-                data-cluster-id={g.id}
-                data-shown={g.id === shownGroup ? 'true' : undefined}
-                aria-current={g.id === marked ? 'true' : undefined}
-                aria-label={t('groupOpen', { count: g.face_count })}
-                onClick={() => openGroup(g)}
-                onContextMenu={(e) => showMenu(e, menu(g))}
-                onKeyDown={(e) => {
-                  menuKey(e, menu(g));
-                  if (e.defaultPrevented) return;
-                  if (e.key === 'ArrowDown' && row.index < items.length - 1) {
-                    e.preventDefault();
-                    goTo(row.index + 1, 'auto');
-                  } else if (e.key === 'ArrowUp' && row.index > 0) {
-                    e.preventDefault();
-                    goTo(row.index - 1, 'auto');
-                  } else if (e.key === 'Home' || e.key === 'End') {
-                    // The first or last loaded group: scroll there, then focus its card.
-                    e.preventDefault();
-                    if (e.key === 'Home') goTo(0, 'start');
-                    else goTo(items.length - 1, 'end');
-                  }
-                }}
-              >
-                <span className="group-samples" aria-hidden="true">
-                  {g.sample_face_ids.slice(0, 4).map((fid) => (
-                    <LazyFaceThumb key={fid} faceId={fid} revision={0} label="" />
-                  ))}
-                </span>
-                <span className="count">{g.face_count}</span>
-              </button>
-              {g.suggestion && <GroupSuggestion suggestion={g.suggestion} busy={busy.has(g.id)} onYes={() => void answer(g, 'confirm')} onNo={() => void answer(g, 'reject')} />}
-            </li>
+              g={g}
+              index={row.index}
+              total={items.length}
+              top={row.start - virtual.options.scrollMargin}
+              measure={virtual.measureElement}
+              current={g.id === marked}
+              shown={g.id === shownGroup}
+              locked={locked}
+              busy={busy.has(g.id)}
+              selecting={selecting}
+              picked={selection.has(g.id)}
+              acts={acts}
+            />
           );
         })}
       </ul>
@@ -894,10 +1491,14 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       )}
       {groups.hasMore && (
         <div className="row wrap">
-          <button type="button" data-testid="groups-more" disabled={groups.loading} onClick={groups.loadMore}>
+          <button type="button" data-testid="groups-more" aria-disabled={groups.loading || undefined} onClick={() => {
+              if (groups.loading) return;
+              afterLoad.current = true;
+              groups.loadMore();
+            }}>
             {t('groupsLoadMore')}
           </button>
-          <button type="button" data-testid="groups-last" disabled={groups.loading} onClick={() => void loadLast()}>
+          <button type="button" data-testid="groups-last" aria-disabled={groups.loading || undefined} onClick={() => !groups.loading && void loadLast()}>
             {t('groupsLoadLast')}
           </button>
         </div>
@@ -906,6 +1507,31 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         <button type="button" data-testid="groups-first" onClick={() => setJump('first')}>
           ↑ {t('groupsToFirst')}
         </button>
+      )}
+      {confirm && summary && liveItems.length > 0 && (
+        <Dialog title={confirm.action === 'confirm' ? t('groupsAcceptTitle') : t('groupsRejectTitle')} onClose={() => setConfirm(null)}>
+          <ul className="plain" data-testid="groups-confirm-lines">
+            {summary.people.map((p) => (
+              <li key={p.personId} dir="auto">
+                {t('groupsConfirmLine', { name: iso(p.name), groups: groupsText(p.groups), faces: facesText(p.faces) })}
+              </li>
+            ))}
+          </ul>
+          <p>
+            <strong data-testid="groups-confirm-total">{t('groupsConfirmTotal', { groups: groupsText(summary.groups), faces: facesText(summary.faces) })}</strong>
+          </p>
+          <p className="hint" data-testid="groups-confirm-note">
+            {confirm.action === 'confirm' ? t('groupsAcceptNote') : t('groupsRejectNote')}
+          </p>
+          <div className="row end">
+            <button type="button" data-autofocus data-testid="groups-confirm-cancel" onClick={() => setConfirm(null)}>
+              {t('cancel')}
+            </button>
+            <button type="button" className="primary" data-testid="groups-confirm-go" disabled={unverified} onClick={() => void startRun(confirm.action, liveItems)}>
+              {confirm.action === 'confirm' ? t('groupsAcceptDo') : t('groupsRejectDo')}
+            </button>
+          </div>
+        </Dialog>
       )}
     </div>
   );

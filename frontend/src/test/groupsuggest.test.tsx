@@ -77,7 +77,8 @@ describe('suggested names of groups', () => {
     expect(post.mock.calls[0]![1].body).toEqual({ action: 'reject', person_id: 5, exclude_face_ids: [] });
     await waitFor(() => expect(plain(screen.getByTestId('group-suggestion').textContent ?? '')).toContain('Looks like Omer?'));
     expect(screen.getAllByTestId('group-card')).toHaveLength(2);
-    expect(screen.queryByTestId('group-no-hint')).toBeNull();
+    // Hidden, not removed: the list below must not move up.
+    expect(screen.getByTestId('group-no-hint')).not.toBeVisible();
     expect(useToasts.getState().toasts).toHaveLength(0);
   });
 

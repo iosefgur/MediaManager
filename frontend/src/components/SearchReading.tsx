@@ -22,10 +22,7 @@ export function semanticMessage(info: SearchInfo): string | null {
 
 /** Fix one name to one of the people it fits, and search again for the rest (see SearchPerson). */
 function pick(info: SearchInfo, index: number, personId: number): void {
-  const b = useBrowse.getState();
-  const have = b.filter.person_ids ?? [];
-  if (!have.includes(personId)) b.patchFilter({ person_ids: [...have, personId] });
-  b.setSearch(remainingQuery(info.people, index, info.otherWords));
+  useBrowse.getState().pickPerson(personId, remainingQuery(info.people, index, info.otherWords));
 }
 
 /** How the server read the search: the names, the other words, and why a list is empty. */
@@ -48,7 +45,10 @@ export function SearchReading({
 }) {
   const setIncludeWeak = useBrowse((s) => s.setIncludeWeak);
   const filterIds = useBrowse((s) => s.filter.person_ids);
-  const idName = usePersonNames(filterIds ?? []);
+  const picked = useBrowse((s) => s.picked);
+  // Only the people fixed for an unclear name are part of the reading; people that limit the search are in the heading.
+  const fixedIds = (filterIds ?? []).filter((id) => picked.includes(id));
+  const idName = usePersonNames(fixedIds);
   if (!info || info.query !== search) return null;
   const ambiguous = info.people.map((p, i) => ({ p, i })).filter(({ p }) => p.personCount > 1);
   const words = info.otherWords.trim();
@@ -56,7 +56,7 @@ export function SearchReading({
   const meaning = semanticMessage(info);
   // Names from the server's text: a name that fits several people is shown as the words read.
   // People fixed in the filter (for example by picking one for an unclear name) are part of the reading.
-  const fixed = (filterIds ?? []).map(idName);
+  const fixed = fixedIds.map(idName);
   const shown = [...fixed, ...info.people.map((p) => (p.personCount > 1 ? p.text : (p.persons[0]?.name ?? p.text)))];
   const weakOffer = kind === 'results' && !includeWeak && info.weakCount > 0 && info.total < info.limit;
   const noStrong = kind === 'results' && !includeWeak && info.total === 0 && info.weakCount > 0;

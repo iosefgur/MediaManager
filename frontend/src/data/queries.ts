@@ -1,3 +1,4 @@
+import { withBusy } from '../lib/busy';
 import { api, call } from '../api/client';
 import { ServerTooOldError } from '../api/errors';
 import type { AssetFilter, AssetSort, AssetSummary } from '../api/types';
@@ -83,8 +84,9 @@ function toInfo(query: string, limit: number, result: RawSearch): SearchInfo {
 }
 
 /** Which names a query holds, without waiting for photos: a search with one result asked for. */
-export async function readSearch(query: string, signal: AbortSignal): Promise<SearchInfo> {
-  const result = await call(api.POST('/search', { body: { query, limit: 1 }, signal }));
+export async function readSearch(query: string, signal: AbortSignal, quiet = false): Promise<SearchInfo> {
+  const request = call(api.POST('/search', { body: { query, limit: 1 }, signal }));
+  const result = await (quiet ? request : withBusy(request));
   return toInfo(query, 1, result as RawSearch);
 }
 
@@ -97,8 +99,8 @@ export function searchPage(
   onResult: (info: SearchInfo) => void,
 ): FetchPage {
   return async (_cursor, signal) => {
-    const result = await call(
-      api.POST('/search', { body: { query, filter: normalizeFilter(filter), limit: SEARCH_LIMIT, sort, ...(includeWeak ? { include_weak: true } : {}) }, signal }),
+    const result = await withBusy(
+      call(api.POST('/search', { body: { query, filter: normalizeFilter(filter), limit: SEARCH_LIMIT, sort, ...(includeWeak ? { include_weak: true } : {}) }, signal })),
     );
     onResult(toInfo(query, SEARCH_LIMIT, result as RawSearch));
     return { items: result.items.map((i) => i.asset), next: null, prev: null };

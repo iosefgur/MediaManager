@@ -432,7 +432,7 @@ export function Slideshow({ items, onClose }: { items: AssetSummary[]; onClose: 
           </select>
         </label>
         <label className="check">
-          <input type="checkbox" data-testid="slideshow-caption" checked={settings.caption} onChange={(e) => patch({ caption: e.target.checked })} />
+          <input type="checkbox" data-testid="slideshow-caption-option" checked={settings.caption} onChange={(e) => patch({ caption: e.target.checked })} />
           {t('slideshowCaption')}
         </label>
         <p className="hint">{t('slideshowKeys')}</p>

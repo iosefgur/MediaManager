@@ -13,6 +13,7 @@ import { useUndo } from '../state/undo';
 import { Admin } from './Admin';
 import { ChangePassword } from './ChangePassword';
 import { SearchBox } from './SearchBox';
+import { useSearchScope } from './SearchScope';
 import { StatusBar } from './StatusBar';
 import { themeMenu } from './themeMenu';
 
@@ -30,11 +31,12 @@ function Breadcrumb() {
   const closeSet = useBrowse((s) => s.closeSet);
   const folders = useNames((s) => s.folders);
   const sets = useNames((s) => s.sets);
+  const scope = useSearchScope();
 
   let text: string;
   let leave: { label: string; run: () => void } | null = null;
   if (search) {
-    text = t('searchResultsFor', { query: search });
+    text = scope.heading ?? t('searchResultsFor', { query: search });
     leave = { label: t('searchClear'), run: () => setSearch('') };
   } else if (mode === 'similar') {
     text = t('similarTitle');
@@ -52,7 +54,7 @@ function Breadcrumb() {
   } else text = t('allPhotos');
 
   return (
-    <div className="crumb" data-testid="breadcrumb">
+    <div className="crumb" data-testid="breadcrumb" aria-live="polite">
       <h1 dir="auto" title={text}>
         {text}
       </h1>
