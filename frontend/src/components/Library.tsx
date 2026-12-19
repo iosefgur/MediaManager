@@ -277,10 +277,11 @@ export function Library() {
 
   // A face asks to see its photo: show the person's or group's photos if they are not shown, then the photo.
   const request = useReveal((s) => s.request);
-  const revealing = useRef<{ token: number; scoped: boolean; jumped: boolean; cleared: boolean } | null>(null);
+  const revealing = useRef<{ token: number; scoped: boolean; jumped: boolean; pending: boolean; cleared: boolean } | null>(null);
+  const [revealTick, setRevealTick] = useState(0);
   useEffect(() => {
     if (!request) return;
-    if (revealing.current?.token !== request.token) revealing.current = { token: request.token, scoped: false, jumped: false, cleared: false };
+    if (revealing.current?.token !== request.token) revealing.current = { token: request.token, scoped: false, jumped: false, pending: false, cleared: false };
     const st = revealing.current;
     const end = () => useReveal.getState().clear(request.token);
     const browse = useBrowse.getState();
@@ -312,24 +313,38 @@ export function Library() {
       toast(t('photoNotShown'));
       end();
     };
+    if (st.pending) return; // the jump is still on its way; its page has not replaced the list yet
     if (st.jumped) {
-      // The jump came back without the photo (a list that cannot start at a photo).
+      // The jump's page was applied and the photo is not in it (a list that cannot start at a photo).
       giveUp();
       return;
     }
     st.jumped = true;
+    st.pending = true;
+    const mine = st;
     pager
       .jump({ asset_id: request.assetId })
+      .then((applied) => {
+        if (revealing.current !== mine) return;
+        mine.pending = false;
+        // A jump cancelled by a refresh or a new list did not change the items: try again when the list is ready.
+        if (!applied) mine.jumped = false;
+        setRevealTick((n) => n + 1);
+      })
       .catch((e: unknown) => {
-        if (e instanceof ApiError && e.code === 'asset_not_in_list') giveUp();
-        else {
+        if (revealing.current !== mine) return;
+        mine.pending = false;
+        if (e instanceof ApiError && e.code === 'asset_not_in_list') {
+          mine.jumped = true;
+          giveUp();
+        } else {
           toastError(errorMessage(e));
           end();
         }
       });
     // The pager object changes every render; what matters is whether its list is ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [request, pager.ready, items, filter, mode, search, open]);
+  }, [request, pager.ready, items, filter, mode, search, open, revealTick]);
 
   async function moveInSet(ids: number[], beforeId: number | null) {
     if (!filter.set_id) return;
