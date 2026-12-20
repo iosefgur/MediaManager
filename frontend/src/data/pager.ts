@@ -30,6 +30,15 @@ export interface Pager {
   loadPrev: () => void;
   /** Replace the window by the page at `start` (the top of the list without it). False if cancelled. Rejects on an error. */
   jump: (start?: PageStart) => Promise<boolean>;
+  /** The query this pager currently serves (the `key` given to `usePager`). */
+  key: string;
+  /**
+   * Replace the window by the page that begins at `assetId`, for the query `forKey` only. The page is applied at once
+   * and only if the pager still serves `forKey`; quiet refreshes, loadMore and loadPrev wait for it. Resolves the
+   * photos now in the window, or null if it was cancelled (another query, another jump). Rejects on a server error,
+   * for instance `asset_not_in_list`.
+   */
+  showAt: (forKey: string, assetId: number) => Promise<AssetSummary[] | null>;
   /** Read forward until the end of the list or `cap` photos. */
   loadAll: (cap?: number) => Promise<void>;
   /** Counts up each time photos were added above the first one; `count` is how many (for keeping positions). */
@@ -37,6 +46,8 @@ export interface Pager {
   patch: (id: number, patch: Partial<AssetSummary>) => void;
   setItems: (update: (items: AssetSummary[]) => AssetSummary[]) => void;
   reload: () => void;
+  /** Counts up whenever the whole window is replaced (new query, quiet reload, jump), not when it only grows or a photo changes. */
+  windowEpoch: () => number;
 }
 
 const RELOAD_CAP = 5000;
@@ -78,12 +89,19 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
   const winRef = useRef<Win>(EMPTY);
   const fetchRef = useRef(fetchPage);
   fetchRef.current = fetchPage;
+  /** The key of the latest render: `fetchRef` always belongs to it. */
+  const keyNow = useRef(key);
+  keyNow.current = key;
   const controller = useRef<AbortController | null>(null);
   const pending = useRef<Promise<unknown> | null>(null);
   const busy = useRef(false);
   const lastKey = useRef<string | null>(null);
+  const epochRef = useRef(0);
+  /** A jump is on its way: a quiet reload would cancel it and give an older answer, so it is skipped. */
+  const jumping = useRef(false);
 
   const commit = useCallback((next: Win | ((w: Win) => Win)) => {
+    if (typeof next !== 'function') epochRef.current++;
     winRef.current = typeof next === 'function' ? next(winRef.current) : next;
     setWin(winRef.current);
   }, []);
@@ -91,6 +109,7 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
   /** Start an exclusive operation. A new one cancels the running one. */
   const begin = useCallback(() => {
     controller.current?.abort();
+    jumping.current = false;
     const c = new AbortController();
     controller.current = c;
     busy.current = true;
@@ -108,6 +127,8 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
   useEffect(() => {
     const isNew = lastKey.current !== key;
     lastKey.current = key;
+    // The jump's page is newer than this reload would be; a new query still replaces it.
+    if (!isNew && jumping.current && busy.current) return;
     const before = winRef.current;
     const wanted = isNew ? 0 : Math.min(before.items.length, RELOAD_CAP);
     let resumeAt = !isNew && before.prev !== null ? (before.items[0]?.id ?? null) : null;
@@ -188,20 +209,24 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
   const loadMore = useCallback(() => void loadMoreAsync(), [loadMoreAsync]);
   const loadPrev = useCallback(() => void loadPrevAsync(), [loadPrevAsync]);
 
-  const jump = useCallback(
-    async (start?: PageStart) => {
+  /** Read the page at `start` and make it the window; the photos now in the window, or null if cancelled. */
+  const replaceWindow = useCallback(
+    (start: PageStart | undefined, forKey: string | null): Promise<AssetSummary[] | null> => {
       const mine = begin();
+      jumping.current = true;
       const job = (async () => {
         try {
           const page = await fetchRef.current(null, mine.signal, start);
-          if (mine.signal.aborted) return false;
+          if (mine.signal.aborted || (forKey !== null && keyNow.current !== forKey)) return null;
           setError(null);
-          commit({ items: fresh([], page.items), next: page.next, prev: page.prev, loaded: true });
-          return true;
+          const items = fresh([], page.items);
+          commit({ items, next: page.next, prev: page.prev, loaded: true });
+          return items;
         } catch (e) {
-          if (isAbort(e) || mine.signal.aborted) return false;
+          if (isAbort(e) || mine.signal.aborted) return null;
           throw e;
         } finally {
+          if (controller.current === mine) jumping.current = false;
           finish(mine);
         }
       })();
@@ -209,6 +234,17 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
       return job;
     },
     [begin, finish, commit],
+  );
+
+  const jump = useCallback(async (start?: PageStart) => (await replaceWindow(start, null)) !== null, [replaceWindow]);
+
+  const showAt = useCallback(
+    async (forKey: string, assetId: number) => {
+      // The effect of a new query has not run yet, or the pager serves another query: nothing to replace.
+      if (keyNow.current !== forKey || lastKey.current !== forKey) return null;
+      return replaceWindow({ asset_id: assetId }, forKey);
+    },
+    [replaceWindow],
   );
 
   const loadAll = useCallback(
@@ -243,6 +279,7 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
   );
 
   const reload = useCallback(() => setManual((n) => n + 1), []);
+  const windowEpoch = useCallback(() => epochRef.current, []);
   useAutoRetry(error, loading, reload);
 
   return {
@@ -255,10 +292,13 @@ export function usePager(key: string, fetchPage: FetchPage, refreshToken: number
     loadMore,
     loadPrev,
     jump,
+    key,
+    showAt,
     loadAll,
     prepended,
     patch,
     setItems,
     reload,
+    windowEpoch,
   };
 }

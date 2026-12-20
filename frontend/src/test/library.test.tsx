@@ -227,11 +227,12 @@ describe('a face leads to its photo', () => {
     expect(useBrowse.getState().filter).toEqual({ versions: 'latest', person_ids: [5] });
   });
 
-  it('says so when even the plain list does not hold the photo', async () => {
+  it('says so only when the server does not know the photo', async () => {
+    get.mockImplementation(() => fail(404, 'not_found'));
     useBrowse.setState({ filter: { ...DEFAULT_FILTER, person_ids: [5] } });
     render(<Library />);
     await settled(1);
-    act(() => useReveal.getState().reveal(78, { person: 5 }));
+    act(() => useReveal.getState().reveal(5000, { person: 5 }));
     await waitFor(() => expect(useToasts.getState().toasts.length).toBe(1));
     expect(useToasts.getState().toasts[0]!.text).toMatch(/cannot be shown/);
     expect(useReveal.getState().request).toBeNull();

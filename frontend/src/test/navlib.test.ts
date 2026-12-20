@@ -150,7 +150,9 @@ describe('scopes of a face', () => {
     expect(scopeShown({ ...DEFAULT_FILTER, person_ids: [3, 4] }, { person: 3 })).toBe(false);
     expect(scopeShown({ ...DEFAULT_FILTER, face_cluster_id: 8 }, { group: 8 })).toBe(true);
     expect(scopeShown({ ...DEFAULT_FILTER }, { group: 8 })).toBe(false);
-    expect(scopeShown({ ...DEFAULT_FILTER, tag_ids: [1] }, { all: true })).toBe(true);
+    expect(scopeShown({ ...DEFAULT_FILTER, tag_ids: [1] }, { all: true })).toBe(false);
+    expect(scopeShown({ ...DEFAULT_FILTER }, { all: true })).toBe(true);
+    expect(scopeShown({ ...DEFAULT_FILTER, face_cluster_id: 8 }, { all: true })).toBe(false);
   });
   it('knows when no other filter is on', () => {
     expect(scopeIsPlain({ ...DEFAULT_FILTER, person_ids: [3] }, { person: 3 })).toBe(true);

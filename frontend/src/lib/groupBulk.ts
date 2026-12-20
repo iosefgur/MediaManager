@@ -12,7 +12,7 @@ export interface GroupPick {
 export interface PickableGroup {
   id: number;
   face_count: number;
-  suggestion?: { person_id: number; person_name: string } | null;
+  suggestion?: { person_id: number; person_name: string; score?: number } | null;
 }
 
 export type Selection = ReadonlyMap<number, GroupPick>;
@@ -28,6 +28,14 @@ export function pickRange(items: readonly PickableGroup[], fromId: number, toId:
   if (b < 0) return [];
   const [lo, hi] = a < 0 ? [b, b] : [Math.min(a, b), Math.max(a, b)];
   return items.slice(lo, hi + 1).filter((g) => g.suggestion);
+}
+
+/** A suggested name counts as a strong match from this score on ("Accept strong matches"). */
+export const STRONG_MATCH_SCORE = 0.75;
+
+/** The leading suggested groups whose score reaches `min`. */
+export function strongMatches(items: readonly PickableGroup[], min: number = STRONG_MATCH_SCORE): PickableGroup[] {
+  return leadingSuggested(items).filter((g) => (g.suggestion?.score ?? 0) >= min);
 }
 
 /** The groups with a suggestion at the top of the list: the first group without one ends it. */

@@ -19,7 +19,7 @@ import { decideFaces } from '../data/people';
 import { personNames } from '../data/personNames';
 import { useRemote } from '../data/useRemote';
 import { t } from '../i18n/strings';
-import { bulkResultText, facesText, groupsText, leadingSuggested, pickOf, pickRange, reconcile, runBulk, summarize, type BulkItem, type BulkResult, type GroupPick } from '../lib/groupBulk';
+import { bulkResultText, facesText, groupsText, leadingSuggested, pickOf, strongMatches, pickRange, reconcile, runBulk, summarize, type BulkItem, type BulkResult, type GroupPick } from '../lib/groupBulk';
 import { focusIndexAfter, pickAnchor, rowInView, scrollTargetAfterChange } from '../lib/listAnchor';
 import { iso } from '../lib/peopleText';
 import { canMergePeople } from '../lib/permissions';
@@ -28,11 +28,13 @@ import { useLive } from '../state/events';
 import { showMenu, type MenuItem, menuKey } from '../state/contextMenu';
 import { beginDecision, endDecision } from '../state/faceGroups';
 import { useFaceFocus, useReveal, type RevealScope } from '../state/listNav';
+import { useNav } from '../state/nav';
 import { useSelection } from '../state/selection';
 import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
 import { FaceThumb, LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
+import { SuggestBar, SuggestBulkCtx, SuggestTick, useSuggestBulk } from './SuggestBulk';
 
 /** The filter `person_ids` takes at most this many people. */
 const MAX_TOGETHER = 20;
@@ -59,6 +61,8 @@ function useFaces(query: FaceQuery, epoch: number) {
   const [n, setN] = useState(0);
   const controller = useRef<AbortController | null>(null);
   const qKey = JSON.stringify(query);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   const fetchPage = useCallback(
     (from: string | null, append: boolean) => {
@@ -89,7 +93,46 @@ function useFaces(query: FaceQuery, epoch: number) {
 
   const reload = useCallback(() => setN((x) => x + 1), []);
   useAutoRetry(error, loading, reload);
-  return { items, loading, error, hasMore: cursor !== null, loadMore: () => cursor && fetchPage(cursor, true), reload };
+  /** Every face of the query, reading the pages that are not loaded yet (for "Select all"). */
+  const loadAll = useCallback(
+    async (onCount: (n: number) => void) => {
+      const all = new Map<number, Face>();
+      let from: string | null = null;
+      do {
+        const page: { items: Face[]; next_cursor: string | null } = await call(api.GET('/faces', { params: { query: { ...(JSON.parse(qKey) as FaceQuery), cursor: from ?? undefined, limit: 500 } } }));
+        for (const f of page.items) all.set(f.id, f);
+        from = page.next_cursor;
+        onCount(all.size);
+      } while (from !== null && all.size < 20000);
+      return [...all.values()];
+    },
+    [qKey],
+  );
+
+  /** Read the list again as far as it was loaded, so the place in it is kept. */
+  const refresh = useCallback(async () => {
+    controller.current?.abort();
+    const c = new AbortController();
+    controller.current = c;
+    const want = itemsRef.current.length;
+    try {
+      const all = new Map<number, Face>();
+      let from: string | null = null;
+      do {
+        const page: { items: Face[]; next_cursor: string | null } = await call(api.GET('/faces', { params: { query: { ...(JSON.parse(qKey) as FaceQuery), cursor: from ?? undefined, limit: 60 } }, signal: c.signal }));
+        for (const f of page.items) all.set(f.id, f);
+        from = page.next_cursor;
+      } while (from !== null && all.size < want);
+      if (c.signal.aborted) return;
+      setItems([...all.values()]);
+      setCursor(from);
+      setError(null);
+    } catch (e) {
+      if (!isAbort(e)) setError(e);
+    }
+  }, [qKey]);
+
+  return { items, loading, error, hasMore: cursor !== null, loadMore: () => cursor && fetchPage(cursor, true), reload, loadAll, refresh };
 }
 
 function WorkerNote() {
@@ -257,6 +300,7 @@ function report(out: { applied: number; conflicts: number; merged: number; missi
 }
 
 function SuggestionCell({ face, index, onDone }: { face: Face; index: number; onDone: () => void }) {
+  const selecting = useContext(SuggestBulkCtx)?.selecting ?? false;
   const name = face.person_name ?? '';
   async function go(action: 'confirm' | 'reject') {
     try {
@@ -268,11 +312,12 @@ function SuggestionCell({ face, index, onDone }: { face: Face; index: number; on
   }
   return (
     <>
+      <SuggestTick face={face} />
       <FacePick face={face} index={index} />
       <span dir="auto" className="face-name">
         {t('faceSuggestedAs', { name })}
       </span>
-      <span className="face-actions">
+      <span className="face-actions" hidden={selecting}>
         <button type="button" data-testid="face-confirm" className="chip-btn" aria-label={t('faceConfirm', { name })} title={t('faceConfirm', { name })} onClick={() => void go('confirm')}>
           ✓
         </button>
@@ -284,15 +329,33 @@ function SuggestionCell({ face, index, onDone }: { face: Face; index: number; on
   );
 }
 
+/** Suggested faces with one-by-one answers and "Select several" for answering many at once. */
+function SuggestedFaces({ faces, onChanged }: { faces: ReturnType<typeof useFaces>; onChanged: () => void }) {
+  const bulk = useSuggestBulk({
+    faces: faces.items,
+    loadAll: faces.loadAll,
+    afterRun: async () => {
+      await faces.refresh();
+      onChanged();
+    },
+  });
+  return (
+    <SuggestBulkCtx.Provider value={bulk}>
+      <SuggestBar bulk={bulk} />
+      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={ALL_SCOPE}>
+        {(f, i) => <SuggestionCell face={f} index={i} onDone={onChanged} />}
+      </FaceGrid>
+    </SuggestBulkCtx.Provider>
+  );
+}
+
 function SuggestionsView() {
   const epoch = useLive((s) => s.peopleEpoch);
   const faces = useFaces({ status: 'suggested' }, epoch);
   return (
     <div data-testid="suggestions-view">
       {faces.items.length === 0 && !faces.loading && <p className="hint">{t('suggestionsNone')}</p>}
-      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={ALL_SCOPE}>
-        {(f, i) => <SuggestionCell face={f} index={i} onDone={faces.reload} />}
-      </FaceGrid>
+      <SuggestedFaces faces={faces} onChanged={faces.reload} />
     </div>
   );
 }
@@ -736,8 +799,10 @@ export interface GroupActs {
 }
 
 /** One row of the groups list. Memoised: a scroll step that only moves the window leaves drawn rows alone. */
-export const GroupRow = memo(function GroupRow({ g, index, total, top, measure, current, shown, locked, busy, selecting, picked, acts }: {
+export const GroupRow = memo(function GroupRow({ g, heading, index, total, top, measure, current, shown, locked, busy, selecting, picked, acts }: {
   g: FaceCluster;
+  /** A title above this row (the first suggested group, the first one without a suggestion). */
+  heading?: string | null;
   index: number;
   total: number;
   top: number;
@@ -753,6 +818,11 @@ export const GroupRow = memo(function GroupRow({ g, index, total, top, measure, 
   const shiftSpace = useRef(false);
   return (
     <li data-index={index} ref={measure} aria-setsize={total} aria-posinset={index + 1} style={{ transform: `translateY(${top}px)` }}>
+      {heading && (
+        <p className="group-heading" role="heading" aria-level={3} data-testid="group-heading">
+          {heading}
+        </p>
+      )}
       <button
         type="button"
         className={`group-card${current ? ' current' : ''}`}
@@ -1035,6 +1105,28 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       if (!unmounted.current) setLoadingSelection(false);
     }
   }
+  /** Select the suggested groups with a strong match and show what would be named; the person confirms in the summary. */
+  async function acceptStrong() {
+    if (running.current || loadingSelection) return;
+    setLoadingSelection(true);
+    try {
+      const all = await groups.loadSuggested();
+      if (!all || unmounted.current) return;
+      const strong = strongMatches(all);
+      if (strong.length === 0) {
+        setSelecting(true);
+        setMessage(t('groupsNoStrong'));
+        return;
+      }
+      const picks = new Map(strong.map((g) => [g.id, pickOf(g)!] as const));
+      setSelecting(true);
+      setSelection(picks);
+      setMessage('');
+      setConfirm({ action: 'confirm', items: [...picks].map(([id, p]) => ({ id, ...p })) });
+    } finally {
+      if (!unmounted.current) setLoadingSelection(false);
+    }
+  }
   function leaveSelecting() {
     if (running.current) return;
     setSelecting(false);
@@ -1135,7 +1227,6 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     if (m !== margin) setMargin(m);
     const h = barRef.current ? Math.round(barRef.current.getBoundingClientRect().height) : 0;
     if (h !== barHeight) setBarHeight(h);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aboveKey, margin, barHeight, scroller]);
 
   // The one mechanism that keeps the user's place: the first visible group stays where it is when the list changes
@@ -1364,6 +1455,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     );
   }
   const anySuggestion = items.some((g) => g.suggestion);
+  const suggestedCount = leadingSuggested(items).length;
   const summary = confirm ? summarize(new Map(liveItems.map((i) => [i.id, i]))) : null;
   const picked = selection.size;
   return (
@@ -1375,7 +1467,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       ref={root}
       style={{ '--bar-h': `${barHeight > 0 ? barHeight + 8 : 0}px` } as React.CSSProperties}
       onKeyDown={(e) => {
-        if (e.key === 'Escape' && selecting && !confirm && !running.current && !e.defaultPrevented) {
+        if (e.key === 'Escape' && selecting && !confirm && !running.current && !e.defaultPrevented && useNav.getState().viewerId === null) {
           e.preventDefault();
           e.stopPropagation();
           leaveSelecting();
@@ -1389,6 +1481,11 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         <p className="hint" data-testid="group-no-hint" style={hint.show ? undefined : { visibility: 'hidden' }} aria-hidden={hint.show ? undefined : true}>
           {t('groupSuggestNoHint')}
         </p>
+      )}
+      {anySuggestion && !selecting && (
+        <button type="button" data-testid="groups-accept-strong" title={t('groupsAcceptStrongHint')} disabled={locked || loadingSelection} onClick={() => void acceptStrong()}>
+          {t('groupsAcceptStrong')}
+        </button>
       )}
       {items.length > 0 && (
         <button
@@ -1460,10 +1557,12 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         {virtual.getVirtualItems().map((row) => {
           const g = items[row.index];
           if (!g) return null;
+          const heading = row.index === 0 && g.suggestion ? t('groupsHeadingSuggested', { count: suggestedCount }) : row.index > 0 && suggestedCount > 0 && row.index === suggestedCount ? t('groupsHeadingUnnamed') : null;
           return (
             <GroupRow
               key={g.id}
               g={g}
+              heading={heading}
               index={row.index}
               total={items.length}
               top={row.start - virtual.options.scrollMargin}
@@ -1512,7 +1611,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         <Dialog title={confirm.action === 'confirm' ? t('groupsAcceptTitle') : t('groupsRejectTitle')} onClose={() => setConfirm(null)}>
           <ul className="plain" data-testid="groups-confirm-lines">
             {summary.people.map((p) => (
-              <li key={p.personId} dir="auto">
+              <li key={p.personId} dir="ltr">
                 {t('groupsConfirmLine', { name: iso(p.name), groups: groupsText(p.groups), faces: facesText(p.faces) })}
               </li>
             ))}
@@ -1614,9 +1713,7 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
       {suggested.items.length > 0 && (
         <>
           <h4>{t('peopleSuggestedFaces')}</h4>
-          <FaceGrid faces={suggested.items} loading={suggested.loading} hasMore={suggested.hasMore} loadMore={suggested.loadMore} scope={ALL_SCOPE}>
-            {(f, i) => <SuggestionCell face={f} index={i} onDone={() => { suggested.reload(); confirmed.reload(); onChanged(); }} />}
-          </FaceGrid>
+          <SuggestedFaces faces={suggested} onChanged={() => { suggested.reload(); confirmed.reload(); onChanged(); }} />
         </>
       )}
       <h4>{t('peopleConfirmedFaces')}</h4>

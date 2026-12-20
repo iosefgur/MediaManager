@@ -61,6 +61,10 @@ export interface GridApi {
   canReach: (top: number) => boolean;
   /** Bring the photo at `index` into view; false if it is not loaded. */
   scrollToIndex: (index: number, align?: 'auto' | 'start' | 'center') => boolean;
+  /** Bring the photo with this id into view (by its place now, not an old index); false if it is not loaded. */
+  scrollToId: (assetId: number, align?: 'auto' | 'start' | 'center') => boolean;
+  /** The photo's cell is drawn and inside the visible part of the grid. */
+  isVisible: (assetId: number) => boolean;
   /** Scroll by almost one screen. */
   page: (direction: 1 | -1) => void;
 }
@@ -148,6 +152,8 @@ export function Grid(props: Props) {
   hasPrevRef.current = hasPrev;
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   useEffect(() => {
     if (!apiRef) return;
     apiRef.current = {
@@ -166,6 +172,23 @@ export function Grid(props: Props) {
         }
         virtualizer.scrollToIndex(r, { align });
         return true;
+      },
+      scrollToId: (assetId, align = 'auto') => {
+        const index = itemsRef.current.findIndex((i) => i.id === assetId);
+        const r = index < 0 ? -1 : rowIndexOf(rowsRef.current, index);
+        if (r < 0) return false;
+        virtualizer.scrollToIndex(r, { align });
+        return true;
+      },
+      isVisible: (assetId) => {
+        const box = scroller.current;
+        if (!box) return false;
+        if (box.clientHeight === 0) return itemsRef.current.some((i) => i.id === assetId); // no layout (tests): nothing is drawn
+        const el = document.getElementById(`cell-${assetId}`);
+        if (!el) return false;
+        const a = box.getBoundingClientRect();
+        const b = el.getBoundingClientRect();
+        return b.bottom > a.top && b.top < a.bottom;
       },
       page: (direction) => {
         const el = scroller.current;

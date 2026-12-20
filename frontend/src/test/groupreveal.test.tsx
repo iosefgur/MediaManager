@@ -45,11 +45,14 @@ let holdPrev = false;
 /** A slow jump to one photo, like the real library. */
 let jumpDelay = 0;
 let jumpTarget = 0;
+/** Group ids the server no longer knows (rebuilt): 404 not_found. */
+let goneGroups: number[] = [];
 function server(path: string, opts: { body: Body }) {
   if (path === '/assets/timeline') return ok({ buckets: [{ period: '2024-01', count: 600 }, { period: '2023-05', count: 395 }], undated_count: 5 });
   if (path !== '/assets/query') return ok({ items: [] });
   const b = opts.body;
   queries.push(b);
+  if (b.filter.face_cluster_id !== undefined && goneGroups.includes(b.filter.face_cluster_id)) return fail(404, 'not_found');
   const list = visible(b.filter);
   const at = (from: number, to: number) => {
     const a = Math.max(0, from);
@@ -84,6 +87,7 @@ beforeEach(() => {
   oldServer = false;
   holdPrev = false;
   jumpDelay = 0;
+  goneGroups = [];
   post.mockImplementation(server);
   get.mockResolvedValue({ data: { items: [] }, response: new Response('{}', { status: 200 }) });
   useBrowse.setState({ filter: { ...DEFAULT_FILTER }, sort: 'taken_desc', search: '', mode: 'browse', similarTo: null });
@@ -128,6 +132,20 @@ describe('a face of a group leads to its photo', () => {
     await waitFor(() => expect(selected()).toEqual([900]));
     expect(useToasts.getState().toasts).toEqual([]);
   });
+  it('a suggested face (all photos) leaves a shown group, person or similar view', async () => {
+    for (const state of [{ filter: { ...DEFAULT_FILTER, face_cluster_id: 8 } }, { filter: { ...DEFAULT_FILTER, person_ids: [3] } }, { filter: { ...DEFAULT_FILTER }, mode: 'similar' as const, similarTo: 5 }, { filter: { ...DEFAULT_FILTER, favourite: true } }]) {
+      document.body.innerHTML = '';
+      useSelection.setState({ ids: new Set(), cursor: 0, anchor: null });
+      useBrowse.setState({ mode: 'browse', similarTo: null, ...state });
+      const r = render(<Library />);
+      await settled(1);
+      act(() => useReveal.getState().reveal(901, { all: true }));
+      await waitFor(() => expect(selected()).toEqual([901]));
+      expect(useBrowse.getState().filter).toEqual(DEFAULT_FILTER);
+      expect(useToasts.getState().toasts).toEqual([]);
+      r.unmount();
+    }
+  });
   const refreshes = (_times: number) => act(() => void useLive.setState((s) => ({ epoch: s.epoch + 1 })));
 
   it('survives live refreshes while a slow jump is on its way', async () => {
@@ -167,5 +185,39 @@ describe('a face of a group leads to its photo', () => {
     refreshes(1);
     await waitFor(() => expect(selected()).toEqual([693]), { timeout: 4000 });
     expect(useToasts.getState().toasts).toEqual([]);
+  });
+  it('survives live refreshes that keep coming while the jump runs', async () => {
+    jumpDelay = 400;
+    jumpTarget = 900;
+    render(<Library />);
+    await settled(1);
+    const timer = setInterval(() => refreshes(1), 120);
+    try {
+      act(() => useReveal.getState().reveal(900, { group: 7 }));
+      await waitFor(() => expect(selected()).toEqual([900]), { timeout: 4000 });
+    } finally {
+      clearInterval(timer);
+    }
+    expect(useToasts.getState().toasts).toEqual([]);
+  });
+  it('shows the photo among all photos when the group was rebuilt before the click', async () => {
+    goneGroups = [7];
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(900, { group: 7 }));
+    await waitFor(() => expect(selected()).toEqual([900]), { timeout: 4000 });
+    expect(useBrowse.getState().filter.face_cluster_id).toBeUndefined();
+    expect(useToasts.getState().toasts.map((x) => x.text)).not.toContain('That photo cannot be shown in this list.');
+  });
+  it('shows the photo among all photos when the group is rebuilt while the jump is on its way', async () => {
+    jumpDelay = 300;
+    jumpTarget = 900;
+    render(<Library />);
+    await settled(1);
+    act(() => useReveal.getState().reveal(900, { group: 7 }));
+    await waitFor(() => expect(useBrowse.getState().filter.face_cluster_id).toBe(7));
+    goneGroups = [7];
+    await waitFor(() => expect(selected()).toEqual([900]), { timeout: 4000 });
+    expect(useBrowse.getState().filter.face_cluster_id).toBeUndefined();
   });
 });

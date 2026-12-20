@@ -41,10 +41,13 @@ export interface RevealRequest {
   token: number;
 }
 
+/** Every request gets its own token, so no request can be mistaken for an earlier one. */
+let lastToken = 0;
+
 /** A face asks the main window to show its photo. The library answers; see `Library`. */
 export const useReveal = create<{ request: RevealRequest | null; reveal: (assetId: number, scope: RevealScope, open?: boolean) => void; clear: (token: number) => void }>((set, get) => ({
   request: null,
-  reveal: (assetId, scope, open = false) => set({ request: { assetId, scope, open, token: (get().request?.token ?? 0) + 1 } }),
+  reveal: (assetId, scope, open = false) => set({ request: { assetId, scope, open, token: ++lastToken } }),
   clear: (token) => {
     if (get().request?.token === token) set({ request: null });
   },
@@ -64,7 +67,8 @@ export function scopeShown(filter: AssetFilter, scope: RevealScope): boolean {
   if ('person' in scope) // Several people shown together are not one person's photos: the face then shows that person alone.
   return filter.person_ids?.length === 1 && filter.person_ids[0] === scope.person && filter.face_cluster_id === undefined;
   if ('group' in scope) return filter.face_cluster_id === scope.group;
-  return true;
+  // All photos: only the plain list qualifies. A folder, group, person, set, tag or date filter may not list the photo.
+  return scopeIsPlain(filter, scope);
 }
 
 /** The filter is the scope and nothing else, so no other filter can be hiding a photo. */

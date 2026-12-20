@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, call } from '../api/client';
-import { ApiError, errorMessage } from '../api/errors';
+import { errorMessage } from '../api/errors';
 import type { AssetSort, AssetSummary } from '../api/types';
 import { browsePage, duplicatesPage, searchPage, similarPage, waitingPage, type SearchInfo } from '../data/queries';
 import { useGroupGuard } from '../data/groupGuard';
@@ -22,8 +22,8 @@ import { startEdit } from '../state/edit';
 import { canChangeFiles } from '../lib/permissions';
 import { useSession } from '../state/session';
 import { gridApi, useNav } from '../state/nav';
-import { listApi, scopeIsPlain, scopeShown, showScope, useReveal } from '../state/listNav';
-import { toast } from '../state/toast';
+import { listApi, useReveal } from '../state/listNav';
+import { revealPhoto, type RevealHost } from '../state/revealRun';
 import { onAssetsChanged, useLive } from '../state/events';
 import { useSearchPlan } from '../state/searchPlan';
 import { useSelection } from '../state/selection';
@@ -46,7 +46,8 @@ import { Viewer } from './Viewer';
 export function Library() {
   const user = useSession((s) => s.user);
   useFolderKeys();
-  const { filter, sort, search, mode, similarTo, searchSort, includeWeak, picked } = useBrowse();
+  const browseState = useBrowse();
+  const { filter, sort, search, mode, similarTo, searchSort, includeWeak, picked } = browseState;
   const epoch = useLive((s) => s.epoch);
   const [searchInfo, setSearchInfo] = useState<SearchInfo | null>(null);
   const [cell, setCell] = useState(loadPrefs().thumbSize);
@@ -275,76 +276,114 @@ export function Library() {
     };
   }, [goTop, goEnd, jumpToDate]);
 
-  // A face asks to see its photo: show the person's or group's photos if they are not shown, then the photo.
+  // A face asks to see its photo: one async routine (see `revealPhoto`) shows the list and the photo.
   const request = useReveal((s) => s.request);
-  const revealing = useRef<{ token: number; scoped: boolean; jumped: boolean; pending: boolean; cleared: boolean } | null>(null);
-  const [revealTick, setRevealTick] = useState(0);
+  const rendered = useRef<unknown>(null);
+  rendered.current = browseState;
+  /** The photo a reveal just showed: kept in view while the grid adds photos above it. */
+  const pin = useRef<{ id: number; at: number } | null>(null);
+  const waiters = useRef(new Set<() => boolean>());
+  const alive = useRef(true);
+  const revealing = useRef<number | null>(null);
   useEffect(() => {
-    if (!request) return;
-    if (revealing.current?.token !== request.token) revealing.current = { token: request.token, scoped: false, jumped: false, pending: false, cleared: false };
-    const st = revealing.current;
-    const end = () => useReveal.getState().clear(request.token);
-    const browse = useBrowse.getState();
-    const shown = browse.mode === 'browse' && !browse.search && scopeShown(browse.filter, request.scope);
-    if (!st.scoped) {
-      st.scoped = true;
-      if (!shown) {
-        showScope(request.scope);
-        return;
-      }
-    }
-    if (!pager.ready) return;
-    const index = items.findIndex((i) => i.id === request.assetId);
-    if (index >= 0) {
-      useSelection.getState().only(request.assetId, index);
-      gridApi.current?.scrollToIndex(index, 'center');
-      if (request.open) open(index);
-      end();
-      return;
-    }
-    const giveUp = () => {
-      // The photo is hidden by the other filters: show the plain list once; if it is still not there, say so.
-      if (!st.cleared && !scopeIsPlain(browse.filter, request.scope)) {
-        st.cleared = true;
-        st.jumped = false;
-        showScope(request.scope);
-        return;
-      }
-      toast(t('photoNotShown'));
-      end();
+    alive.current = true;
+    return () => {
+      alive.current = false;
     };
-    if (st.pending) return; // the jump is still on its way; its page has not replaced the list yet
-    if (st.jumped) {
-      // The jump's page was applied and the photo is not in it (a list that cannot start at a photo).
-      giveUp();
-      return;
-    }
-    st.jumped = true;
-    st.pending = true;
-    const mine = st;
-    pager
-      .jump({ asset_id: request.assetId })
-      .then((applied) => {
-        if (revealing.current !== mine) return;
-        mine.pending = false;
-        // A jump cancelled by a refresh or a new list did not change the items: try again when the list is ready.
-        if (!applied) mine.jumped = false;
-        setRevealTick((n) => n + 1);
-      })
-      .catch((e: unknown) => {
-        if (revealing.current !== mine) return;
-        mine.pending = false;
-        if (e instanceof ApiError && e.code === 'asset_not_in_list') {
-          mine.jumped = true;
-          giveUp();
-        } else {
-          toastError(errorMessage(e));
-          end();
-        }
+  }, []);
+  useEffect(() => {
+    const stop = () => {
+      pin.current = null;
+    };
+    document.addEventListener('wheel', stop, { passive: true });
+    document.addEventListener('keydown', stop, true);
+    document.addEventListener('pointerdown', stop, true);
+    return () => {
+      document.removeEventListener('pointerdown', stop, true);
+      document.removeEventListener('wheel', stop);
+      document.removeEventListener('keydown', stop, true);
+    };
+  }, []);
+  // Photos were added above after a reveal: put the revealed photo back in view.
+  useEffect(() => {
+    const p = pin.current;
+    if (!p || Date.now() - p.at > 3000) return;
+    const grid = gridApi.current;
+    if (!grid || grid.isVisible(p.id)) return;
+    grid.scrollToId(p.id, 'center');
+    const raf = requestAnimationFrame(() => {
+      if (pin.current === p && !gridApi.current?.isVisible(p.id)) gridApi.current?.scrollToId(p.id, 'center');
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [prependTick, items]);
+  // After every render: wake what waits for the window to show something.
+  useEffect(() => {
+    for (const w of [...waiters.current]) w();
+  });
+  useEffect(() => {
+    if (!request || revealing.current === request.token) return;
+    const token = request.token;
+    revealing.current = token;
+    const cancelled = () => !alive.current || useReveal.getState().request?.token !== token;
+    const host: RevealHost = {
+      cancelled,
+      until: (pred, ms = 5000) =>
+        new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => done(false), ms);
+          const check = () => {
+            if (cancelled()) return done(false);
+            if (pred()) return done(true);
+            return false;
+          };
+          const done = (v: boolean) => {
+            waiters.current.delete(check);
+            clearTimeout(timer);
+            resolve(v);
+            return true;
+          };
+          if (check()) return;
+          waiters.current.add(check);
+        }),
+      inSync: () => rendered.current === useBrowse.getState(),
+      pagerKey: () => pagerRef.current.key,
+      pagerItems: () => itemsRef.current,
+      showAt: (k, id) => pagerRef.current.showAt(k, id),
+      select: (id, openIt) => {
+        const index = itemsRef.current.findIndex((i) => i.id === id);
+        if (index < 0) return false;
+        useSelection.getState().only(id, index);
+        const mine = { id, at: Date.now() };
+        pin.current = mine;
+        if (openIt || useNav.getState().viewerId !== null) open(index);
+        // The grid may still add photos above (loadPrev) or measure rows: scroll by id until the cell is drawn and stays in view.
+        void (async () => {
+          let steady = 0;
+          for (let i = 0; i < 90 && steady < 4 && pin.current === mine && alive.current; i++) {
+            const grid = gridApi.current;
+            if (!grid) return;
+            if (grid.isVisible(id) && i > 0) steady++;
+            else {
+              steady = 0;
+              grid.scrollToId(id, 'center');
+            }
+            await new Promise<void>((r) => requestAnimationFrame(() => r()));
+          }
+        })();
+        return true;
+      },
+      single: (id) => {
+        useUi.getState().setOpenFrom(null);
+        useSelection.getState().only(id, 0);
+        setViewerId(id);
+      },
+    };
+    void revealPhoto(request, host)
+      .catch((e) => toastError(errorMessage(e)))
+      .finally(() => {
+        useReveal.getState().clear(token);
+        if (revealing.current === token) revealing.current = null;
       });
-    // The pager object changes every render; what matters is whether its list is ready.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [request, pager.ready, items, filter, mode, search, open, revealTick]);
+  }, [request, open, setViewerId]);
 
   async function moveInSet(ids: number[], beforeId: number | null) {
     if (!filter.set_id) return;

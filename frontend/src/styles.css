@@ -617,6 +617,8 @@ body:has(.viewer, .slideshow) .fs-exit { display: none; }
 .face-cell > .face-img { --face-s: 80px; }
 .face-pick.chosen { box-shadow: 0 0 0 2px var(--sel); }
 .face-cell .face-name { max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8em; text-align: center; }
+.face-cell .face-actions[hidden] { display: none; }
+.face-cell .face-tick { align-self: flex-start; margin: 0 0 -2px 4px; inline-size: 1.1em; block-size: 1.1em; }
 .face-cell .face-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 2px; max-inline-size: 100%; font-size: 0.82em; line-height: 1.3; }
 .face-cell .face-actions button { padding: 1px 3px; min-inline-size: 0; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .face-cell .face-actions .chip-btn { padding: 1px 8px; font-size: 1.1em; }
@@ -662,3 +664,4 @@ body:has(.viewer, .slideshow) .fs-exit { display: none; }
 
 /* A long search is on its way (see lib/busy.ts): progress cursor, input still works. */
 html.busy-progress, html.busy-progress * { cursor: progress !important; }
+.group-heading { margin: 6px 4px 2px; font-size: 0.85em; font-weight: 700; color: var(--muted, inherit); }

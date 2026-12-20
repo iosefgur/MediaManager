@@ -82,6 +82,17 @@ export interface DecideOutcome {
   missing: number;
 }
 
+/** One request of decisions, each face with its own person and the revision that was seen. At most 500. */
+export async function decideSuggested(
+  picks: readonly { faceId: number; revision: number; personId: number }[],
+  action: 'confirm' | 'reject',
+): Promise<{ face_id: number; result: 'applied' | 'revision_conflict' | 'not_found' | 'person_merged' }[]> {
+  const { results } = await call(
+    api.POST('/faces/decisions', { body: { decisions: picks.map((p) => ({ face_id: p.faceId, revision: p.revision, action, person_id: p.personId })) } }),
+  );
+  return results;
+}
+
 /** Send decisions for faces, each with the revision we saw. */
 export async function decideFaces(faces: Pick<Face, 'id' | 'revision'>[], action: FaceAction, personId?: number): Promise<DecideOutcome> {
   const out: DecideOutcome = { applied: 0, conflicts: 0, merged: 0, missing: 0 };

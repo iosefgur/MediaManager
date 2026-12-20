@@ -22,6 +22,7 @@ import { plain } from '../lib/peopleText';
 import { useBrowse } from '../state/browse';
 import { handleEvent, useLive } from '../state/events';
 import { endDecision } from '../state/faceGroups';
+import { useNav } from '../state/nav';
 import { useToasts } from '../state/toast';
 
 type Sug = { person_id: number; person_name: string; score: number } | null;
@@ -122,6 +123,16 @@ describe('selecting several groups', () => {
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByTestId('groups-select-bar')).toBeNull();
     expect(screen.queryByTestId('group-pick')).toBeNull();
+  });
+
+  it('Esc while the viewer is open leaves the selection alone', async () => {
+    await startSelecting();
+    await userEvent.click(box(1));
+    box(1).focus();
+    useNav.setState({ viewerId: 1 });
+    await userEvent.keyboard('{Escape}');
+    expect(count()).toBe('1 selected');
+    useNav.setState({ viewerId: null });
   });
 
   it('"Select all suggested" stops loading at the first group without a suggestion', async () => {
