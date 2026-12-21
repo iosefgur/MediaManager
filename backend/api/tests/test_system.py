@@ -135,6 +135,80 @@ async def test_many_replaced_failed_jobs_use_joins(client, users, engine):
     assert "SubPlan" not in plan
 
 
+async def _failed(conn, job_type, asset_id, finished="now() - interval '2 hours'"):
+    return (await conn.execute(text(
+        "INSERT INTO jobs (job_type, dedupe_key, asset_id, priority, max_attempts, status, finished_at)"
+        f" VALUES (:t, :k, :a, 0, 3, 'failed', {finished}) RETURNING id"
+    ), {"t": job_type, "k": f"asset:{asset_id}", "a": asset_id})).scalar_one()
+
+
+async def _asset(conn, **cols):
+    sets = "".join(f", {k}" for k in cols)
+    vals = "".join(f", {v}" for v in cols.values())
+    return (await conn.execute(text(
+        f"INSERT INTO assets (content_hash, byte_size, mime_type{sets})"
+        f" VALUES (sha256((random()::text || clock_timestamp()::text)::bytea), 5, 'image/jpeg'{vals}) RETURNING id"
+    ))).scalar_one()
+
+
+async def _embed(conn, asset_id, at):
+    model = (await conn.execute(text(
+        "INSERT INTO ai_models (kind, name, version) VALUES ('embedding', 'cnt', 'v1')"
+        " ON CONFLICT (kind, provider, name, version) DO UPDATE SET name = 'cnt' RETURNING id"
+    ))).scalar_one()
+    await conn.execute(text(
+        "INSERT INTO asset_embeddings (asset_id, model_id, embedding, created_at)"
+        f" VALUES (:a, :m, array_fill(0, ARRAY[768])::vector, {at})"
+    ), {"a": asset_id, "m": model})
+
+
+async def test_failure_followed_by_result_is_not_counted(client, users, engine):
+    admin, member = users["root"][1], users["ann"][1]
+    async with engine.begin() as conn:
+        a1 = await _asset(conn, previews_at="now() - interval '1 hour'")
+        a2 = await _asset(conn, metadata_at="now() - interval '1 hour'")
+        a3 = await _asset(conn)
+        await _embed(conn, a3, "now() - interval '1 hour'")
+        await _failed(conn, "make_previews", a1)
+        await _failed(conn, "extract_metadata", a2)
+        await _failed(conn, "embed_image", a3)
+    rows = {r["job_type"]: r for r in (await client.get("/jobs/summary", headers=member)).json()["items"]}
+    assert [rows[t]["failed"] for t in ("make_previews", "extract_metadata", "embed_image")] == [0, 0, 0]
+    listed = (await client.get("/jobs", headers=admin, params={"status": "failed"})).json()["items"]
+    assert listed == []
+
+
+async def test_failure_after_last_result_or_without_result_counts(client, users, engine):
+    admin, member = users["root"][1], users["ann"][1]
+    async with engine.begin() as conn:
+        a1 = await _asset(conn, previews_at="now() - interval '3 hours'")  # result older than failure
+        a2 = await _asset(conn)  # no result at all
+        a3 = await _asset(conn)
+        await _embed(conn, a3, "now() - interval '3 hours'")
+        j1 = await _failed(conn, "make_previews", a1)
+        j2 = await _failed(conn, "extract_metadata", a2)
+        j3 = await _failed(conn, "embed_image", a3)
+    rows = {r["job_type"]: r for r in (await client.get("/jobs/summary", headers=member)).json()["items"]}
+    assert [rows[t]["failed"] for t in ("make_previews", "extract_metadata", "embed_image")] == [1, 1, 1]
+    listed = (await client.get("/jobs", headers=admin, params={"status": "failed"})).json()["items"]
+    assert sorted(j["id"] for j in listed) == sorted([j1, j2, j3])
+
+
+async def test_detect_faces_and_assetless_failures_keep_old_rule(client, users, engine):
+    admin, member = users["root"][1], users["ann"][1]
+    async with engine.begin() as conn:
+        a = await _asset(conn, previews_at="now()", metadata_at="now()")
+        faces = await _failed(conn, "detect_faces", a)
+        bare = (await conn.execute(text(
+            "INSERT INTO jobs (job_type, dedupe_key, priority, max_attempts, status, finished_at)"
+            " VALUES ('make_previews', 'asset:none', 0, 3, 'failed', now()) RETURNING id"
+        ))).scalar_one()
+    rows = {r["job_type"]: r for r in (await client.get("/jobs/summary", headers=member)).json()["items"]}
+    assert rows["detect_faces"]["failed"] == 1 and rows["make_previews"]["failed"] == 1
+    listed = (await client.get("/jobs", headers=admin, params={"status": "failed"})).json()["items"]
+    assert sorted(j["id"] for j in listed) == sorted([faces, bare])
+
+
 # ---- WebSocket
 
 

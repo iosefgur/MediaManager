@@ -129,8 +129,24 @@ async def list_scan_issues(
 # ---- Jobs
 
 
-# Joins, not a correlated NOT EXISTS inside count(*) FILTER (that cannot become a join
-# and took minutes with many replaced failed jobs).
+# One rule for "failed jobs that still count", used by the summary and the list. A failed
+# job is left out when (1) a newer job row with the same type and key exists, or (2) its
+# photo got the result after the failure (make_previews -> assets.previews_at,
+# extract_metadata -> assets.metadata_at, embed_image -> asset_embeddings.created_at).
+# Joins and anti-joins, not correlated subqueries per row (those took minutes).
+LIVE_FAILED_FROM = (
+    "jobs j"
+    " LEFT JOIN assets a ON a.id = j.asset_id"
+    " LEFT JOIN (SELECT asset_id, max(created_at) AS at FROM asset_embeddings"
+    "  GROUP BY asset_id) e ON e.asset_id = j.asset_id"
+    " WHERE j.status = 'failed'"
+    " AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.job_type = j.job_type"
+    "  AND n.dedupe_key = j.dedupe_key AND n.id > j.id)"
+    " AND NOT coalesce(j.job_type = 'make_previews' AND a.previews_at > j.finished_at, false)"
+    " AND NOT coalesce(j.job_type = 'extract_metadata' AND a.metadata_at > j.finished_at, false)"
+    " AND NOT coalesce(j.job_type = 'embed_image' AND e.at > j.finished_at, false)"
+)
+
 JOB_SUMMARY_SQL = (
     "SELECT t.job_type, t.executor, coalesce(c.queued, 0) AS queued,"
     " coalesce(c.running, 0) AS running, coalesce(f.failed, 0) AS failed"
@@ -139,10 +155,7 @@ JOB_SUMMARY_SQL = (
     "  count(*) FILTER (WHERE status = 'queued') AS queued,"
     "  count(*) FILTER (WHERE status = 'running') AS running"
     "  FROM jobs WHERE status IN ('queued', 'running') GROUP BY job_type) c USING (job_type)"
-    " LEFT JOIN (SELECT j.job_type, count(*) AS failed FROM jobs j"
-    "  WHERE j.status = 'failed' AND NOT EXISTS ("
-    "   SELECT 1 FROM jobs n WHERE n.job_type = j.job_type"
-    "   AND n.dedupe_key = j.dedupe_key AND n.id > j.id)"
+    f" LEFT JOIN (SELECT j.job_type, count(*) AS failed FROM {LIVE_FAILED_FROM}"
     "  GROUP BY j.job_type) f USING (job_type)"
     " ORDER BY t.job_type"
 )
@@ -169,13 +182,9 @@ async def list_jobs(
 ) -> dict:
     fp = fingerprint("jobs", status, job_type)
     after = decode_cursor(cursor, fp, "none")
-    # a failed job that a newer job with the same key replaced is not listed
+    # failed jobs that were replaced or whose result came later are not listed
     replaced_filter = (
-        " AND jobs.status = 'failed' AND NOT EXISTS ("
-        "  SELECT 1 FROM jobs n WHERE n.job_type = jobs.job_type"
-        "  AND n.dedupe_key = jobs.dedupe_key AND n.id > jobs.id)"
-        if status == "failed"
-        else ""
+        f" AND jobs.id IN (SELECT j.id FROM {LIVE_FAILED_FROM})" if status == "failed" else ""
     )
     async with engine.connect() as conn:
         rows = (

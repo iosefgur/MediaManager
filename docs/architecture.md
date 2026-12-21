@@ -225,6 +225,8 @@ Larger originals (panoramas, PNG and TIFF scans) may take longer and get the sta
 
 A runner uses only the SQL functions: `enqueue_job`, `claim_jobs`, `heartbeat_job`, `finish_job`, `fail_job`. A claim uses up one attempt, so a photo that crashes the worker stops after `max_attempts`. Enqueueing a job that is already running makes it run once more. Delete `done` jobs after 7 days and `failed` ones after 90.
 
+**Which failures count.** `getJobSummary` and `listJobs?status=failed` leave out a failed job if a newer job with the same `job_type` and `dedupe_key` exists. That job is deleted long before the failure, so a failure is also left out if the photo got the result strictly after `jobs.finished_at`: `assets.previews_at` for `make_previews`, `assets.metadata_at` for `extract_metadata`, `asset_embeddings.created_at` (any model) for `embed_image`. Other job types record no completion time and use only the first rule.
+
 | Job type | Runs on | `dedupe_key` | Enqueued by |
 |---|---|---|---|
 | `scan_library` | NAS | `library`, or `folder:<path key>` from the watcher | Schedule, `startScan`, watcher |

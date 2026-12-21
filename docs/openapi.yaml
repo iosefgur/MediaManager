@@ -2188,8 +2188,10 @@ paths:
       tags: [System]
       summary: How much background work is left, per job type.
       description: >-
-        `failed` counts only failed jobs that have no newer job with the same `job_type` and
-        `dedupe_key` (a job queued again replaces its old failure).
+        `failed` leaves out failed jobs that were made up for since: a newer job with the same
+        `job_type` and `dedupe_key` exists (a job queued again replaces its old failure), or, for
+        `make_previews`, `extract_metadata` and `embed_image`, the photo got that result (previews,
+        metadata, an embedding) after the job failed. A failure later than the last result counts.
       x-required-role: member
       responses:
         '200':
@@ -2222,8 +2224,9 @@ paths:
         - name: status
           in: query
           description: >-
-            `status=failed` leaves out failed jobs that have a newer job with the same `job_type` and
-            `dedupe_key`.
+            `status=failed` leaves out the same failed jobs as `failed` in `getJobSummary`: those with a
+            newer job with the same `job_type` and `dedupe_key`, and those of `make_previews`,
+            `extract_metadata` and `embed_image` whose photo got that result after the job failed.
           schema: { $ref: '#/components/schemas/JobStatus' }
         - { name: job_type, in: query, schema: { $ref: '#/components/schemas/JobType' } }
         - { $ref: '#/components/parameters/Cursor' }
