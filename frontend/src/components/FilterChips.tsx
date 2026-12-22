@@ -34,6 +34,7 @@ export function useFilterChips(): Chip[] {
   if (groupId !== undefined) {
     chips.push({ id: 'group', text: groupCount === undefined ? t('groupChipPlain') : t('groupChip', { count: groupCount }), remove: () => unset('face_cluster_id') });
   }
+  if (filter.found_by_scans) chips.push({ id: 'scans', text: t('scanFoundTitle'), remove: () => unset('found_by_scans') });
   if (filter.taken_from || filter.taken_to) {
     chips.push({ id: 'dates', text: `${filter.taken_from ?? '…'} – ${filter.taken_to ?? '…'}`, remove: () => unset('taken_from', 'taken_to') });
   }
@@ -56,7 +57,7 @@ export function FilterChips() {
   return (
     <ul className="chips bar-chips" aria-label={t('activeFilters')} data-testid="filter-chips">
       {chips.map((c) => (
-        <li key={c.id} className="chip" dir="auto">
+        <li key={c.id} className="chip" dir="auto" data-testid={`filter-chip-${c.id}`}>
           <span>{c.text}</span>
           <button type="button" aria-label={t('removeFilter', { name: c.text })} onClick={c.remove}>
             ×

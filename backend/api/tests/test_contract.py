@@ -17,7 +17,7 @@ MODULES = (accounts, assets, changes, files, people, search, sets, system, tags,
 PHASE_2 = {
     "login", "logout", "getMe", "changeMyPassword", "listUsers", "createUser", "updateUser",
     "getHealth", "getStatus", "openEventStream", "queryAssets", "getTimeline", "getAsset",
-    "getAssetImage", "listFolders", "listDuplicates", "listScans", "startScan",
+    "getAssetImage", "listFolders", "listDuplicates", "listScans", "startScan", "getScanReport",
     "listScanIssues", "getJobSummary", "listJobs", "retryJob", "setMyAssetState", "moveFiles",
 }
 PHASE_3 = {

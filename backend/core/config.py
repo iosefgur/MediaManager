@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     job_poll_seconds: float = Field(5.0, gt=0)
     job_stop_grace_seconds: float = Field(10.0, ge=0)
     scan_schedule_enabled: bool = False
-    scan_interval_minutes: int = Field(360, ge=5)
+    scan_interval_days: int = Field(7, ge=1)  # a whole-library scan every this many days
     watch_enabled: bool = True  # watch the library for changes (a hint; the scan decides)
     watch_polling: bool = False  # true only for network shares; a local disk uses inotify
 

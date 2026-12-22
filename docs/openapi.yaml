@@ -15,6 +15,7 @@ info:
     suggestions, questions, answers and facts, their own ratings and favourites, sets and saved
     views. Every set is shared: any member may create, rename, delete and change the photos of any
     set, not only its owner, and undo those changes. There are no private sets.
+    A scan only reads the library, so members may start one for the whole library (`startScan`).
 
     **Errors.** Every non-2xx response is an `Error`. Framework validation errors must be converted
     to 422 `validation_failed`. Any operation may also return 500 `internal_error` or 503
@@ -2106,6 +2107,9 @@ paths:
       operationId: listScans
       tags: [System]
       summary: Library scans, newest first.
+      description: >-
+        To list the photos of one scan, use the filter `found_by_scans` with `after` = its ID − 1 and
+        `through` = its ID; the count is its `photos_added` + `photos_changed`.
       x-required-role: admin
       parameters: [{ $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' }]
       responses:
@@ -2117,7 +2121,7 @@ paths:
                 type: object
                 required: [items, next_cursor]
                 properties:
-                  items: { type: array, items: { $ref: '#/components/schemas/Scan' } }
+                  items: { type: array, items: { $ref: '#/components/schemas/ScanListItem' } }
                   next_cursor: { type: [string, 'null'] }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -2125,8 +2129,16 @@ paths:
     post:
       operationId: startScan
       tags: [System]
-      summary: Start a scan now. 409 `already_running` if one is running.
-      x-required-role: admin
+      summary: Start a scan now ("Check for new photos"). 409 `already_running` if one is running or queued.
+      description: >-
+        A scan only reads the library and the local root; it changes no photo file, so members may
+        start one. Members get the whole library only: a member who sends a `folder_id` that is not
+        null, or `allow_mass_missing: true`, gets 403 `forbidden`. The admin may use both. 409
+        `already_running` if a scan is running, or a whole-library scan is queued (for example by the
+        weekly schedule) and has not started yet; `details.scan_id` is the running scan, or null if it
+        is only queued. The app then says that a check is already under way and shows its progress
+        from `scan.changed` or `getScanReport.running`; its result is reported like any other.
+      x-required-role: member
       requestBody:
         required: true
         content:
@@ -2135,17 +2147,47 @@ paths:
               type: object
               additionalProperties: false
               properties:
-                folder_id: { type: [integer, 'null'], format: int64, description: 'Default: the whole library.' }
+                folder_id: { type: [integer, 'null'], format: int64, description: 'Default: the whole library. Admin only.' }
                 allow_mass_missing:
                   type: boolean
                   default: false
-                  description: Accept that many files are gone. Without it, such a scan fails and marks nothing missing.
+                  description: Accept that many files are gone. Without it, such a scan fails and marks nothing missing. Admin only.
       responses:
         '202': { description: Started., content: { application/json: { schema: { $ref: '#/components/schemas/Scan' } } } }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
+  /scans/report:
+    get:
+      operationId: getScanReport
+      tags: [System]
+      summary: New and changed photos found by scans after a given one, for the notice "12 new photos, 3 changed".
+      description: >-
+        Covers the finished scans (any status but `running`: a failed or cancelled scan may still
+        have added photos) with `after_scan_id` < ID ≤ `through_scan_id`, whole-library and folder
+        scans alike. Counts follow the rules of `queryAssets` with the default filter: hidden
+        originals and photos whose files are all gone are not counted, and each photo counts once
+        (as added if it is both). They equal the photos that `queryAssets` lists for
+        `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}`, which is what
+        "Show" opens. The client remembers, per server and user, the highest `through_scan_id` it
+        has reported, and passes it as `after` at its next start and after each `scan.changed` whose
+        status is not `running`. Without a remembered value (first start), it calls without
+        `after`, stores `through_scan_id` and shows no notice, so a first start does not announce
+        the whole library. Scans from before this report existed record no photos and count 0.
+      x-required-role: member
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: >-
+            The highest scan ID already reported. Leave out to get the newest finished scan alone.
+            A number above every scan is not an error: nothing is covered.
+          schema: { type: integer, format: int64, minimum: 0 }
+      responses:
+        '200': { description: The report., content: { application/json: { schema: { $ref: '#/components/schemas/ScanReport' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
         '422': { $ref: '#/components/responses/Invalid' }
   /scans/{id}/issues:
     parameters: [{ $ref: '#/components/parameters/Id' }]
@@ -2875,6 +2917,23 @@ components:
             `all`: every file counts. Admin only (403 `forbidden` for members), for checking the
             import; a saved view cannot store it (422).
         missing: { type: boolean, default: false, description: True for only photos whose files are all gone. Otherwise these are left out. }
+        found_by_scans:
+          type: object
+          additionalProperties: false
+          required: [through]
+          description: >-
+            Photos that a scan with `after` < ID ≤ `through` added (new content at a new path) or
+            changed (new content at a known path; the new photo took the place of the earlier one and
+            kept its tags, people, dates and places). A new copy of a photo already in the library, a
+            move and a missing file are not included. A photo both added and changed in the range
+            counts as added. Every other condition applies as usual (hidden originals, `missing`),
+            so the count equals `getScanReport`. Take both numbers from `getScanReport`, or for one
+            scan of `listScans` use its ID − 1 and its ID. `after` ≥ `through` is 422
+            `validation_failed`. Unknown scan IDs are not an error. A saved view may store it.
+          properties:
+            after: { type: integer, format: int64, minimum: 0, default: 0, description: Exclusive. }
+            through: { $ref: '#/components/schemas/Id', description: Inclusive. }
+            kind: { type: string, enum: [added, changed], description: 'Only this kind. Default: both.' }
     AssetSelection:
       description: >-
         Photos by ID, or every photo that matches a filter (at least one condition;
@@ -3425,6 +3484,53 @@ components:
         error: { type: [string, 'null'], description: 'For example library_unavailable or too_many_missing.' }
         started_at: { type: string, format: date-time }
         finished_at: { type: [string, 'null'], format: date-time }
+      description: >-
+        `files_*` count files in both roots, including new copies of photos already in the library
+        and hidden originals. The photos users can see are counted in `ScanListItem` and
+        `ScanReport`.
+    ScanListItem:
+      allOf:
+        - { $ref: '#/components/schemas/Scan' }
+        - type: object
+          required: [photos_added, photos_changed]
+          properties:
+            photos_added:
+              type: [integer, 'null']
+              description: >-
+                Visible photos this scan added, counted now by the rules of `getScanReport`. Null while
+                it runs and for scans from before photos were recorded.
+            photos_changed: { type: [integer, 'null'], description: Visible photos this scan changed; null as above. }
+    ScanReport:
+      type: object
+      required: [after_scan_id, through_scan_id, photos_added, photos_changed, photos_processing, last_full_scan_at, running, queued]
+      properties:
+        after_scan_id:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 'The `after` that was used: as sent, or without `after` the newest finished scan ID − 1 (0 if none).'
+        through_scan_id:
+          type: [integer, 'null']
+          format: int64
+          description: >-
+            The newest finished scan, whether or not it is above `after`; null if no scan has
+            finished. Remember the larger of this and the value remembered before.
+        photos_added: { type: integer, minimum: 0 }
+        photos_changed: { type: integer, minimum: 0 }
+        photos_processing:
+          type: integer
+          minimum: 0
+          description: >-
+            Of the counted photos, those with a queued or running `extract_metadata`,
+            `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for
+            "still processing 5 of the new photos". AI jobs wait while the worker is offline
+            (`Status.worker_online`); captions are not counted. Failed jobs do not count.
+        last_full_scan_at:
+          type: [string, 'null']
+          format: date-time
+          description: When the newest completed whole-library scan finished, for "Last checked 3 days ago".
+        running: { oneOf: [{ $ref: '#/components/schemas/Scan' }, { type: 'null' }], description: 'The scan in progress, if any.' }
+        queued: { type: boolean, description: 'A whole-library scan is queued and has not started yet.' }
     JobType:
       type: string
       enum: [move_files, undo_file_batch, extract_metadata, make_previews, derive_tags, write_xmp, suggest_people, suggest_groups, suggest_places, scan_library, embed_text, answer_question, detect_faces, embed_image, cluster_faces, describe_image]

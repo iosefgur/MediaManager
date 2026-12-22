@@ -32,7 +32,7 @@ Send each file through the raw driver as one script. SQLAlchemy's `text()` would
 |---|---|
 | Accounts | `users`, `sessions`, `workers`, `app_settings` (one row), `audit_log` |
 | Library | `assets` (content), `asset_files` (locations), `folders` |
-| Sync | `scan_runs`, `scan_issues`, `fs_batches`, `fs_operations`, `suppression_tokens` |
+| Sync | `scan_runs`, `scan_issues`, `scan_assets`, `fs_batches`, `fs_operations`, `suppression_tokens` |
 | Jobs | `job_types`, `jobs` |
 | Dates and places | `asset_dates`, `asset_locations` (claims), `places` |
 | Organising | `tags`, `asset_tags`, `sets`, `set_items`, `saved_views`, `user_asset_state`; undo: `changes`, `asset_tag_changes`, `set_item_changes` |
@@ -64,6 +64,7 @@ Send each file through the raw driver as one script. SQLAlchemy's `text()` would
 | A group's suggested name always follows the person the matching face is confirmed as now | `face_clusters.match_face_id` points to the face, not the person (0014) |
 | Regrouping faces does not change their revision | Trigger `faces_revision` fires only for the box, embedding, model and person columns (0013) |
 | At most one active admin; one running scan | Partial unique indexes |
+| A scan records only photos it created while it ran, once each, with the kind matching `replaces_id` | Primary key and trigger `scan_assets_guard` (0015) |
 | Known values in `assets.read_error`, `fs_operations.error_code`; the shape of `asset_locations.evidence` | Check constraints (0008) |
 | Roles, private saved views, selections, paths inside the library root | API code only |
 
@@ -188,6 +189,28 @@ Write to a temporary name in the same folder and rename over the old sidecar. De
 
 **Publishing to the NAS (future, not built; its contract is added to openapi.yaml with the job).** After NAS writes are approved, the admin moves local files onto the NAS beside their source with `publishLocalFiles` (a selection, or all local files): one `fs_batches` row with a new action `publish`, run by a new job `publish_local_files`. Each file is a `move_file` with `source_root = 'local'` and `dest_root = 'library'`, to the same relative path, or `_2`, `_3` and so on if that name is taken on the NAS. It follows the move protocol (locks, a token for the library path, logged pending then done), but crosses disks: copy to `.mm-<operation id>.tmp` on the NAS, flush, rename without replacing, check the hash, then in one transaction update the `asset_files` row (`root`, folder, name) and set `done`, and only then delete the local copy. Recovery: if the destination has the expected hash and the local copy still exists, delete the local copy and finish. `write_xmp` then writes the sidecar beside the new file. Undo (`undoFileBatch`) is the reverse move from the NAS back to `files/`, under the same rules; no photo is lost on either side. That later migration adds the batch action and job type, and allows `move_file` from local to library, and from library to local only with `undoes_id`.
 
+## Scans: schedule and report
+
+Photos added to the NAS or changed there by other programs are found by a whole-library scan, run once a week or when someone asks. The watcher stays off on the NAS share. A scan only reads; it is not a change of a photo file ("Roles"), so members may start one. Decided 2026-12-22.
+
+**Schedule** (backend-core-dev, `backend/api/app.py`). The week counts from the last completed whole-library scan, not from the server start, so a server that is restarted often still scans. While `MM_SCAN_SCHEDULE_ENABLED` is true, the API process checks 2 minutes after start and then every hour, and queues `scan_library` (`dedupe_key` `library`, no `scan_run_id`; the job makes the `scan_runs` row with `started_by` null) when all of these hold:
+
+- no `scan_runs` row with `folder_id IS NULL`, status `completed` and `finished_at` within the last `MM_SCAN_INTERVAL_DAYS` (default 7; replaces `MM_SCAN_INTERVAL_MINUTES`);
+- no `scan_runs` row is `running`, and no `scan_library` job (any key) is `queued` or `running`. Never enqueue onto a running job: `enqueue_job` would make it run again;
+- no whole-library scan of any status started in the last 24 hours, so a scan that fails (`library_unavailable`, `too_many_missing`) is tried once a day, not every hour.
+
+The interval is a server setting, not part of the contract. A failed weekly scan is visible to the admin in `listScans`.
+
+**Who starts a scan** (`startScan`). The admin as before. A member only the whole library: `folder_id` other than null or `allow_mass_missing: true` is 403 `forbidden` (checked first). A scan running, or a whole-library scan queued by the schedule, is 409 `already_running` with `details.scan_id` (null if only queued); the app says a check is already under way and shows its progress. Scan issues (`listScanIssues`) and the scans list stay admin only: they hold file paths and are for checking the import.
+
+**Recording** (nas-sync-engineer, `backend/sync/scanner.py`). When a scan creates an asset (`_new_asset`), it inserts `scan_assets (scan_run_id, asset_id, kind)` in the same transaction, with `ON CONFLICT DO NOTHING`: `added` when `replaces_id` is null (new content at a new path), `changed` when it is set (new content at a known path; user data carried over). Nothing else is recorded: a new copy of a known photo, a move, a restored or missing file, or a path overwritten with content the library already has. This holds for both roots and for folder scans. Rows are kept as long as their scan; a row with its indexes is about 100 bytes, so a first import of 110,000 photos is a few MB. Scans from before 0015 have `photos_recorded = false` and their counts are unknown (null in `listScans`, 0 in reports).
+
+**Report and filter** (backend-core-dev). `getScanReport(after)` covers finished scans (status other than `running`; failed and cancelled scans may have added photos) with `after < id <= through`, where `through` is the newest finished scan. Only one scan runs at a time and IDs increase, so the running scan has the highest ID and is never inside a range the report returns. Without `after` the range is the newest finished scan alone. `AssetFilter.found_by_scans` is one `EXISTS` on `scan_assets` (`scan_assets_asset`, `asset_id, scan_run_id`) with the range, and for `kind: changed` also `NOT EXISTS` of an `added` row in the range, so each photo counts once and added wins. Counts are the filter's count with the default conditions (visible, not all missing), computed when asked, never stored: a photo whose file later goes missing drops out. One query gives both counts and `photos_processing`, an `EXISTS` on `jobs` (`jobs_asset`) for live jobs of `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` and `suggest_people` (not `describe_image`, which waits until captions are built, and not `write_xmp`). AI jobs exist only after previews and are queued in the transaction that stores them, so there is no gap in which a photo looks done. `listScans` adds `photos_added` and `photos_changed` per finished scan of the page, the same count with the range of that one scan. Searching filters: the scenario tests (agents.md section 8) run after this change, and `found_by_scans` gets scenarios of its own (exact counts and files, including a hidden original, a photo whose file is gone and a photo both added and changed).
+
+**Events.** `scan.changed` now goes to everyone: the payload has counts and a folder ID, no paths. A `scan.changed` that is not `running` is the client's cue to call `getScanReport`. The `resync` (`scan`) at the end is unchanged.
+
+**App** (desktop-ui-dev). "Check for new photos" for every user, disabled with progress ("12,345 files checked") while a scan runs. The client remembers, per server and user, the highest `through_scan_id` it has reported. At start, and after each `scan.changed` that ended, it calls `getScanReport(after = remembered)`; on the first start (nothing remembered) it calls without `after`, remembers `through_scan_id` and shows nothing. If `photos_added + photos_changed > 0` it shows "12 new photos, 3 changed - Show" and remembers `through_scan_id` once the user opens or closes the notice, so a notice not yet seen grows with the next scan. "Show" opens `queryAssets`/`getTimeline` with `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}` as a normal photo list, and can add "still processing N" from `photos_processing` (with "waiting for the AI computer" while `Status.worker_online` is false). A scan the user started that fails says so from `Scan.error` (`library_unavailable`: the photo library cannot be reached). The admin's scans list shows `photos_added` and `photos_changed` with "Show" (`after` = ID − 1, `through` = ID). `last_full_scan_at` can say "Last checked 3 days ago".
+
 ## Images and caching
 
 | Variant | Size (long side) | Made | Stored |
@@ -229,7 +252,7 @@ A runner uses only the SQL functions: `enqueue_job`, `claim_jobs`, `heartbeat_jo
 
 | Job type | Runs on | `dedupe_key` | Enqueued by |
 |---|---|---|---|
-| `scan_library` | NAS | `library`, or `folder:<path key>` from the watcher | Schedule, `startScan`, watcher |
+| `scan_library` | NAS | `library`, or `folder:<path key>` from the watcher | The weekly schedule ("Scans: schedule and report"), `startScan` (admin or member), watcher |
 | `extract_metadata` | NAS | `asset:<id>` | New asset |
 | `make_previews` | NAS | `asset:<id>` | New asset |
 | `derive_tags` | NAS | `asset:<id>` | Any change of effective date or location; a file added, moved or renamed |
@@ -470,7 +493,7 @@ Not undoable in this version, so the client asks before doing them: deleting a t
 - **Rows for claims, columns for the answer.** `asset_dates` and `asset_locations` keep every claim with its source; `assets` holds the winner for fast filters. This also makes a bulk place assignment undoable.
 - **Tables added to the agreed list:** `folders` (lets clients name a destination by ID), `asset_dates` and `asset_locations`, `ai_models` (model name and version once, not in every row), `query_embeddings`, `face_rejections` (a face can reject several people), `scan_issues`, `job_types`, `workers`, `app_settings`.
 - **One tag namespace.** A rule and a person who both say "summer" mean the same tag.
-- **Roles** (decided 2026-12-13): the admin is the only one who changes folders and photo files: `createFolder`, `moveFiles`, `undoFileBatch`, `saveEdit`, `previewEdit` and `createDerivedAsset`, besides the other admin operations in openapi.yaml. Members change only what the database says about photos: tags, faces, people, dates, places, descriptions, place suggestions, questions, answers, facts, their own state, sets and saved views. An `.xmp` sidecar written after a member's change is a copy of the database, not a change of a photo file.
+- **Roles** (decided 2026-12-13): the admin is the only one who changes folders and photo files: `createFolder`, `moveFiles`, `undoFileBatch`, `saveEdit`, `previewEdit` and `createDerivedAsset`, besides the other admin operations in openapi.yaml. Members change only what the database says about photos: tags, faces, people, dates, places, descriptions, place suggestions, questions, answers, facts, their own state, sets and saved views. An `.xmp` sidecar written after a member's change is a copy of the database, not a change of a photo file. A scan only reads the library, so members may start a whole-library scan (decided 2026-12-22; "Scans: schedule and report").
 - **Shared sets** (decided 2026-12-13): there are no private sets; every set is shared. Any member may create, rename, delete and change the photos of any set, not only its owner, and undo those changes (`undoChange`). `sets.owner_id` only records who created it. Migration 0012 dropped `sets.visibility`; sets that were private became shared. Saved views keep `visibility` and the old rule (owner, or the admin for a shared one; another user's private view is 404).
 - **Plain HTTP** on the home network is accepted (decided 2026-12-13), knowing that session tokens and photos can be read by other devices on that network.
 - **Merging people cannot be undone.** Merged IDs keep working.

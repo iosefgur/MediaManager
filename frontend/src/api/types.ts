@@ -18,3 +18,5 @@ export type User = Schemas['User'];
 export type ApiEvent = Schemas['Event'];
 export type Person = Schemas['Person'];
 export type Face = Schemas['Face'];
+export type ScanReport = Schemas['ScanReport'];
+export type ScanListItem = Schemas['ScanListItem'];

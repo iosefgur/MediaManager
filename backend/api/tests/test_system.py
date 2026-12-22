@@ -274,13 +274,13 @@ async def test_ws_audience(ws_url, users, engine):
         assert (await recv(ws))["type"] == "ready"
         sockets[name] = ws
     async with engine.begin() as conn:
-        await publish(conn, "scan.changed", {"id": 1}, to_admin=True)
+        await publish(conn, "status.changed", {"x": 1}, to_admin=True)
         await publish(conn, "set.changed", {"set_id": 1, "change": "items"}, to_users=[users["ann"][0]])
         job = await enqueue(conn, "make_previews", "asset:9", created_by=users["bob"][0])
         await publish(conn, "job.changed", {"id": job})  # only the id travels; the hub loads the job
         await publish(conn, "person.changed", {"person_id": 1, "merged_into_id": None})
     got = {n: [(await recv(ws))["type"] for _ in range({"root": 3, "ann": 2, "bob": 2}[n])] for n, ws in sockets.items()}
-    assert got["root"] == ["scan.changed", "job.changed", "person.changed"]
+    assert got["root"] == ["status.changed", "job.changed", "person.changed"]
     assert got["ann"] == ["set.changed", "person.changed"]
     assert got["bob"] == ["job.changed", "person.changed"]
     for ws in sockets.values():

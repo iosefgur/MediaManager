@@ -22,10 +22,11 @@ from backend.api.common import (
     fingerprint,
 )
 from backend.api.errors import ApiError
+from backend.api.filters import AssetFilter, build_where
 from backend.api.guard import Config, Engine, User, new_router, role, session_user
 from backend.core.events import CLOSE, publish
 from backend.core.jobs import WRITE_JOB_TYPES, enqueue
-from backend.core.scans import NoSuchFolder, ScanConflict, start_scan
+from backend.core.scans import NoSuchFolder, ScanConflict, running_scan_id, start_scan
 from backend.core.serialize import JOB_COLUMNS, SCAN_COLUMNS, iso, job_dict, scan_dict
 
 router = new_router()
@@ -75,27 +76,150 @@ async def list_scans(
                 {"after": after[1] if after else 2**62, "lim": limit + 1},
             )
         ).mappings().all()
-    page = rows[:limit]
+        page = rows[:limit]
+        found = await _scan_photo_counts(conn, user, [r["id"] for r in page if r["status"] != "running"])
+        counted = {
+            r["id"] for r in (
+                await conn.execute(
+                    text("SELECT id FROM scan_runs WHERE id = ANY(:ids) AND photos_recorded"),
+                    {"ids": [r["id"] for r in page]},
+                )
+            ).mappings()
+        }
+    items = []
+    for r in page:
+        item = scan_dict(r)
+        known = r["status"] != "running" and r["id"] in counted
+        added, changed = found.get(r["id"], (0, 0))
+        item["photos_added"] = added if known else None
+        item["photos_changed"] = changed if known else None
+        items.append(item)
     return {
-        "items": [scan_dict(r) for r in page],
+        "items": items,
         "next_cursor": encode_cursor(fp, None, page[-1]["id"]) if len(rows) > limit else None,
     }
 
 
-@router.post("/scans", operation_id="startScan", status_code=202, **role("admin"))
+async def _scan_photo_counts(conn, user, scan_ids: list[int]) -> dict[int, tuple[int, int]]:
+    """Visible photos (default filter) each scan added and changed, counted now."""
+    if not scan_ids:
+        return {}
+    where, p = await build_where(conn, AssetFilter(), user)
+    rows = await conn.execute(
+        text(
+            "SELECT sa.scan_run_id AS id,"
+            " count(*) FILTER (WHERE sa.kind = 'added') AS added,"
+            " count(*) FILTER (WHERE sa.kind = 'changed') AS changed"
+            " FROM scan_assets sa JOIN assets a ON a.id = sa.asset_id"
+            " LEFT JOIN user_asset_state us ON us.asset_id = a.id AND us.user_id = :uid"
+            f" WHERE sa.scan_run_id = ANY(:scan_ids) AND {' AND '.join(where)} GROUP BY sa.scan_run_id"
+        ),
+        {**p, "scan_ids": scan_ids},
+    )
+    return {r.id: (r.added, r.changed) for r in rows}
+
+
+_PROCESSING_JOBS = (
+    "extract_metadata", "make_previews", "derive_tags", "detect_faces", "embed_image", "suggest_people",
+)
+
+
+@router.get("/scans/report", operation_id="getScanReport", **role("member"))
+async def get_scan_report(
+    user: User, engine: Engine, after: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None
+) -> dict:
+    async with engine.connect() as conn:
+        through = (
+            await conn.execute(text("SELECT max(id) FROM scan_runs WHERE status <> 'running'"))
+        ).scalar()
+        if after is None:
+            after = max(through - 1, 0) if through is not None else 0
+        added = changed = processing = 0
+        if through is not None and after < through:
+            where, p = await build_where(
+                conn, AssetFilter(found_by_scans={"after": after, "through": through}), user
+            )
+            added_rows = (
+                "EXISTS (SELECT 1 FROM scan_assets sb WHERE sb.asset_id = a.id AND sb.kind = 'added'"
+                " AND sb.scan_run_id > :scan_after AND sb.scan_run_id <= :scan_through)"
+            )
+            row = (
+                await conn.execute(
+                    text(
+                        f"SELECT count(*) FILTER (WHERE k = 'added') AS added,"
+                        f" count(*) FILTER (WHERE k = 'changed') AS changed,"
+                        f" count(*) FILTER (WHERE busy) AS busy FROM ("
+                        f"SELECT CASE WHEN {added_rows} THEN 'added' ELSE 'changed' END AS k,"
+                        " EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id"
+                        "  AND j.job_type = ANY(:busy_types) AND j.status IN ('queued', 'running')) AS busy"
+                        " FROM assets a LEFT JOIN user_asset_state us"
+                        "  ON us.asset_id = a.id AND us.user_id = :uid"
+                        f" WHERE {' AND '.join(where)}) x"
+                    ),
+                    {**p, "busy_types": list(_PROCESSING_JOBS)},
+                )
+            ).one()
+            added, changed, processing = row.added, row.changed, row.busy
+        last_full = (
+            await conn.execute(
+                text(
+                    "SELECT max(finished_at) FROM scan_runs"
+                    " WHERE folder_id IS NULL AND status = 'completed'"
+                )
+            )
+        ).scalar()
+        running = (
+            await conn.execute(
+                text(f"SELECT {SCAN_COLUMNS} FROM scan_runs WHERE status = 'running' ORDER BY id LIMIT 1")
+            )
+        ).mappings().first()
+        queued = running is None and (
+            await conn.execute(
+                text(
+                    "SELECT 1 FROM jobs WHERE job_type = 'scan_library' AND dedupe_key = 'library'"
+                    " AND status = 'queued'"
+                )
+            )
+        ).first() is not None
+    return {
+        "after_scan_id": after,
+        "through_scan_id": through,
+        "photos_added": added,
+        "photos_changed": changed,
+        "photos_processing": processing,
+        "last_full_scan_at": iso(last_full),
+        "running": None if running is None else scan_dict(running),
+        "queued": queued,
+    }
+
+
+@router.post("/scans", operation_id="startScan", status_code=202, **role("member"))
 async def start_scan_endpoint(body: StartScanBody, user: User, engine: Engine) -> dict:
-    """Creates the `scan_runs` row and queues `scan_library` with `payload.scan_run_id`."""
+    """Creates the `scan_runs` row and queues `scan_library` with `payload.scan_run_id`.
+    A member may start only a whole-library scan without `allow_mass_missing`."""
+    if not user.is_admin and (body.folder_id is not None or body.allow_mass_missing):
+        raise ApiError(403, "forbidden", "members may only check the whole library")
     try:
         async with engine.begin() as conn:
             row = await start_scan(conn, body.folder_id, body.allow_mass_missing, user.id)
             await audit(conn, user.id, "scan.start", "scan", row["id"])
             scan = scan_dict(row)
-            await publish(conn, "scan.changed", scan, to_admin=True)
+            await publish(conn, "scan.changed", scan)
     except NoSuchFolder:
         raise ApiError(404, "not_found", "no such folder") from None
-    except (ScanConflict, IntegrityError):  # IntegrityError: two starts at once
-        raise ApiError(409, "already_running", "a scan is already running") from None
+    except ScanConflict as exc:
+        raise _already_running(exc.scan_id) from None
+    except IntegrityError:  # two starts at once
+        async with engine.connect() as conn:
+            scan_id = await running_scan_id(conn)
+        raise _already_running(scan_id) from None
     return scan
+
+
+def _already_running(scan_id: int | None) -> ApiError:
+    return ApiError(
+        409, "already_running", "a scan is already running", details={"scan_id": scan_id}
+    )
 
 
 @router.get("/scans/{id}/issues", operation_id="listScanIssues", **role("admin"))

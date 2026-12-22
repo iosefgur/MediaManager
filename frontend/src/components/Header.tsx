@@ -7,6 +7,8 @@ import { showMenuAt, type MenuItem } from '../state/contextMenu';
 import { useGroupCounts } from '../state/faceGroups';
 import { goBack, goForward, useNav } from '../state/nav';
 import { folderTrail, useNames } from '../state/names';
+import { startCheck } from '../state/scanReport';
+import { useLive } from '../state/events';
 import { useSession } from '../state/session';
 import { useUi } from '../state/ui';
 import { useUndo } from '../state/undo';
@@ -24,6 +26,7 @@ function Breadcrumb() {
   const setId = useBrowse((s) => s.filter.set_id);
   const folderId = useBrowse((s) => s.filter.folder_id);
   const groupId = useBrowse((s) => s.filter.face_cluster_id);
+  const foundByScans = useBrowse((s) => s.filter.found_by_scans !== undefined);
   const groupCount = useGroupCounts((s) => (groupId === undefined ? undefined : s.counts[groupId]));
   const unsetFilter = useBrowse((s) => s.unsetFilter);
   const setSearch = useBrowse((s) => s.setSearch);
@@ -42,7 +45,10 @@ function Breadcrumb() {
     text = t('similarTitle');
     leave = { label: t('similarLeave'), run: () => setMode('browse') };
   } else if (mode === 'duplicates') text = t('duplicatesTitle');
-  else if (groupId !== undefined) {
+  else if (foundByScans) {
+    text = t('scanFoundTitle');
+    leave = { label: t('scanLeave'), run: () => unsetFilter('found_by_scans') };
+  } else if (groupId !== undefined) {
     text = groupCount === undefined ? t('groupChipPlain') : t('groupChip', { count: groupCount });
     leave = { label: t('groupLeave'), run: () => unsetFilter('face_cluster_id') };
   } else if (setId !== undefined) {
@@ -120,6 +126,7 @@ export function Header() {
   function accountMenu(): MenuItem[] {
     return [
       ...(user?.role === 'admin' ? [{ id: 'acct-settings', label: t('settingsEditors'), onSelect: () => useUi.getState().openSettings('editors') }] : []),
+      { id: 'acct-scan', label: t('scanCheck'), disabled: useLive.getState().scan?.status === 'running', onSelect: () => void startCheck() },
       { id: 'acct-pending', label: t('settingsPending'), onSelect: () => useUi.getState().openSettings('pending') },
       { id: 'acct-sep1', separator: true },
       ...(user?.role === 'admin' ? [{ id: 'acct-admin', label: t('admin'), onSelect: () => setDialog('admin' as const) }] : []),

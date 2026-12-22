@@ -1257,11 +1257,37 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Library scans, newest first. */
+        /**
+         * Library scans, newest first.
+         * @description To list the photos of one scan, use the filter `found_by_scans` with `after` = its ID − 1 and `through` = its ID; the count is its `photos_added` + `photos_changed`.
+         */
         get: operations["listScans"];
         put?: never;
-        /** Start a scan now. 409 `already_running` if one is running. */
+        /**
+         * Start a scan now ("Check for new photos"). 409 `already_running` if one is running or queued.
+         * @description A scan only reads the library and the local root; it changes no photo file, so members may start one. Members get the whole library only: a member who sends a `folder_id` that is not null, or `allow_mass_missing: true`, gets 403 `forbidden`. The admin may use both. 409 `already_running` if a scan is running, or a whole-library scan is queued (for example by the weekly schedule) and has not started yet; `details.scan_id` is the running scan, or null if it is only queued. The app then says that a check is already under way and shows its progress from `scan.changed` or `getScanReport.running`; its result is reported like any other.
+         */
         post: operations["startScan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/scans/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * New and changed photos found by scans after a given one, for the notice "12 new photos, 3 changed".
+         * @description Covers the finished scans (any status but `running`: a failed or cancelled scan may still have added photos) with `after_scan_id` < ID ≤ `through_scan_id`, whole-library and folder scans alike. Counts follow the rules of `queryAssets` with the default filter: hidden originals and photos whose files are all gone are not counted, and each photo counts once (as added if it is both). They equal the photos that `queryAssets` lists for `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}`, which is what "Show" opens. The client remembers, per server and user, the highest `through_scan_id` it has reported, and passes it as `after` at its next start and after each `scan.changed` whose status is not `running`. Without a remembered value (first start), it calls without `after`, stores `through_scan_id` and shows no notice, so a first start does not announce the whole library. Scans from before this report existed record no photos and count 0.
+         */
+        get: operations["getScanReport"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1299,7 +1325,7 @@ export interface paths {
         };
         /**
          * How much background work is left, per job type.
-         * @description `failed` counts only failed jobs that have no newer job with the same `job_type` and `dedupe_key` (a job queued again replaces its old failure).
+         * @description `failed` leaves out failed jobs that were made up for since: a newer job with the same `job_type` and `dedupe_key` exists (a job queued again replaces its old failure), or, for `make_previews`, `extract_metadata` and `embed_image`, the photo got that result (previews, metadata, an embedding) after the job failed. A failure later than the last result counts.
          */
         get: operations["getJobSummary"];
         put?: never;
@@ -1711,6 +1737,22 @@ export interface components {
              * @default false
              */
             missing?: boolean;
+            /** @description Photos that a scan with `after` < ID ≤ `through` added (new content at a new path) or changed (new content at a known path; the new photo took the place of the earlier one and kept its tags, people, dates and places). A new copy of a photo already in the library, a move and a missing file are not included. A photo both added and changed in the range counts as added. Every other condition applies as usual (hidden originals, `missing`), so the count equals `getScanReport`. Take both numbers from `getScanReport`, or for one scan of `listScans` use its ID − 1 and its ID. `after` ≥ `through` is 422 `validation_failed`. Unknown scan IDs are not an error. A saved view may store it. */
+            found_by_scans?: {
+                /**
+                 * Format: int64
+                 * @description Exclusive.
+                 * @default 0
+                 */
+                after?: number;
+                /** @description Inclusive. */
+                through: components["schemas"]["Id"];
+                /**
+                 * @description Only this kind. Default: both.
+                 * @enum {string}
+                 */
+                kind?: "added" | "changed";
+            };
         };
         /** @description Photos by ID, or every photo that matches a filter (at least one condition; `face_cluster_id` counts as one). The filter is evaluated again for each request. If its face group was replaced since the `dry_run` or since the photos were listed, the request fails with 404 `not_found` and changes nothing; it never falls back to another group. */
         AssetSelection: {
@@ -2209,6 +2251,7 @@ export interface components {
             updated_at?: string;
             revision: components["schemas"]["Revision"];
         };
+        /** @description `files_*` count files in both roots, including new copies of photos already in the library and hidden originals. The photos users can see are counted in `ScanListItem` and `ScanReport`. */
         Scan: {
             id: components["schemas"]["Id"];
             /** @enum {string} */
@@ -2227,6 +2270,37 @@ export interface components {
             started_at: string;
             /** Format: date-time */
             finished_at: string | null;
+        };
+        ScanListItem: components["schemas"]["Scan"] & {
+            /** @description Visible photos this scan added, counted now by the rules of `getScanReport`. Null while it runs and for scans from before photos were recorded. */
+            photos_added: number | null;
+            /** @description Visible photos this scan changed; null as above. */
+            photos_changed: number | null;
+        };
+        ScanReport: {
+            /**
+             * Format: int64
+             * @description The `after` that was used: as sent, or without `after` the newest finished scan ID − 1 (0 if none).
+             */
+            after_scan_id: number;
+            /**
+             * Format: int64
+             * @description The newest finished scan, whether or not it is above `after`; null if no scan has finished. Remember the larger of this and the value remembered before.
+             */
+            through_scan_id: number | null;
+            photos_added: number;
+            photos_changed: number;
+            /** @description Of the counted photos, those with a queued or running `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for "still processing 5 of the new photos". AI jobs wait while the worker is offline (`Status.worker_online`); captions are not counted. Failed jobs do not count. */
+            photos_processing: number;
+            /**
+             * Format: date-time
+             * @description When the newest completed whole-library scan finished, for "Last checked 3 days ago".
+             */
+            last_full_scan_at: string | null;
+            /** @description The scan in progress, if any. */
+            running: components["schemas"]["Scan"] | null;
+            /** @description A whole-library scan is queued and has not started yet. */
+            queued: boolean;
         };
         /** @enum {string} */
         JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_groups" | "suggest_places" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
@@ -4939,7 +5013,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items: components["schemas"]["Scan"][];
+                        items: components["schemas"]["ScanListItem"][];
                         next_cursor: string | null;
                     };
                 };
@@ -4961,11 +5035,11 @@ export interface operations {
                 "application/json": {
                     /**
                      * Format: int64
-                     * @description Default: the whole library.
+                     * @description Default: the whole library. Admin only.
                      */
                     folder_id?: number | null;
                     /**
-                     * @description Accept that many files are gone. Without it, such a scan fails and marks nothing missing.
+                     * @description Accept that many files are gone. Without it, such a scan fails and marks nothing missing. Admin only.
                      * @default false
                      */
                     allow_mass_missing?: boolean;
@@ -4986,6 +5060,31 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["Invalid"];
+        };
+    };
+    getScanReport: {
+        parameters: {
+            query?: {
+                /** @description The highest scan ID already reported. Leave out to get the newest finished scan alone. A number above every scan is not an error: nothing is covered. */
+                after?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The report. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScanReport"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
             422: components["responses"]["Invalid"];
         };
     };
@@ -5064,7 +5163,7 @@ export interface operations {
     listJobs: {
         parameters: {
             query?: {
-                /** @description `status=failed` leaves out failed jobs that have a newer job with the same `job_type` and `dedupe_key`. */
+                /** @description `status=failed` leaves out the same failed jobs as `failed` in `getJobSummary`: those with a newer job with the same `job_type` and `dedupe_key`, and those of `make_previews`, `extract_metadata` and `embed_image` whose photo got that result after the job failed. */
                 status?: components["schemas"]["JobStatus"];
                 job_type?: components["schemas"]["JobType"];
                 cursor?: components["parameters"]["Cursor"];

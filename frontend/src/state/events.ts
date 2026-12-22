@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import { api, call, getToken } from '../api/client';
 import type { ApiEvent, Job, Scan, Status } from '../api/types';
 import { getOrigin, isTauri } from '../api/transport';
+import { onScanEnded } from './scanReport';
 
 export type Connection = 'idle' | 'connecting' | 'live' | 'waiting';
 
@@ -95,6 +96,7 @@ export function handleEvent(event: ApiEvent): void {
       break;
     case 'scan.changed':
       useLive.setState({ scan: data as Scan });
+      if ((data as Scan).status !== 'running') onScanEnded(data as Scan);
       break;
     case 'job.changed':
       useLive.setState({ moveJob: data as Job });

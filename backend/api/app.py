@@ -10,7 +10,6 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
 
 from backend.api import accounts, assets, changes, files, people, search, sets, system, tags, workers
 from backend.api.errors import install_error_handlers
@@ -18,14 +17,16 @@ from backend.api.limits import BodyLimit
 from backend.core.config import Settings
 from backend.core.db import listen, make_engine
 from backend.core.events import Hub, publish
-from backend.core.jobs import enqueue
 from backend.core.runner import JobRunner
+from backend.core.scans import queue_scheduled_scan
 from backend.core.status import StatusProvider
 from backend.core.wake import Wake
 
 log = logging.getLogger(__name__)
 PREFIX = "/api/v1"
 _STATUS_EVERY = 30.0
+_SCAN_FIRST_CHECK = 120.0
+_SCAN_CHECK_EVERY = 3600.0
 
 
 async def _status_monitor(app: FastAPI, stop: asyncio.Event) -> None:
@@ -45,24 +46,17 @@ async def _status_monitor(app: FastAPI, stop: asyncio.Event) -> None:
 
 
 async def _scan_schedule(app: FastAPI, stop: asyncio.Event) -> None:
-    interval = app.state.settings.scan_interval_minutes * 60
+    """Checks 2 minutes after start, then hourly; queues the weekly scan when it is due."""
+    delay = _SCAN_FIRST_CHECK
     while not stop.is_set():
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(stop.wait(), interval)
+            await asyncio.wait_for(stop.wait(), delay)
         if stop.is_set():
             return
+        delay = _SCAN_CHECK_EVERY
         try:
             async with app.state.engine.begin() as conn:
-                busy = (
-                    await conn.execute(
-                        text(
-                            "SELECT 1 FROM jobs WHERE job_type = 'scan_library'"
-                            " AND status IN ('queued', 'running')"
-                        )
-                    )
-                ).first()
-                if not busy:
-                    await enqueue(conn, "scan_library", "library")  # no scan_run_id: the job makes one
+                await queue_scheduled_scan(conn, app.state.settings.scan_interval_days)
         except Exception as exc:
             log.warning("scheduled scan not queued (%s)", type(exc).__name__)
 

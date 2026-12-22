@@ -7,12 +7,15 @@ import { SignIn } from './components/SignIn';
 import { Sidebar } from './components/Sidebar';
 import { ContextMenu } from './components/ContextMenu';
 import { EditBanner } from './components/EditBanner';
+import { ScanNotice } from './components/ScanNotice';
 import { Settings } from './components/Settings';
 import { ShortcutsDialog } from './components/ShortcutsDialog';
 import { ThemesDialog } from './components/ThemesDialog';
 import { Toasts } from './components/Toasts';
 import { startEvents, stopEvents } from './state/events';
 import { startNavHistory } from './state/nav';
+import { scanSeenKey } from './platform/scanSeen';
+import { startScanReports, stopScanReports } from './state/scanReport';
 import { useEditors } from './state/editors';
 import { useSession } from './state/session';
 import { useNarrow, useUi } from './state/ui';
@@ -104,6 +107,8 @@ export function FullscreenExit() {
 
 export function App() {
   const phase = useSession((s) => s.phase);
+  const userId = useSession((s) => s.user?.id);
+  const server = useSession((s) => s.server);
   const restore = useSession((s) => s.restore);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const closeSidebar = useUi((s) => s.setSidebar);
@@ -125,6 +130,12 @@ export function App() {
     };
   }, [phase]);
 
+  useEffect(() => {
+    if (phase !== 'signed_in' || userId === undefined) return;
+    startScanReports(scanSeenKey(server, userId));
+    return stopScanReports;
+  }, [phase, userId, server]);
+
   if (phase === 'starting') return <p className="starting" role="status">{t('loading')}</p>;
   if (phase === 'signed_out') return <><SignIn /><Toasts /></>;
 
@@ -134,6 +145,8 @@ export function App() {
         {t('skipToContent')}
       </a>
       <Header />
+      <div className="content">
+      <ScanNotice />
       <div className={`body${sidebarOpen && !narrow ? ' with-sidebar' : ''}`}>
         {sidebarOpen && !narrow && <Sidebar />}
         {sidebarOpen && narrow && (
@@ -146,6 +159,7 @@ export function App() {
         <main id="main" tabIndex={-1}>
           <Library />
         </main>
+      </div>
       </div>
       <EditBanner />
       <Settings />

@@ -43,9 +43,11 @@ export function StatusBar() {
           {t('libraryReadOnly')}
         </span>
       )}
-      {isAdmin && scan?.status === 'running' && (
-        <span className="pill busy" aria-live="off">
-          {t('scanRunning', { seen: formatNumber(scan.files_seen), added: formatNumber(scan.files_added) })}
+      {scan?.status === 'running' && (
+        <span className="pill busy" aria-live="off" data-testid="scan-progress">
+          {isAdmin
+            ? t('scanRunning', { seen: formatNumber(scan.files_seen), added: formatNumber(scan.files_added) })
+            : t('scanProgress', { seen: formatNumber(scan.files_seen) })}
         </span>
       )}
       {jobs.failed > 0 && <span className="pill warn">{t('jobsFailed', { count: jobs.failed })}</span>}

@@ -586,10 +586,29 @@ class Scanner:
             await conn.execute(
                 text("SELECT carry_forward_user_data(:o, :n)"), {"o": replaces_id, "n": new_id}
             )
+        await self._record_photo(conn, new_id, "added" if replaces_id is None else "changed")
         await self._enqueue(conn, "extract_metadata", new_id)
         await self._enqueue(conn, "make_previews", new_id)
         self.c.new_assets += 1
         return new_id
+
+    async def _record_photo(self, conn: AsyncConnection, asset_id: int, kind: str) -> None:
+        """Note the photo this scan created (docs/architecture.md, "Scans: schedule and report").
+
+        Same transaction as the asset, so a crash records both or neither; a resumed scan finds the
+        file known and creates nothing again. Only a scan that is still running and records photos
+        (not one that started before migration 0015) may write; otherwise nothing is recorded and
+        the file is still imported.
+        """
+        await conn.execute(
+            text(
+                """INSERT INTO scan_assets (scan_run_id, asset_id, kind)
+                   SELECT r.id, :a, :k FROM scan_runs r
+                   WHERE r.id = :r AND r.status = 'running' AND r.photos_recorded
+                   ON CONFLICT DO NOTHING"""
+            ),
+            {"r": self.run_id, "a": asset_id, "k": kind},
+        )
 
     async def _enqueue(self, conn: AsyncConnection, job_type: str, asset_id: int) -> None:
         await conn.execute(

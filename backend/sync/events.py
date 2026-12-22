@@ -38,7 +38,9 @@ async def notify_scan(conn: AsyncConnection, run_id: int) -> None:
         .first()
     )
     if row is not None:
-        await notify(conn, "scan.changed", dict(row), admin_only=True)
+        # To everyone: members may start a scan and are told what it found. Counts and the folder ID
+        # only, no paths.
+        await notify(conn, "scan.changed", dict(row))
 
 
 async def notify_assets(conn: AsyncConnection, asset_ids: list[int], aspects: list[str]) -> None:

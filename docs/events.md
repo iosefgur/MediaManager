@@ -39,10 +39,12 @@ Envelope: `Event` (`type`, `at`, `data`).
 | `face_cluster_suggestions.changed` | `FaceClusterSuggestionsChangedEvent` | `suggest_groups`, or a `reject` of a group, changed the suggested name of at least one group; the groups stay the same | Everyone |
 | `question.changed` | `Question` | A question was asked, answered or dismissed | Everyone |
 | `job.changed` | `Job` | A `move_files` or `undo_file_batch` job progressed (at most once a second) or ended | The user who started it, and the admin |
-| `scan.changed` | `Scan` | A scan progressed (at most once a second) or ended | Admin |
+| `scan.changed` | `Scan` | A scan was started, progressed (at most once a second) or ended | Everyone (members may start a scan and are told what it found) |
 | `status.changed` | `Status` | The worker came online or went offline, the library became available, unavailable or writable, Gemini was switched, or the number of open questions changed | Everyone |
 
 AI results: `detect_faces` sends `asset.changed` with `faces` for its photo; `suggest_people` sends `person.changed` for each person whose suggestions changed, and `asset.changed` with `faces` only when it ran for one photo; `embed_image` and `embed_text` send nothing.
+
+A `scan.changed` whose status is not `running` is the client's cue to call `getScanReport` with the highest scan ID it has reported, and to show "12 new photos, 3 changed - Show" if anything was found (docs/architecture.md, "New and changed photos from a scan"). The `resync` with reason `scan` that follows still asks every client to fetch again what is on screen. A client that was offline calls `getScanReport` at its next start; nothing is replayed.
 
 Ratings and favourites are personal, so they send no event. A second device sees them at its next fetch.
 

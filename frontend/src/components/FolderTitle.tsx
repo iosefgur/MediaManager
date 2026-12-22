@@ -107,6 +107,7 @@ export function FolderTitle({ count = null }: { count?: CountInfo | null }) {
     }
   }
   else if (setId !== undefined) title = setNames[setId] ?? t('titleSetFallback');
+  else if (filter.found_by_scans !== undefined) title = t('scanFoundTitle');
   else if (filter.face_cluster_id !== undefined) title = t('titleGroup');
   else if (filter.person_ids && filter.person_ids.length > 0 && folderId === undefined) {
     const names = filter.person_ids.map(personName);

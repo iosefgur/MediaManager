@@ -10,11 +10,51 @@ from backend.core.serialize import SCAN_COLUMNS
 
 
 class ScanConflict(Exception):
-    """A whole-library scan job is already queued or running."""
+    """A whole-library scan job is already queued or running. `scan_id` is the running scan, or
+    None if the job is only queued (for example by the weekly schedule)."""
+
+    def __init__(self, scan_id: int | None = None) -> None:
+        super().__init__(scan_id)
+        self.scan_id = scan_id
 
 
 class NoSuchFolder(Exception):
     pass
+
+
+async def running_scan_id(conn: AsyncConnection) -> int | None:
+    """The scan in progress, or None (a scan may be queued but not started)."""
+    return (
+        await conn.execute(text("SELECT id FROM scan_runs WHERE status = 'running' ORDER BY id LIMIT 1"))
+    ).scalar()
+
+
+async def queue_scheduled_scan(conn: AsyncConnection, interval_days: int) -> bool:
+    """Queue the weekly whole-library scan if it is due (docs/architecture.md, "Scans: schedule
+    and report"). The week counts from the last completed whole-library scan. Never enqueues onto a
+    live scan job (that would make it run again). A whole-library scan that started in the last 24
+    hours, whatever its outcome, delays the next try, so a failing scan is tried once a day.
+    Returns True if a job was queued."""
+    await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('scan_schedule'))"))
+    blocked = (
+        await conn.execute(
+            text(
+                "SELECT"
+                " EXISTS (SELECT 1 FROM scan_runs WHERE folder_id IS NULL AND status = 'completed'"
+                "   AND finished_at > now() - make_interval(days => :d))"
+                " OR EXISTS (SELECT 1 FROM scan_runs WHERE status = 'running')"
+                " OR EXISTS (SELECT 1 FROM jobs WHERE job_type = 'scan_library'"
+                "   AND status IN ('queued', 'running'))"
+                " OR EXISTS (SELECT 1 FROM scan_runs WHERE folder_id IS NULL"
+                "   AND started_at > now() - interval '24 hours')"
+            ),
+            {"d": interval_days},
+        )
+    ).scalar_one()
+    if blocked:
+        return False
+    await enqueue(conn, "scan_library", "library")  # no scan_run_id: the job makes the row
+    return True
 
 
 async def start_scan(
@@ -36,7 +76,7 @@ async def start_scan(
         )
     ).first()
     if live:
-        raise ScanConflict
+        raise ScanConflict(await running_scan_id(conn))
     stuck = (
         await conn.execute(
             text(f"SELECT {SCAN_COLUMNS} FROM scan_runs WHERE status = 'running' ORDER BY id LIMIT 1")

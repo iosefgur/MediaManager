@@ -203,7 +203,7 @@ function Set-AppEnvironment([hashtable]$S) {
     $env:MM_PORT               = "$($S.ApiPort)"
     $env:MM_WATCH_ENABLED      = 'false'           # a network share; the scheduled scan decides
     $env:MM_SCAN_SCHEDULE_ENABLED = 'true'
-    $env:MM_SCAN_INTERVAL_MINUTES = '360'
+    $env:MM_SCAN_INTERVAL_DAYS = '7'
     $env:MM_ENQUEUE_AI_JOBS    = 'true'            # after previews: faces and search jobs for the AI worker
     $env:PYTHONIOENCODING      = 'utf-8'
     New-Item -ItemType Directory -Force $S.OutputRoot, $S.AppDataDir, (Join-Path $S.AppDataDir 'logs') | Out-Null

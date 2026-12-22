@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -18,6 +18,22 @@ from backend.api.errors import ApiError
 from backend.api.guard import CurrentUser
 
 SortName = Literal["taken_desc", "taken_asc", "added_desc", "name_asc", "set_order"]
+
+
+class FoundByScans(BaseModel):
+    """Photos that scans with `after` < ID <= `through` added or changed (migration 0015)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    after: Annotated[int, Field(ge=0, le=2**62)] = 0
+    through: Id
+    kind: Literal["added", "changed"] | None = None
+
+    @model_validator(mode="after")
+    def _range(self):
+        if self.after >= self.through:
+            raise ValueError("after must be below through")
+        return self
 
 
 class AssetFilter(BaseModel):
@@ -45,6 +61,7 @@ class AssetFilter(BaseModel):
     versions: Literal["latest", "all"] = "latest"
     unreadable: bool | None = None  # only true is a condition
     missing: bool = False
+    found_by_scans: FoundByScans | None = None
 
     @field_validator("bbox")
     @classmethod
@@ -277,7 +294,26 @@ async def build_where(
     if f.camera_model is not None:
         where.append("lower(a.camera_model) = lower(CAST(:camera_model AS text))")
         p["camera_model"] = f.camera_model
+    if f.found_by_scans is not None:
+        where.append(scan_range_condition(f.found_by_scans.kind))
+        p.update(scan_after=f.found_by_scans.after, scan_through=f.found_by_scans.through)
     return where, p
+
+
+def _scan_rows(alias: str, kind: str | None) -> str:
+    k = f" AND {alias}.kind = '{kind}'" if kind else ""
+    return (
+        f"EXISTS (SELECT 1 FROM scan_assets {alias} WHERE {alias}.asset_id = a.id"
+        f" AND {alias}.scan_run_id > :scan_after AND {alias}.scan_run_id <= :scan_through{k})"
+    )
+
+
+def scan_range_condition(kind: str | None) -> str:
+    """Photos found in the scan range (:scan_after, :scan_through]. A photo both added and changed
+    in the range counts once, as added. `kind` is a constant from the schema's Literal."""
+    if kind == "changed":
+        return f"{_scan_rows('sa', 'changed')} AND NOT {_scan_rows('sb', 'added')}"
+    return _scan_rows("sa", kind)
 
 
 def keyset(

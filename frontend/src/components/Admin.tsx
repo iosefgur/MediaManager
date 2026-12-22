@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react';
 
 import { api, call } from '../api/client';
 import { errorMessage } from '../api/errors';
-import type { Scan } from '../api/types';
+import type { ScanListItem } from '../api/types';
 import { useRemote } from '../data/useRemote';
 import { t } from '../i18n/strings';
 import { formatNumber } from '../lib/format';
 import { useLive } from '../state/events';
+import { noticeText } from './ScanNotice';
+import { showScanPhotos } from '../state/scanReport';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
 
@@ -72,12 +74,14 @@ export function Admin({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const rows: Scan[] = (scans.data ?? []).map((s) => (live && live.id === s.id ? live : s));
+  type Row = Omit<ScanListItem, 'photos_added' | 'photos_changed'> & { photos_added?: number | null; photos_changed?: number | null };
+  // A live update carries no photo counts; keep the listed ones until the list is loaded again.
+  const rows: Row[] = (scans.data ?? []).map((s) => (live && live.id === s.id && live.status === 'running' ? { ...s, ...live } : s));
   if (live && !rows.some((s) => s.id === live.id)) rows.unshift(live);
 
   return (
     <Dialog title={t('adminTitle')} onClose={onClose} wide>
-      <div className="stack">
+      <div className="stack" data-testid="admin-dialog">
         <div className="row">
           <button type="button" className="primary" onClick={() => void start()}>
             {t('scanStart')}
@@ -102,6 +106,22 @@ export function Admin({ onClose }: { onClose: () => void }) {
                   failed: formatNumber(s.files_failed),
                 })}
               </div>
+              {s.photos_added !== undefined && s.photos_added !== null && s.photos_changed !== undefined && s.photos_changed !== null && s.photos_added + s.photos_changed > 0 && (
+                <div className="meta" data-testid={`scan-photos-${s.id}`}>
+                  {noticeText(s.photos_added, s.photos_changed)}{' '}
+                  <button
+                    type="button"
+                    className="link"
+                    data-testid={`admin-scan-show-${s.id}`}
+                    onClick={() => {
+                      showScanPhotos(s.id - 1, s.id);
+                      onClose();
+                    }}
+                  >
+                    {t('scanShow')}
+                  </button>
+                </div>
+              )}
               {s.error && <div className="warn">{t('scanError', { error: s.error })}</div>}
               {s.files_failed > 0 && (
                 <button type="button" className="link" onClick={() => setIssuesFor(issuesFor === s.id ? null : s.id)} aria-expanded={issuesFor === s.id}>
