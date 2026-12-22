@@ -146,7 +146,7 @@ export function SetsPanel() {
 
   async function play(set: SetInfo) {
     try {
-      const items = await fetchAll({ set_id: set.id, versions: 'latest' }, 'set_order');
+      const items = await fetchAll({ set_id: set.id, versions: 'latest', media_kind: 'image' }, 'set_order');
       setPlaying(items);
     } catch (e) {
       toastError(errorMessage(e));

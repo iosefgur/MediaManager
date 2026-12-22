@@ -102,9 +102,11 @@ async def list_scans(
     for r in page:
         item = scan_dict(r)
         known = r["status"] != "running" and r["id"] in counted
-        added, changed = found.get(r["id"], (0, 0))
+        added, changed, v_added, v_changed = found.get(r["id"], (0, 0, 0, 0))
         item["photos_added"] = added if known else None
         item["photos_changed"] = changed if known else None
+        item["videos_added"] = v_added if known else None
+        item["videos_changed"] = v_changed if known else None
         items.append(item)
     return {
         "items": items,
@@ -112,8 +114,9 @@ async def list_scans(
     }
 
 
-async def _scan_photo_counts(conn, user, scan_ids: list[int]) -> dict[int, tuple[int, int]]:
-    """Visible photos (default filter) each scan added and changed, counted now."""
+async def _scan_photo_counts(conn, user, scan_ids: list[int]) -> dict[int, tuple[int, int, int, int]]:
+    """Visible photos and videos (default filter) each scan added and changed, counted now, with the
+    videos among them: (added, changed, videos added, videos changed)."""
     if not scan_ids:
         return {}
     where, p = await build_where(conn, AssetFilter(), user)
@@ -121,14 +124,16 @@ async def _scan_photo_counts(conn, user, scan_ids: list[int]) -> dict[int, tuple
         text(
             "SELECT sa.scan_run_id AS id,"
             " count(*) FILTER (WHERE sa.kind = 'added') AS added,"
-            " count(*) FILTER (WHERE sa.kind = 'changed') AS changed"
+            " count(*) FILTER (WHERE sa.kind = 'changed') AS changed,"
+            " count(*) FILTER (WHERE sa.kind = 'added' AND a.asset_type = 'video') AS v_added,"
+            " count(*) FILTER (WHERE sa.kind = 'changed' AND a.asset_type = 'video') AS v_changed"
             " FROM scan_assets sa JOIN assets a ON a.id = sa.asset_id"
             " LEFT JOIN user_asset_state us ON us.asset_id = a.id AND us.user_id = :uid"
             f" WHERE sa.scan_run_id = ANY(:scan_ids) AND {' AND '.join(where)} GROUP BY sa.scan_run_id"
         ),
         {**p, "scan_ids": scan_ids},
     )
-    return {r.id: (r.added, r.changed) for r in rows}
+    return {r.id: (r.added, r.changed, r.v_added, r.v_changed) for r in rows}
 
 
 _PROCESSING_JOBS = (
@@ -146,7 +151,7 @@ async def get_scan_report(
         ).scalar()
         if after is None:
             after = max(through - 1, 0) if through is not None else 0
-        added = changed = processing = 0
+        added = changed = processing = v_added = v_changed = 0
         by_source: list[dict] = []
         if through is not None and after < through:
             where, p = await build_where(
@@ -161,8 +166,11 @@ async def get_scan_report(
                     text(
                         f"SELECT src, count(*) FILTER (WHERE k = 'added') AS added,"
                         f" count(*) FILTER (WHERE k = 'changed') AS changed,"
+                        f" count(*) FILTER (WHERE k = 'added' AND vid) AS v_added,"
+                        f" count(*) FILTER (WHERE k = 'changed' AND vid) AS v_changed,"
                         f" count(*) FILTER (WHERE busy) AS busy FROM ("
                         f"SELECT CASE WHEN {added_rows} THEN 'added' ELSE 'changed' END AS k,"
+                        " (a.asset_type = 'video') AS vid,"
                         " (SELECT r.source_id FROM scan_assets sr JOIN scan_runs r ON r.id = sr.scan_run_id"
                         "  WHERE sr.asset_id = a.id AND sr.scan_run_id > :scan_after"
                         "  AND sr.scan_run_id <= :scan_through"
@@ -178,9 +186,16 @@ async def get_scan_report(
             ).all()
             for r in row:
                 added, changed, processing = added + r.added, changed + r.changed, processing + r.busy
+                v_added, v_changed = v_added + r.v_added, v_changed + r.v_changed
                 if r.added or r.changed:
                     by_source.append(
-                        {"source_id": r.src, "photos_added": r.added, "photos_changed": r.changed}
+                        {
+                            "source_id": r.src,
+                            "photos_added": r.added,
+                            "photos_changed": r.changed,
+                            "videos_added": r.v_added,
+                            "videos_changed": r.v_changed,
+                        }
                     )
         last_full = (
             await conn.execute(
@@ -212,6 +227,8 @@ async def get_scan_report(
         "through_scan_id": through,
         "photos_added": added,
         "photos_changed": changed,
+        "videos_added": v_added,
+        "videos_changed": v_changed,
         "by_source": by_source,
         "photos_processing": processing,
         "last_full_scan_at": iso(last_full),

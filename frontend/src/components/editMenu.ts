@@ -8,8 +8,10 @@ import { canChangeFiles } from '../lib/permissions';
 import { useSession } from '../state/session';
 
 /** "Edit in..." with one entry per editor, or just the way to set them up when there are none. */
-export function editMenuItem(assetId: number | null): MenuItem | null {
+export function editMenuItem(assetId: number | null, isVideo = false): MenuItem | null {
   if (!canChangeFiles(useSession.getState().user)) return null;
+  // Videos cannot be edited: the entry stays so the reason is visible.
+  if (isVideo) return { id: 'edit', label: t('editInDots'), hint: t('videoNotForEditing'), disabled: true, onSelect: () => undefined };
   const list = useEditors.getState().list;
   const preferred = defaultEditor(list);
   const setup: MenuItem = { id: 'edit-setup', label: t('editSetup'), onSelect: () => useUi.getState().openSettings('editors') };

@@ -10,6 +10,7 @@ import { buildRows, columnsFor, dayOf, moveVertical, rowIndexOf, type Row } from
 import { anchoredTop, buildJustifiedRows } from '../lib/justified';
 import { captureAnchor, restoreAnchor, type Anchor } from '../lib/keepPosition';
 import { wheelThumb } from '../lib/thumbSize';
+import { isVideo, videoWord } from '../lib/video';
 import { setEdges } from '../state/listNav';
 import { useSelection } from '../state/selection';
 import { setTopDay } from '../state/topDay';
@@ -89,7 +90,7 @@ const Cell = memo(function Cell(props: {
       data-asset-id={asset.id}
       role="option"
       aria-selected={selected}
-      aria-label={`${t('gridLabel')} ${label}${asset.is_favourite ? `, ${t('favourite')}` : ''}${asset.rating ? `, ${t('rateStars', { count: asset.rating })}` : ''}`}
+      aria-label={`${t('gridLabel')} ${label}${isVideo(asset) ? `, ${videoWord(asset)}` : ''}${asset.is_favourite ? `, ${t('favourite')}` : ''}${asset.rating ? `, ${t('rateStars', { count: asset.rating })}` : ''}`}
       className={`cell${props.square ? ' square' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
       style={{ width, height }}
       data-index={props.index}

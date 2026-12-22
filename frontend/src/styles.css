@@ -670,3 +670,21 @@ html.busy-progress, html.busy-progress * { cursor: progress !important; }
 .group-heading { margin: 6px 4px 2px; font-size: 0.85em; font-weight: 700; color: var(--muted, inherit); }
 .scan-sources { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .scan-sources li { display: flex; align-items: center; gap: 12px; }
+
+/* Videos: a play mark and the length on the poster frame (tiles and filmstrip). */
+.video-mark { position: absolute; inset: 0; pointer-events: none; display: grid; place-items: center; }
+.video-play { inline-size: 2.2em; block-size: 2.2em; border-radius: 50%; display: grid; place-items: center; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 0.85em; padding-inline-start: 0.15em; }
+.video-length { position: absolute; inset-block-end: 4px; inset-inline-end: 4px; padding: 1px 5px; border-radius: 3px; background: rgba(0, 0, 0, 0.65); color: #fff; font-size: 0.75em; font-variant-numeric: tabular-nums; }
+.film-item .video-play { font-size: 0.6em; }
+.film-item .video-length { display: none; }
+.viewer-play { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; z-index: 3; }
+.viewer-play .stack { display: grid; gap: 10px; justify-items: center; pointer-events: auto; }
+.viewer-play .play-btn { font-size: 1.4em; padding: 0.6em 1.4em; border-radius: 2em; background: var(--accent); color: var(--accent-text); border: 0; cursor: pointer; }
+.viewer-play .video-note { background: rgba(0, 0, 0, 0.88); color: #fff; padding: 4px 10px; border-radius: 4px; max-inline-size: 36em; text-align: center; }
+.chips .chip.video-kind { font-weight: 600; }
+.kind-group { display: inline-flex; gap: 0; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+.kind-group button { border: 0; border-radius: 0; }
+.kind-group button[aria-pressed='true'] { background: var(--accent); color: var(--accent-text); }
+
+.kind-group button { white-space: nowrap; min-inline-size: 4.5em; }
+.viewer-play { inset: 0; }

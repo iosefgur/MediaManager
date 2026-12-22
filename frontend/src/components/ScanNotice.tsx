@@ -10,9 +10,16 @@ const REFRESH_MS = 10_000;
 const DEBOUNCE_MS = 5_000;
 
 /** What the notice says: "12 new photos, 3 changed". */
-export function noticeText(added: number, changed: number): string {
+export function noticeText(added: number, changed: number, videosAdded = 0): string {
   const parts: string[] = [];
-  if (added > 0) parts.push(added === 1 ? t('scanNoticeAdded1') : t('scanNoticeAdded', { count: formatNumber(added) }));
+  const videos = Math.min(Math.max(videosAdded, 0), added);
+  const photos = added - videos;
+  if (videos > 0 && photos > 0) {
+    const v = videos === 1 ? t('scanNoticeVideos1') : t('scanNoticeVideos', { count: formatNumber(videos) });
+    parts.push(photos === 1 ? t('scanNoticeAddedAnd1', { videos: v }) : t('scanNoticeAddedAnd', { photos: formatNumber(photos), videos: v }));
+  } else if (videos > 0) {
+    parts.push(videos === 1 ? t('scanNoticeNewVideos1') : t('scanNoticeNewVideos', { count: formatNumber(videos) }));
+  } else if (added > 0) parts.push(added === 1 ? t('scanNoticeAdded1') : t('scanNoticeAdded', { count: formatNumber(added) }));
   if (changed > 0) parts.push(t('scanNoticeChanged', { count: formatNumber(changed) }));
   return parts.join(', ');
 }
@@ -48,7 +55,7 @@ export function ScanNotice() {
           {notice.bySource.map((b) => (
             <li key={b.source_id} data-testid="scan-source" data-source-id={b.source_id}>
               <span dir="auto">
-                <strong>{sourceName(folders, b.source_id) ?? t('sourceUnknown')}</strong>: {noticeText(b.photos_added, b.photos_changed)}
+                <strong>{sourceName(folders, b.source_id) ?? t('sourceUnknown')}</strong>: {noticeText(b.photos_added, b.photos_changed, b.videos_added)}
               </span>
               <button type="button" data-testid="scan-show-source" onClick={() => showNotice(notice, b.source_id)}>
                 {t('scanShow')}
@@ -57,7 +64,7 @@ export function ScanNotice() {
           ))}
         </ul>
       ) : (
-        <span dir="auto">{noticeText(notice.added, notice.changed)}</span>
+        <span dir="auto">{noticeText(notice.added, notice.changed, notice.videosAdded)}</span>
       )}
       {notice.processing > 0 && (
         <span className="meta" data-testid="scan-processing">

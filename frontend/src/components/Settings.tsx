@@ -4,6 +4,8 @@ import { formatBytes } from '../lib/format';
 import { t, type StringKey } from '../i18n/strings';
 import { canChangeFiles } from '../lib/permissions';
 import { checkNewEditor, suggestToolId, type LaunchStyle } from '../lib/editors';
+import { getPlayer, NO_PLAYER, playerSettable, setPlayer, type PlayerInfo } from '../platform/player';
+import { looksLikeExePath } from '../lib/editors';
 import { clearWork, editingAvailable, workInfo, type WorkInfo } from '../platform/editors';
 import { discardPending, uploadPending } from '../state/edit';
 import { refreshStatus } from '../state/events';
@@ -142,6 +144,72 @@ function EditorsTab() {
   );
 }
 
+/** The program that plays videos. Everyone may choose it: it only concerns this PC. */
+export function PlayerTab() {
+  const desktop = playerSettable();
+  const [info, setInfo] = useState<PlayerInfo>(NO_PLAYER);
+  const [path, setPath] = useState('');
+  const [problem, setProblem] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (desktop) void getPlayer().then(setInfo).catch(() => setInfo(NO_PLAYER));
+  }, [desktop]);
+
+  async function choose(next: string | null) {
+    try {
+      const got = await setPlayer(next);
+      setInfo(got);
+      setProblem(null);
+      setPath('');
+      if (next === null && !got.path) setProblem(t('playerDetectNone'));
+      else toast(t('playerSaved'));
+    } catch (e) {
+      setProblem(typeof e === 'string' ? e : t('err_unknown'));
+    }
+  }
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!looksLikeExePath(path)) {
+      setProblem(t('playerBadPath'));
+      return;
+    }
+    void choose(path.trim().replace(/^"(.*)"$/, '$1'));
+  }
+
+  if (!desktop) return <p className="note" data-testid="player-tab">{t('playerBrowserNote')}</p>;
+  return (
+    <div className="stack" data-testid="player-tab">
+      <p className="hint">{t('playerHelp')}</p>
+      <p data-testid="player-current">
+        {info.path ? (
+          <>
+            <strong>{t('playerCurrent')}:</strong> <span dir="ltr">{info.path}</span>
+            {!info.exists && <span className="error"> {t('videoPlayerMissing')}</span>}
+          </>
+        ) : (
+          t('playerNone')
+        )}
+      </p>
+      <div className="row">
+        <button type="button" data-testid="player-detect" onClick={() => void choose(null)}>
+          {t('playerDetect')}
+        </button>
+      </div>
+      <form className="stack" onSubmit={submit} data-testid="player-form">
+        <label>
+          {t('playerPath')}
+          <input data-testid="player-path" value={path} dir="ltr" placeholder="C:\Program Files\Player\player.exe" onChange={(e) => setPath(e.target.value)} />
+        </label>
+        {problem && <p className="error" role="alert">{problem}</p>}
+        <div className="row end">
+          <button type="submit" className="primary" data-testid="player-save">{t('playerSave')}</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function PendingTab() {
   const items = usePending((s) => s.items);
   const userId = useSession((s) => s.user?.id);
@@ -197,6 +265,7 @@ export function Settings() {
   const tabs: { id: SettingsTab; label: string }[] = [
     ...(admin ? [{ id: 'editors' as const, label: t('settingsEditors') }] : []),
     ...(admin ? [{ id: 'sources' as const, label: t('settingsSources') }] : []),
+    { id: 'player', label: t('settingsPlayer') },
     { id: 'pending', label: t('settingsPending') },
   ];
   return (
@@ -209,7 +278,7 @@ export function Settings() {
         ))}
       </div>
       <div role="tabpanel" className="settings-panel">
-        {tab === 'editors' && admin ? <EditorsTab /> : tab === 'sources' && admin ? <SourcesTab /> : <PendingTab />}
+        {tab === 'editors' && admin ? <EditorsTab /> : tab === 'sources' && admin ? <SourcesTab /> : tab === 'player' ? <PlayerTab /> : <PendingTab />}
       </div>
     </Dialog>
   );

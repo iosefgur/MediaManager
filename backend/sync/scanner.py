@@ -47,8 +47,9 @@ from .library import (
     resolve,
 )
 from .paths import (
+    asset_type_for,
     is_ignored_dir_name,
-    is_image_name,
+    is_media_name,
     join,
     mime_for,
     split,
@@ -138,7 +139,7 @@ def _list_dir(path: str) -> tuple[list[str], list[tuple[str, int, int]], list[st
                 if entry.is_dir(follow_symlinks=False):
                     if not is_ignored_dir_name(name):
                         (dirs if storable(name) else bad).append(name)
-                elif entry.is_file(follow_symlinks=False) and is_image_name(name):
+                elif entry.is_file(follow_symlinks=False) and is_media_name(name):
                     if not storable(name):
                         bad.append(name)
                         continue
@@ -665,10 +666,10 @@ class Scanner:
         new_id = (
             await conn.execute(
                 text(
-                    """INSERT INTO assets (content_hash, byte_size, mime_type, replaces_id)
-                       VALUES (:h, :s, :m, :r) RETURNING id"""
+                    """INSERT INTO assets (content_hash, byte_size, mime_type, asset_type, replaces_id)
+                       VALUES (:h, :s, :m, :t, :r) RETURNING id"""
                 ),
-                {"h": h.digest, "s": h.size, "m": mime_for(name), "r": replaces_id},
+                {"h": h.digest, "s": h.size, "m": mime_for(name), "t": asset_type_for(name), "r": replaces_id},
             )
         ).scalar_one()
         if replaces_id is not None:

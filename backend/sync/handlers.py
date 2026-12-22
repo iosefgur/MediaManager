@@ -11,9 +11,15 @@ from sqlalchemy import text
 
 from backend.core.jobs import Handler, JobContext, JobError
 
-from . import events
-from .library import SourceInfo, open_file
-from .metadata import read_metadata, store_metadata, store_path_dates
+from . import events, video
+from .library import PathOutsideLibrary, SourceInfo, open_file
+from .metadata import (
+    read_metadata,
+    store_metadata,
+    store_path_dates,
+    store_unreadable_video,
+    store_video_metadata,
+)
 from .moves import MoveRefused, MoveRequest, move_files
 from .scanner import ScanBusy, Scanner, SourceNotNamed, SourceNotScannable
 from .tags import derive_tags
@@ -156,6 +162,21 @@ def _read(settings, source, relative_path: str, root: str = "library"):
         return read_metadata(f, relative_path, now=datetime.now())
 
 
+async def _keep_path_dates(ctx: JobContext, paths: list[str]) -> None:
+    """The folder and file-name dates need no file contents: keep them when the file cannot be read.
+    Never hides the error the caller is about to raise."""
+    try:
+        async with ctx.engine.begin() as conn:
+            if await store_path_dates(conn, ctx.asset_id, paths, datetime.now()):
+                await conn.execute(
+                    text("SELECT enqueue_job('derive_tags', :k, CAST(:a AS bigint))"),
+                    {"k": f"asset:{ctx.asset_id}", "a": ctx.asset_id},
+                )
+                await events.notify_assets(conn, [ctx.asset_id], ["date"])
+    except Exception:
+        log.exception("asset %s: storing the dates from the path failed", ctx.asset_id)
+
+
 async def extract_metadata(ctx: JobContext) -> None:
     if ctx.asset_id is None:
         raise JobError("bad_job", "extract_metadata needs an asset", retry=False)
@@ -177,9 +198,15 @@ async def extract_metadata(ctx: JobContext) -> None:
             .mappings()
             .all()
         )
+        asset_type = (
+            await conn.execute(text("SELECT asset_type FROM assets WHERE id = :a"), {"a": ctx.asset_id})
+        ).scalar()
     paths = [(r["relative_path"], r["root"], SourceInfo.of(r)) for r in found]
     if not paths:
         raise JobError("file_missing", f"asset {ctx.asset_id} has no present file", retry=False)
+    if asset_type == "video":
+        await _extract_video_metadata(ctx, paths)
+        return
     md = None
     last: Exception | None = None
     for path, root, source in paths:  # library copies first, sources in use first
@@ -191,19 +218,50 @@ async def extract_metadata(ctx: JobContext) -> None:
     if md is None:
         # No copy can be read (NAS share unreachable, ...). The folder and file-name dates need no file
         # contents, so keep them now; the error stays retryable so a later read adds EXIF and the rest.
-        try:
-            async with ctx.engine.begin() as conn:
-                if await store_path_dates(conn, ctx.asset_id, [p for p, _, _ in paths], datetime.now()):
-                    await conn.execute(
-                        text("SELECT enqueue_job('derive_tags', :k, CAST(:a AS bigint))"),
-                        {"k": f"asset:{ctx.asset_id}", "a": ctx.asset_id},
-                    )
-                    await events.notify_assets(conn, [ctx.asset_id], ["date"])
-        except Exception:  # never hide the real error below
-            log.exception("asset %s: storing the dates from the path failed", ctx.asset_id)
+        await _keep_path_dates(ctx, [p for p, _, _ in paths])
         raise JobError("unreadable", f"asset {ctx.asset_id}: {type(last).__name__}", retry=True)
     async with ctx.finish() as conn:
         await store_metadata(conn, ctx.asset_id, md)
+        await conn.execute(
+            text("SELECT enqueue_job('derive_tags', :k, CAST(:a AS bigint))"),
+            {"k": f"asset:{ctx.asset_id}", "a": ctx.asset_id},
+        )
+        await events.notify_assets(conn, [ctx.asset_id], ["metadata", "date", "location"])
+
+
+async def _extract_video_metadata(ctx: JobContext, paths: list) -> None:
+    """ffprobe, `docs/architecture.md` "Videos", "Metadata". The outcomes:
+
+    - read: store the columns and the `video_tags` / `video_gps` claims, as for a photo's EXIF;
+    - ffprobe finds no video: `corrupt_video` (while no poster exists), the dates from the names, done;
+    - ffprobe cannot be started: the dates from the names, `video_tools_missing`, no retry (the
+      server's start-up check queues the job again once the tools work);
+    - no copy can be opened, or ffprobe times out: the dates from the names, a retried I/O error.
+    """
+    names = [p for p, _, _ in paths]
+    md = None
+    unreadable = False
+    last: Exception | None = None
+    for path, root, source in paths:  # library copies first, sources in use first
+        try:
+            md = await asyncio.to_thread(video.read_video, ctx.settings, source, root, path)
+            break
+        except video.VideoToolMissing:
+            await _keep_path_dates(ctx, names)
+            raise JobError("video_tools_missing", "ffprobe could not be started", retry=False) from None
+        except video.VideoUnreadable:
+            unreadable = True
+            break  # the other copies have the same content
+        except (OSError, PathOutsideLibrary, video.VideoProbeTimeout) as e:
+            last = e  # try another copy
+    if md is None and not unreadable:
+        await _keep_path_dates(ctx, names)
+        raise JobError("unreadable", f"asset {ctx.asset_id}: {type(last).__name__}", retry=True)
+    async with ctx.finish() as conn:
+        if unreadable:
+            await store_unreadable_video(conn, ctx.asset_id, names, datetime.now())
+        else:
+            await store_video_metadata(conn, ctx.asset_id, md)
         await conn.execute(
             text("SELECT enqueue_job('derive_tags', :k, CAST(:a AS bigint))"),
             {"k": f"asset:{ctx.asset_id}", "a": ctx.asset_id},

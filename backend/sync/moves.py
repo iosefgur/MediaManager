@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from . import events, fsops, visibility
 from .hashing import hash_file
 from .library import PathOutsideLibrary, load_source, real_root, resolve, view_for
-from .paths import extension, join, mime_for, path_key, split, storable
+from .paths import asset_type_for, extension, join, mime_for, path_key, split, storable
 
 log = logging.getLogger("mm.sync.moves")
 
@@ -811,13 +811,14 @@ async def _register_created(conn: AsyncConnection, settings: Any, op: Any) -> No
         asset_id = (
             await conn.execute(
                 text(
-                    """INSERT INTO assets (content_hash, byte_size, mime_type, derived_from_id, derivation_kind)
-                       VALUES (:h, :s, :m, :d, :k) RETURNING id"""
+                    """INSERT INTO assets (content_hash, byte_size, mime_type, asset_type, derived_from_id, derivation_kind)
+                       VALUES (:h, :s, :m, :t, :d, :k) RETURNING id"""
                 ),
                 {
                     "h": bytes(op["content_hash"]),
                     "s": st.st_size,
                     "m": mime_for(name),
+                    "t": asset_type_for(name),
                     "d": detail.get("derived_from_id"),
                     "k": detail.get("derivation_kind"),
                 },

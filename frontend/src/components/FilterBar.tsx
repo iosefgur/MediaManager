@@ -2,6 +2,7 @@ import type { AssetSort, Tag } from '../api/types';
 import { tagNames, useTagNames } from '../data/tagNames';
 import { t, type StringKey } from '../i18n/strings';
 import { isNarrowed } from '../lib/filter';
+import { MEDIA_KINDS, mediaKindOf } from '../lib/video';
 import { useBrowse, type SearchSort } from '../state/browse';
 import { useSearchPlan } from '../state/searchPlan';
 import { TagPicker } from './TagPicker';
@@ -110,6 +111,19 @@ export function FilterBar() {
             </span>
           )}
         </label>
+        <div className="kind-group" role="group" aria-label={t('mediaKindLabel')} data-testid="media-kind">
+          {MEDIA_KINDS.map((k) => (
+            <button
+              key={k}
+              type="button"
+              data-testid={`media-kind-${k}`}
+              aria-pressed={mediaKindOf(filter) === k}
+              onClick={() => (k === 'all' ? unset('media_kind') : patch({ media_kind: k }))}
+            >
+              {t(`mediaKind_${k}` as StringKey)}
+            </button>
+          ))}
+        </div>
         <div className="checks">
           <label className={`check${on(!!filter.favourite, true)}`}>
             <input type="checkbox" checked={!!filter.favourite} onChange={(e) => (e.target.checked ? patch({ favourite: true }) : unset('favourite'))} />

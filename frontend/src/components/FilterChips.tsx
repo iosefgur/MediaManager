@@ -34,6 +34,7 @@ export function useFilterChips(): Chip[] {
   if (groupId !== undefined) {
     chips.push({ id: 'group', text: groupCount === undefined ? t('groupChipPlain') : t('groupChip', { count: groupCount }), remove: () => unset('face_cluster_id') });
   }
+  if (filter.media_kind === 'image' || filter.media_kind === 'video') chips.push({ id: 'media', text: t(filter.media_kind === 'image' ? 'mediaKindChip_image' : 'mediaKindChip_video'), remove: () => unset('media_kind') });
   if (filter.found_by_scans) chips.push({ id: 'scans', text: t('scanFoundTitle'), remove: () => unset('found_by_scans') });
   if (filter.taken_from || filter.taken_to) {
     chips.push({ id: 'dates', text: `${filter.taken_from ?? '…'} – ${filter.taken_to ?? '…'}`, remove: () => unset('taken_from', 'taken_to') });

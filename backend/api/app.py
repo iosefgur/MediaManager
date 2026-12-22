@@ -20,6 +20,7 @@ from backend.api import (
     search,
     sets,
     sources,
+    stream,
     system,
     tags,
     workers,
@@ -58,6 +59,18 @@ async def _status_monitor(app: FastAPI, stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), _STATUS_EVERY)
 
 
+async def _queue_videos(engine) -> None:
+    """Videos missing metadata or a poster frame (the tools were not there before) get their jobs."""
+    from backend.core.requeue import requeue_videos
+
+    try:
+        counts = await requeue_videos(engine)
+        if any(counts.values()):
+            log.info("videos queued: %s", counts)
+    except Exception as exc:
+        log.warning("videos not queued (%s)", type(exc).__name__)
+
+
 async def _scan_schedule(app: FastAPI, stop: asyncio.Event) -> None:
     """Checks 2 minutes after start, then hourly; queues the weekly scan when it is due."""
     delay = _SCAN_FIRST_CHECK
@@ -90,6 +103,13 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
             await seed_first_source(engine, settings)
         except Exception as exc:
             log.error("the first source was not set up (%s)", type(exc).__name__)
+        try:  # ffmpeg and ffprobe run with -version; the answer holds until the next start
+            tools = await app.state.status.check_video_tools()
+        except Exception as exc:
+            tools = False
+            log.warning("video tools not checked (%s)", type(exc).__name__)
+        if not tools:
+            log.warning("ffmpeg or ffprobe does not work: videos get no poster frames until it does")
         runner = JobRunner(settings, engine) if run_background else None
         wake = app.state.wake = Wake()
 
@@ -114,6 +134,8 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
         ]
         if runner:
             tasks.append(asyncio.create_task(runner.run()))
+            if tools:
+                tasks.append(asyncio.create_task(_queue_videos(engine)))
             if settings.watch_enabled:
                 from backend.sync.watcher import LibraryWatcher
 
@@ -146,10 +168,12 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type", "If-None-Match"],
-        expose_headers=["ETag", "Retry-After"],
+        expose_headers=["ETag", "Retry-After", "X-Image-Variant"],
     )
     install_error_handlers(app)
-    for module in (accounts, assets, changes, files, people, search, sets, sources, system, tags, workers):
+    for module in (
+        accounts, assets, changes, files, people, search, sets, sources, stream, system, tags, workers
+    ):
         app.include_router(module.router, prefix=PREFIX)
     app.add_api_websocket_route(f"{PREFIX}/events", system.events_socket, name="openEventStream")
     return app

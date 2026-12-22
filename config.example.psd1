@@ -15,4 +15,7 @@
     # DbPort     = 55440
     # DbName     = 'mm_family'
     # ApiPort    = 8775
+    # FfmpegPath    = 'D:\MediaManagerData\tools\ffmpeg\bin\ffmpeg.exe'   # video poster frames
+    # FfprobePath   = 'D:\MediaManagerData\tools\ffmpeg\bin\ffprobe.exe'  # video dates, length, place
+    # VideoTimezone = 'Asia/Jerusalem'   # zone for video times stored as universal time; default: the server's zone
 }

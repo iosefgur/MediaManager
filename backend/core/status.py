@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from backend.core.config import Settings
 from backend.core.serialize import iso
 from backend.core.sources import probe_limited
+from backend.core.video import check_tools
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class StatusProvider:
         self._settings = settings
         self._available: dict[int, bool] = {}
         self._probing: dict[int, asyncio.Task] = {}
+        self.video_tools_available = False  # found by `check_video_tools` at start
 
     async def _in_use(self) -> list[tuple[int, str | None]]:
         async with self._engine.connect() as conn:
@@ -49,6 +51,11 @@ class StatusProvider:
 
     async def _probe_one(self, source_id: int, path: str | None) -> None:
         self._available[source_id] = await probe_limited(path)
+
+    async def check_video_tools(self) -> bool:
+        """Run ffmpeg and ffprobe with `-version` (5 s each); the answer holds until the next start."""
+        self.video_tools_available = await check_tools(self._settings)
+        return self.video_tools_available
 
     def is_available(self, source_id: int) -> bool:
         return self._available.get(source_id, False)
@@ -97,6 +104,7 @@ class StatusProvider:
             "unavailable_source_ids": down,
             "library_writable": s.library_writable,
             "map_available": (s.data_dir / s.map_file).is_file(),
+            "video_tools_available": self.video_tools_available,
             "gemini_enabled": row["gemini"],
             "open_questions": row["questions"],
         }

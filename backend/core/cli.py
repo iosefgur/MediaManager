@@ -39,6 +39,10 @@ def _setup_logging(settings: Settings) -> None:
         handlers=handlers,
         force=True,
     )
+    from backend.core.video import RedactStreamTokens
+
+    for handler in logging.getLogger().handlers:  # a stream link is a password: never in a log
+        handler.addFilter(RedactStreamTokens())
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)  # statements hold data
     for name in ("pyvips", "pyvips.voperation"):  # libvips detail: dozens of lines per image
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -128,10 +132,11 @@ async def _scan_and_wait(settings: Settings) -> None:
 async def _requeue(settings: Settings, dry_run: bool) -> dict[str, int]:
     """Queue the missing previews and AI jobs. Touches the database only, never the files."""
     from backend.core.requeue import requeue_missing
+    from backend.core.video import check_tools
 
     engine = make_engine(settings)
     try:
-        return await requeue_missing(engine, dry_run)
+        return await requeue_missing(engine, dry_run, videos=await check_tools(settings))
     finally:
         await engine.dispose()
 

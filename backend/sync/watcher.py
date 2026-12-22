@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 
 from .library import SourceInfo, SourceView, load_sources, real_root
-from .paths import is_ignored_dir_name, is_image_name, split, year_folder
+from .paths import is_ignored_dir_name, is_media_name, split, year_folder
 
 log = logging.getLogger("mm.sync.watcher")
 
@@ -148,7 +148,7 @@ class SourceWatcher(FileSystemEventHandler):
                 return
             folder, files, dir_event = rel, set(), True  # scan the folder that appeared or changed
         else:
-            if not is_image_name(rel.rsplit("/", 1)[-1]):
+            if not is_media_name(rel.rsplit("/", 1)[-1]):
                 return
             folder, files, dir_event = split(rel)[0], {rel}, False
             if not folder:

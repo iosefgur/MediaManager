@@ -9,6 +9,7 @@ const status = (online: boolean): Status => ({
   library_available: true, unavailable_source_ids: [],
   library_writable: false,
   map_available: false,
+  video_tools_available: true,
   gemini_enabled: false,
   open_questions: 0,
 });

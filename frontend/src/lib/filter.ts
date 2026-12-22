@@ -9,6 +9,8 @@ export function normalizeFilter(filter: AssetFilter): AssetFilter {
     if (value === undefined || value === null || value === '') continue;
     if (Array.isArray(value) && value.length === 0) continue;
     if ((FLAGS as readonly string[]).includes(key) && value === false) continue;
+    // `all` is the server's default: it is the same as no condition.
+    if (key === 'media_kind' && value === 'all') continue;
     out[key] = value;
   }
   return out as AssetFilter;

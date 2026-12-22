@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window-only",
-  "description": "Only the main window may start a listed external editor on a file in the edit work folder, and switch full screen. The screensaver windows cannot.",
+  "description": "Only the main window may start a listed external editor on a file in the edit work folder, start the chosen video player on a stream link of the photo server, and switch full screen. The screensaver windows cannot.",
   "windows": [
     "main"
   ],
@@ -21,6 +21,9 @@
     "allow-edit-end",
     "allow-edit-work-info",
     "allow-edit-clear-work",
+    "allow-player-get",
+    "allow-player-set",
+    "allow-player-play",
     "allow-window-set-fullscreen",
     "allow-window-is-fullscreen"
   ]

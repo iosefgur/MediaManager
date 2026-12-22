@@ -47,6 +47,11 @@ export function StatusBar() {
             : t('libraryUnavailable')}
         </span>
       )}
+      {status && !status.video_tools_available && isAdmin && (
+        <span className="pill warn" data-testid="video-tools-missing">
+          {t('videoToolsMissing')}
+        </span>
+      )}
       {status && status.library_available && !status.library_writable && (
         <span className="pill" title={t('libraryReadOnlyHelp')} data-testid="library-readonly">
           {t('libraryReadOnly')}

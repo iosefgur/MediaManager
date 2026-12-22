@@ -23,7 +23,7 @@ async def test_health_and_status(client, users):
     s = (await client.get("/status", headers=users["ann"][1])).json()
     assert s["library_writable"] is False and s["worker_online"] is False
     assert set(s) == {"worker_online", "worker_last_seen_at", "library_available", "unavailable_source_ids", "library_writable",
-                      "map_available", "gemini_enabled", "open_questions"}
+                      "map_available", "video_tools_available", "gemini_enabled", "open_questions"}
 
 
 async def test_worker_online_when_seen_in_last_minute(client, users, engine):

@@ -177,3 +177,13 @@ async def enqueue_for_assets(
         ),
         {"t": job_type, "ids": asset_ids, "u": user_id},
     )
+
+
+async def require_image(conn: AsyncConnection, asset_id: int) -> None:
+    """Editing, the AI and similar-photo search are for images only: a video is 409 `not_an_image`
+    (docs/architecture.md, "Videos"). Unknown assets are left to the caller's own 404."""
+    kind = (
+        await conn.execute(text("SELECT asset_type FROM assets WHERE id = :id"), {"id": asset_id})
+    ).scalar_one_or_none()
+    if kind is not None and kind != "image":
+        raise ApiError(409, "not_an_image", "this is a video; this works on photos only")

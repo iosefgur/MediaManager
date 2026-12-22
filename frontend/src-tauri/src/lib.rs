@@ -5,6 +5,7 @@
 
 mod editors;
 mod net;
+mod player;
 mod saver;
 mod secrets;
 mod winstate;
@@ -62,6 +63,9 @@ pub fn run() {
             editors::edit_end,
             editors::edit_work_info,
             editors::edit_clear_work,
+            player::player_get,
+            player::player_set,
+            player::player_play,
             winstate::window_set_fullscreen,
             winstate::window_is_fullscreen,
         ])

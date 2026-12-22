@@ -51,7 +51,7 @@ function reducedMotion(): boolean {
 
 /** The pictures of a slideshow. Pictures are held in memory only, one on screen and one ahead. */
 export function SlidePlayer({ items, settings, controls, onExit, emptyText }: PlayerProps) {
-  const playable = useMemo(() => items.filter((i) => i.previews_ready && !i.read_error), [items]);
+  const playable = useMemo(() => items.filter((i) => i.previews_ready && !i.read_error && i.asset_type !== 'video'), [items]);
   const order = useMemo(() => playOrder(playable.length, settings.shuffle), [playable.length, settings.shuffle]);
   const [pos, setPos] = useState(0);
   const posRef = useRef(0);

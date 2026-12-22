@@ -41,6 +41,7 @@ class FoundByScans(BaseModel):
 class AssetFilter(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    media_kind: Literal["all", "image", "video"] = "all"  # 0017: `all` is no condition
     taken_from: date | None = None
     taken_to: date | None = None  # inclusive
     undated: bool | None = None
@@ -102,7 +103,7 @@ SORTS = {
 }
 
 SUMMARY_COLUMNS = (
-    "a.id, a.asset_type, a.width, a.height, a.taken_at, a.taken_precision,"
+    "a.id, a.asset_type, a.duration_ms, a.width, a.height, a.taken_at, a.taken_precision,"
     " coalesce((SELECT max(h.version) FROM photo_edit_history h WHERE h.asset_id = a.id), 0)"
     " AS edit_version, (a.previews_at IS NOT NULL) AS previews_ready, a.read_error,"
     " coalesce(us.is_favourite, false) AS is_favourite, us.rating AS rating"
@@ -114,6 +115,7 @@ def summary_dict(row) -> dict:
     return {
         "id": row["id"],
         "asset_type": row["asset_type"],
+        "duration_ms": row["duration_ms"],
         "width": row["width"],
         "height": row["height"],
         "taken_at": None if row["taken_at"] is None else row["taken_at"].isoformat(),
@@ -205,6 +207,8 @@ async def build_where(
     where: list[str] = []
     p: dict = {"uid": user_id}
 
+    if f.media_kind != "all":  # a constant from the Literal; `video` uses the partial index
+        where.append(f"a.asset_type = '{f.media_kind}'")
     if f.set_id is not None:
         await check_set_visible(conn, f.set_id, user_id)
         p["set_id"] = f.set_id

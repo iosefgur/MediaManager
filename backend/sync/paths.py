@@ -1,11 +1,12 @@
-"""Pure helpers for names and paths: what counts as an image, which folders to ignore, path keys."""
+"""Pure helpers for names and paths: images, videos, folders to ignore, path keys."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
 
-# Stage 1: images only. Lower-case extensions without the dot.
+# Lower-case extensions without the dot. Images and videos are the two kinds of asset
+# (docs/architecture.md "Videos"); everything else is ignored.
 IMAGE_MIME: dict[str, str] = {
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
@@ -19,6 +20,21 @@ IMAGE_MIME: dict[str, str] = {
     "tiff": "image/tiff",
     "heic": "image/heic",
     "webp": "image/webp",
+}
+
+# Videos. `mpeg` is the same format as `mpg`. Not imported: camera side files (.thm, .lrv), .vob.
+VIDEO_MIME: dict[str, str] = {
+    "mp4": "video/mp4",
+    "m4v": "video/x-m4v",
+    "mov": "video/quicktime",
+    "3gp": "video/3gpp",
+    "avi": "video/x-msvideo",
+    "mkv": "video/x-matroska",
+    "mts": "video/mp2t",
+    "m2ts": "video/mp2t",
+    "wmv": "video/x-ms-wmv",
+    "mpg": "video/mpeg",
+    "mpeg": "video/mpeg",
 }
 
 # Temporary files this app writes while creating a file (`.mm-<operation id>.tmp`).
@@ -49,8 +65,24 @@ def is_image_name(name: str) -> bool:
     return not is_ignored_file_name(name) and extension(name) in IMAGE_MIME
 
 
+def is_video_name(name: str) -> bool:
+    return not is_ignored_file_name(name) and extension(name) in VIDEO_MIME
+
+
+def is_media_name(name: str) -> bool:
+    """A file the library imports: an image or a video."""
+    return is_image_name(name) or is_video_name(name)
+
+
 def mime_for(name: str) -> str:
-    return IMAGE_MIME.get(extension(name), "application/octet-stream")
+    ext = extension(name)
+    return IMAGE_MIME.get(ext) or VIDEO_MIME.get(ext) or "application/octet-stream"
+
+
+def asset_type_for(name: str) -> str:
+    """`assets.asset_type` of the asset that a file of this name creates. Fixed for the life of the
+    asset (`assets_type_fixed`); a video MIME type goes with `video` and nothing else."""
+    return "video" if extension(name) in VIDEO_MIME else "image"
 
 
 def is_ignored_dir_name(name: str) -> bool:

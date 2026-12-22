@@ -18,7 +18,7 @@ BEGIN
   PERFORM pg_temp.fails($q$INSERT INTO assets (content_hash, byte_size, mime_type) VALUES ('\x00', 1, 'image/jpeg')$q$,
     '23514', 'hash length');
   PERFORM pg_temp.fails($q$INSERT INTO assets (asset_type, content_hash, byte_size, mime_type)
-    VALUES ('video', sha256('v'), 1, 'video/mp4')$q$, '23514', 'images only in Stage 1');
+    VALUES ('audio', sha256('v'), 1, 'audio/mpeg')$q$, '23514', 'images and videos only (0017)');
   b := pg_temp.new_asset('b', p_derived => a);
   c := pg_temp.new_asset('c', p_derived => a, p_replaces => b);   -- edited twice by an earlier program
   PERFORM pg_temp.fails(format($q$UPDATE assets SET derived_from_id = %s, derivation_kind = 'earlier_edit' WHERE id = %s$q$, c, a),

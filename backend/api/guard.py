@@ -116,13 +116,16 @@ class GuardedRoute(APIRoute):
         if role not in ROLES:
             raise RuntimeError(f"route {path} has no valid x-required-role")
         self.required_role: str = role
+        # A video link (`streamVideo`): a player cannot send Authorization, so the link in the path
+        # is the permission and the route checks it itself on every request.
+        self.by_link: bool = bool((kwargs.get("openapi_extra") or {}).get("x-auth-by-link"))
         super().__init__(path, endpoint, **kwargs)
 
     def get_route_handler(self):
         inner = super().get_route_handler()
 
         async def guarded(request: Request) -> Response:
-            request.state.user = await authorize(request, self.required_role)
+            request.state.user = None if self.by_link else await authorize(request, self.required_role)
             return await inner(request)
 
         return guarded
@@ -132,9 +135,12 @@ def new_router() -> APIRouter:
     return APIRouter(route_class=GuardedRoute)
 
 
-def role(name: str) -> dict:
-    """`@router.get(..., **role("member"))`"""
-    return {"openapi_extra": {"x-required-role": name}}
+def role(name: str, *, by_link: bool = False) -> dict:
+    """`@router.get(..., **role("member"))`. `by_link`: the route is opened with a link, not a token."""
+    extra: dict = {"x-required-role": name}
+    if by_link:
+        extra["x-auth-by-link"] = True
+    return {"openapi_extra": extra}
 
 
 def get_user(request: Request) -> CurrentUser:

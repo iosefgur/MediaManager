@@ -27,11 +27,13 @@ import { revealPhoto, type RevealHost } from '../state/revealRun';
 import { onAssetsChanged, useLive } from '../state/events';
 import { useSearchPlan } from '../state/searchPlan';
 import { useSelection } from '../state/selection';
-import { toastError } from '../state/toast';
+import { playVideo } from '../state/play';
+import { toast, toastError } from '../state/toast';
 import { useUi } from '../state/ui';
 import { useFolderKeys } from '../state/folderKeys';
 import { AddToSetDialog, BulkTagDialog } from './BulkDialogs';
 import { editMenuItem } from './editMenu';
+import { isVideo } from '../lib/video';
 import { DateStrip, type StripTarget } from './DateStrip';
 import { FilterBar, SEARCH_SORTS, SORTS, sortDisabledReason } from './FilterBar';
 import { FilterChips, useFilterChips } from './FilterChips';
@@ -105,14 +107,17 @@ export function Library() {
   const searchLimited = !!search && mode === 'browse' && limitOf(filter, picked) !== null;
   const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : searchLimited ? t('noPhotosLimited') : t('noPhotos');
   const foundInfo = kind === 'results' && searchInfo?.query === search ? searchInfo : null;
+  // Videos among the found: known for "Videos only", and when the whole answer is on screen.
+  const foundVideos = (total: number): { videos?: number } =>
+    filter.media_kind === 'video' ? { videos: total } : pager.ready && items.length === total ? { videos: items.filter(isVideo).length } : {};
   const count: CountInfo | null =
     kind === 'results'
       ? foundInfo
-        ? { kind: 'found', n: foundInfo.total, min: foundInfo.totalIsMinimum, shown: foundInfo.count }
+        ? { kind: 'found', n: foundInfo.total, min: foundInfo.totalIsMinimum, shown: foundInfo.count, ...foundVideos(foundInfo.total) }
         : { kind: 'unknown' }
       : kind === 'reading'
         ? { kind: 'unknown' }
-        : countInfo({ mode, search: false, total: timeline?.total ?? null, loaded: items.length, more: pager.hasMore });
+        : countInfo({ mode, search: false, total: timeline?.total ?? null, videos: timeline?.videos ?? null, loaded: items.length, more: pager.hasMore });
   const readInfo = kind === 'names' ? read.info : searchInfo;
 
   useEffect(() => {
@@ -482,9 +487,10 @@ export function Library() {
       const allFav = ids.every((id) => itemsRef.current.find((i) => i.id === id)?.is_favourite);
       menu = [
         { id: 'g-open', label: t('menuOpen'), hint: 'Enter', disabled: !one, onSelect: () => open(index) },
-        ...(canChangeFiles(user) ? [editMenuItem(one ? target.id : null)!] : []),
+        ...(one && isVideo(target) ? [{ id: 'g-play', label: t('videoPlay'), onSelect: () => void playVideo(target.id) }] : []),
+        ...(canChangeFiles(user) ? [editMenuItem(one ? target.id : null, isVideo(target))!] : []),
         { id: 'g-sep1', separator: true },
-        { id: 'g-similar', label: t('similarPhotos'), hint: one ? undefined : t('reasonOnePhoto'), disabled: !one, onSelect: () => useBrowse.getState().showSimilar(target.id) },
+        { id: 'g-similar', label: t('similarPhotos'), hint: isVideo(target) ? t('videoNoSimilar') : one ? undefined : t('reasonOnePhoto'), disabled: !one || isVideo(target), onSelect: () => useBrowse.getState().showSimilar(target.id) },
         { id: 'g-fav', label: t('favourite'), checked: allFav, onSelect: () => void applyState(ids, { is_favourite: !allFav }) },
         {
           id: 'g-rate',
@@ -590,7 +596,8 @@ export function Library() {
         onContext={contextMenu}
         onEdit={(i) => {
           const a = itemsRef.current[i];
-          if (a && canChangeFiles(user)) void startEdit(a.id);
+          if (a && isVideo(a)) toast(t('videoNotForEditing'));
+          else if (a && canChangeFiles(user)) void startEdit(a.id);
         }}
         grouped={dateSorted}
         loading={pager.loading}

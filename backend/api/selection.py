@@ -22,7 +22,7 @@ def has_condition(f: AssetFilter) -> bool:
         if name in _MODIFIERS:
             continue
         value = getattr(f, name)
-        if value is None or value is False or value == []:
+        if value is None or value is False or value == [] or (name == "media_kind" and value == "all"):
             continue
         return True
     return False

@@ -6,12 +6,25 @@ import pytest
 import yaml
 from fastapi.routing import APIRoute, APIWebSocketRoute
 
-from backend.api import accounts, assets, changes, files, people, search, sets, sources, system, tags, workers
+from backend.api import (
+    accounts,
+    assets,
+    changes,
+    files,
+    people,
+    search,
+    sets,
+    sources,
+    stream,
+    system,
+    tags,
+    workers,
+)
 from backend.api.app import PREFIX
 from backend.api.guard import GuardedRoute
 
 SPEC = yaml.safe_load((Path(__file__).parents[3] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
-MODULES = (accounts, assets, changes, files, people, search, sets, sources, system, tags, workers)
+MODULES = (accounts, assets, changes, files, people, search, sets, sources, stream, system, tags, workers)
 
 # What the server must serve so far (the other operations come in later phases).
 PHASE_2 = {
@@ -29,6 +42,7 @@ PHASE_3_UNDO = {
     "createFolder", "listFileOperations", "listFileBatches", "undoFileBatch", "undoChange",
     "bulkSetLocation",
 }
+VIDEOS = {"createStreamLink", "streamVideo"}
 SOURCES = {"listSources", "createSource", "updateSource", "deleteSource", "browseServerFolders"}
 PHASE_4 = {
     "searchAssets", "listSimilarAssets", "listWorkers", "createWorker", "revokeWorker",
@@ -44,6 +58,8 @@ def implemented():
         for route in module.router.routes:
             assert isinstance(route, GuardedRoute), f"{route.path} is not guarded"
             for method in route.methods:
+                if method == "HEAD":  # streamVideo answers HEAD too; the contract lists GET only
+                    continue
                 found[(route.path, method.lower())] = route
     return found
 
@@ -68,7 +84,7 @@ def test_routes_match_spec():
     assert not ws  # it is added by the app, with the path below
     assert spec_ops[("/events", "get")]["x-required-role"] == system.WEBSOCKET_ROLES["/events"]
     seen.add("openEventStream")
-    assert seen == PHASE_2 | PHASE_3 | PHASE_3_UNDO | PHASE_4 | SOURCES
+    assert seen == PHASE_2 | PHASE_3 | PHASE_3_UNDO | PHASE_4 | SOURCES | VIDEOS
 
 
 def test_app_serves_nothing_else(app):
@@ -80,7 +96,7 @@ def test_app_serves_nothing_else(app):
 
 
 def _concrete(path: str) -> str:
-    return path.replace("{id}", "1")
+    return path.replace("{id}", "1").replace("{token}", "T" * 43).replace("{name}", "x.mp4")
 
 
 @pytest.mark.parametrize("key", sorted(implemented()))
@@ -103,3 +119,8 @@ async def test_deny_by_default(client, users, key):
     if route.required_role == "worker":  # a session token, even the admin's, is no worker token
         r = await client.request(method, url, headers=users["root"][1], **body)
         assert r.status_code == 401, key
+
+
+def test_streaming_is_the_only_route_opened_by_a_link():
+    links = [r.path for m in MODULES for r in m.router.routes if getattr(r, "by_link", False)]
+    assert links == ["/stream/{token}/{name}"]

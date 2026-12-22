@@ -13,6 +13,7 @@ import { useLive } from '../state/events';
 const asset = (id: number, over: Partial<AssetSummary> = {}): AssetSummary => ({
   id,
   asset_type: 'image',
+  duration_ms: null,
   width: 10,
   height: 10,
   taken_at: '2024-01-01T00:00:00',
@@ -62,7 +63,7 @@ describe('TagChip', () => {
 });
 
 describe('StatusBar', () => {
-  const status = (worker_online: boolean): Status => ({ worker_online, worker_last_seen_at: null, library_available: true, unavailable_source_ids: [], library_writable: false, map_available: false, gemini_enabled: false, open_questions: 0 });
+  const status = (worker_online: boolean): Status => ({ worker_online, worker_last_seen_at: null, library_available: true, unavailable_source_ids: [], library_writable: false, map_available: false, video_tools_available: true, gemini_enabled: false, open_questions: 0 });
   beforeEach(() => useLive.setState({ connection: 'live', status: status(false), jobs: { queued: 0, running: 0, failed: 0 }, scan: null }));
   it('says clearly that the AI worker is off and that browsing still works', () => {
     render(<StatusBar />);

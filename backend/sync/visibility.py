@@ -53,12 +53,16 @@ async def queue_visible_jobs(conn: AsyncConnection, settings: Any, asset_id: int
       shows that the photo went through the AI worker, so a photo without faces is not queued again.
     - `suggest_people`: only if the photo already has faces (new faces queue it themselves).
     - `suggest_places`: only if the photo has a date of day precision or finer; one job per day.
+
+    A video gets none of the AI or people jobs (the database refuses them, `jobs_image_only`); only
+    `suggest_places`, which belongs to a day and not to the video, is queued for it.
     """
     row = (
         (
             await conn.execute(
                 text(
                     """SELECT previews_at IS NOT NULL AS has_previews, taken_at, taken_precision,
+                              asset_type = 'video' AS is_video,
                               EXISTS (SELECT 1 FROM faces WHERE asset_id = :a) AS has_faces,
                               EXISTS (SELECT 1 FROM asset_embeddings WHERE asset_id = :a) AS has_embedding,
                               EXISTS (SELECT 1 FROM asset_descriptions WHERE asset_id = :a
@@ -74,7 +78,8 @@ async def queue_visible_jobs(conn: AsyncConnection, settings: Any, asset_id: int
     if row is None:
         return []
     queued: list[str] = []
-    if row["has_previews"] and getattr(settings, "enqueue_ai_jobs", True):
+    is_image = not row["is_video"]
+    if is_image and row["has_previews"] and getattr(settings, "enqueue_ai_jobs", True):
         have = {
             "detect_faces": row["has_faces"] or row["has_embedding"],
             "embed_image": row["has_embedding"],
@@ -84,7 +89,7 @@ async def queue_visible_jobs(conn: AsyncConnection, settings: Any, asset_id: int
             if not have[job]:
                 await _enqueue(conn, job, f"asset:{asset_id}", asset_id)
                 queued.append(job)
-    if row["has_faces"]:
+    if is_image and row["has_faces"]:
         await _enqueue(conn, "suggest_people", f"asset:{asset_id}", asset_id)
         queued.append("suggest_people")
     if row["taken_at"] is not None and row["taken_precision"] in ("day", "minute", "second"):

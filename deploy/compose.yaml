@@ -56,6 +56,7 @@ services:
       MM_JOB_CONCURRENCY: ${MM_JOB_CONCURRENCY:-2}
       MM_SCAN_SCHEDULE_ENABLED: ${MM_SCAN_SCHEDULE_ENABLED:-true}
       MM_SCAN_INTERVAL_DAYS: ${MM_SCAN_INTERVAL_DAYS:-7}   # a whole scan of each source (per source, since 0016)
+      MM_VIDEO_TIMEZONE: ${MM_VIDEO_TIMEZONE:-}   # IANA name (for example Asia/Jerusalem) for the UTC creation time of videos; empty: the container zone, UTC
       MM_OUTPUT_ROOT: /data/output   # the app's own files, a tree per source
       MM_BROWSE_ROOTS: /library      # where the admin's folder browser starts (the mounts below)
       MM_CORS_ORIGINS: ${MM_CORS_ORIGINS:-["tauri://localhost","http://tauri.localhost","https://tauri.localhost"]}

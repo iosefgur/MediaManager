@@ -11,6 +11,8 @@ import { t, type StringKey } from '../i18n/strings';
 import type { ThumbResult } from '../lib/thumbs';
 import { showMenu, showMenuAt, useContextMenu, type MenuItem } from '../state/contextMenu';
 import { useBrowse } from '../state/browse';
+import { isVideo, videoWord } from '../lib/video';
+import { playVideo } from '../state/play';
 import { startEdit } from '../state/edit';
 import { canChangeFiles } from '../lib/permissions';
 import { useSession } from '../state/session';
@@ -192,6 +194,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   const index = lastIndex.current;
   const summary = items[found] ?? detail ?? undefined;
   const version = summary?.edit_version ?? 0;
+  const video = isVideo(summary);
 
   // Details of the current photo.
   useEffect(() => {
@@ -232,7 +235,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   }, [id, version, summary?.read_error, summary?.previews_ready, epoch]);
 
   useEffect(() => {
-    if (!wantFull || summary?.read_error) return;
+    // A video has no larger picture than its poster frame.
+    if (!wantFull || summary?.read_error || isVideo(summary)) return;
     const controller = new AbortController();
     loadViewerImage(id, version, 'full', controller.signal)
       .then((r) => r.state === 'ready' && setFullRec({ id, url: r.url }))
@@ -391,7 +395,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           go(items.length - 1);
           break;
         case 'Enter':
-          zoom.current?.toggleActual();
+          if (video) void playVideo(id);
+          else zoom.current?.toggleActual();
           break;
         case 'Escape':
           if (useUi.getState().fullscreen) void useUi.getState().toggleFullscreen();
@@ -464,7 +469,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           break;
         case 'e':
         case 'E':
-          if (canEditFiles) void startEdit(id);
+          if (video) toast(t('videoNotForEditing'));
+          else if (canEditFiles) void startEdit(id);
           break;
         case 'Delete':
           toast(t('deleteNever'));
@@ -479,7 +485,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [go, index, items.length, id, onClose, saveState, summary, chooseFit, toggleUpscale, rotate, onSlideshow]);
+  }, [go, index, items.length, id, onClose, saveState, summary, chooseFit, toggleUpscale, rotate, onSlideshow, video, canEditFiles]);
 
   useEffect(() => {
     root.current?.focus();
@@ -497,7 +503,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
 
   let placeholder: string | null = null;
   if (!src) {
-    if (image?.state === 'unreadable') placeholder = t('err_image_unreadable');
+    if (image?.state === 'unreadable') placeholder = video ? t('videoPictureFailed') : t('err_image_unreadable');
     else if (image?.state === 'not_ready' || (summary && !summary.previews_ready && !summary.read_error)) placeholder = t('previewNotReady');
     else if (image?.state === 'missing') placeholder = t('fileMissing');
     else if (image?.state === 'error') placeholder = t('imageLoadFailed');
@@ -510,7 +516,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       useUi.getState().openSettings('editors');
       return;
     }
-    showMenuAt(el, editMenuItem(id)?.submenu ?? [], 'below');
+    showMenuAt(el, editMenuItem(id, video)?.submenu ?? [], 'below');
   }
 
   function viewerMenu(): MenuItem[] {
@@ -527,7 +533,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       { id: 'v-refit', label: t('fitWindow'), hint: 'L', onSelect: () => chooseFit('window') },
       { id: 'v-zoomin', label: t('zoomIn'), hint: '+', onSelect: () => zoom.current?.zoomBy(ZOOM_STEP) },
       { id: 'v-zoomout', label: t('zoomOut'), hint: '−', onSelect: () => zoom.current?.zoomBy(1 / ZOOM_STEP) },
-      { id: 'v-actual', label: t('fitActual'), hint: 'Enter', onSelect: () => zoom.current?.toggleActual() },
+      ...(video ? [{ id: 'v-play', label: t('videoPlay'), hint: 'Enter', onSelect: () => void playVideo(id) }] : []),
+      { id: 'v-actual', label: t('fitActual'), hint: video ? undefined : 'Enter', onSelect: () => zoom.current?.toggleActual() },
       { id: 'v-rotate', label: t('rotateView'), hint: 'R', onSelect: () => rotate(1) },
       { id: 'v-sep2', separator: true },
       { id: 'v-fav', label: t('favourite'), hint: 'F', checked: !!summary?.is_favourite, onSelect: () => void saveState({ is_favourite: !summary?.is_favourite }) },
@@ -539,7 +546,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           ...[1, 2, 3, 4, 5].map((n) => ({ id: `v-rate-${n}`, label: '★'.repeat(n), hint: String(n), checked: summary?.rating === n, onSelect: () => void saveState({ rating: n }) })),
         ],
       },
-      ...(editMenuItem(id) ? [editMenuItem(id)!] : []),
+      ...(editMenuItem(id, video) ? [editMenuItem(id, video)!] : []),
       { id: 'v-sep3', separator: true },
       { id: 'v-slideshow', label: t('slideshowFromHere'), hint: 'S', disabled: !onSlideshow, onSelect: () => onSlideshow?.(index) },
       { id: 'v-info', label: t('info'), hint: 'I', checked: showInfo, onSelect: () => setShowInfo((v) => !v) },
@@ -580,7 +587,20 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
             onView={onView}
             apiRef={zoom}
           />
-        ) : <div className="stage-ph" role="status">{placeholder ?? t('loading')}</div>}
+        ) : video ? null : <div className="stage-ph" role="status">{placeholder ?? t('loading')}</div>}
+        {video && summary && (
+          <div className="viewer-play" data-testid="viewer-video">
+            <div className="stack">
+              <button type="button" className="play-btn" data-testid="viewer-play" aria-keyshortcuts="Enter" title={t('videoPlayHint')} onClick={() => void playVideo(id)}>
+                ▶ {t('videoPlay')}
+              </button>
+              <span className="video-note" data-testid="viewer-video-note" dir="auto">
+                {videoWord(summary)}
+                {summary.read_error === 'corrupt_video' ? ` · ${t('videoPictureFailed')}` : ''}
+              </span>
+            </div>
+          </div>
+        )}
       </main>
       <div
         className="viewer-chrome"
@@ -655,10 +675,10 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           <button type="button" data-testid="viewer-slideshow" aria-label={t('slideshowFromHere')} title={`${t('slideshowFromHere')} (S)`} disabled={!onSlideshow} onClick={() => onSlideshow?.(index)}>
             ▶
           </button>
-          <button type="button" className="ico" data-testid="viewer-similar" aria-label={t('similarPhotos')} title={t('similarPhotos')} onClick={() => { useBrowse.getState().showSimilar(id); onClose(id); }}>
+          {!video && <button type="button" className="ico" data-testid="viewer-similar" aria-label={t('similarPhotos')} title={t('similarPhotos')} onClick={() => { useBrowse.getState().showSimilar(id); onClose(id); }}>
             ≈
-          </button>
-          {canEditFiles && <button type="button" className="ico" data-testid="viewer-edit" aria-label={t('editInDots')} aria-haspopup="menu" aria-keyshortcuts="E" title={`${t('editInDots')} (E)`} onClick={(e) => editFromToolbar(e.currentTarget)}>
+          </button>}
+          {canEditFiles && !video && <button type="button" className="ico" data-testid="viewer-edit" aria-label={t('editInDots')} aria-haspopup="menu" aria-keyshortcuts="E" title={`${t('editInDots')} (E)`} onClick={(e) => editFromToolbar(e.currentTarget)}>
             ✎
           </button>}
           <button type="button" className="ico" data-testid="viewer-info" title={`${t('info')} (I)`} aria-pressed={showInfo} aria-keyshortcuts="I" onClick={() => setShowInfo((v) => !v)} aria-label={t('toggleInfo')}>

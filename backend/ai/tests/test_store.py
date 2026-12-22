@@ -235,3 +235,34 @@ async def test_photos_of_a_removed_source_get_no_suggest_job(engine):
         await conn.execute(text("UPDATE sources SET removed_at = NULL WHERE id = 1"))
         res = await store_detect_faces(conn, asset, model, [face((0.1, 0.1, 0.2, 0.2), rand_vec(new_seed()))])
         assert res.suggest_queued
+
+
+async def test_videos_get_no_ai_results(engine):
+    """Videos get no faces, embeddings or AI jobs: the store refuses, the database triggers back it up."""
+    from sqlalchemy.exc import DBAPIError
+
+    async with engine.begin() as conn:
+        fmodel = await face_model(conn)
+        smodel = await search_model(conn)
+        video = await make_asset(conn, video=True)
+        image = await make_asset(conn)
+        with pytest.raises(ResultInvalid):
+            await store_detect_faces(conn, video, fmodel, [face((0.1, 0.1, 0.2, 0.2), rand_vec(new_seed()))])
+        with pytest.raises(ResultInvalid):
+            await store_embed_image(conn, video, smodel, rand_vec(new_seed(), 768))
+        for table in ("faces", "asset_embeddings"):
+            n = (await conn.execute(text(f"SELECT count(*) FROM {table} WHERE asset_id = :a"), {"a": video})).scalar_one()
+            assert n == 0
+        # images still work
+        result = await store_detect_faces(conn, image, fmodel, [face((0.1, 0.1, 0.2, 0.2), rand_vec(new_seed()))])
+        assert result.inserted == 1
+
+    # the safety net: a job for a video is aborted by the database
+    from backend.core.jobs import enqueue
+
+    async with engine.connect() as conn:
+        trans = await conn.begin()
+        video = await make_asset(conn, video=True)
+        with pytest.raises(DBAPIError):
+            await enqueue(conn, "detect_faces", f"asset:{video}", video)
+        await trans.rollback()

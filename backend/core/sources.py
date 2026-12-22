@@ -513,3 +513,12 @@ def open_original(settings: Any, source_path: str | None, output_dir: str, root:
     from backend.sync.library import open_file
 
     return open_file(settings, {"path": source_path, "output_dir": output_dir}, root, relative_path)
+
+
+def original_path(settings: Any, source_path: str | None, output_dir: str, root: str, relative_path: str):
+    """The absolute path of a source file for a program that needs a path (ffmpeg), after the same
+    checks as `open_original` (inside the root, a regular file, readable). Returns a `Path`."""
+    from pathlib import Path
+
+    with open_original(settings, source_path, output_dir, root, relative_path) as f:
+        return Path(os.fspath(f.name))

@@ -17,9 +17,12 @@ export interface ScanNotice {
   through: number;
   added: number;
   changed: number;
+  /** The videos among `added` and `changed`. */
+  videosAdded: number;
+  videosChanged: number;
   processing: number;
   /** What each source found, only sources with something; used when there is more than one. */
-  bySource: { source_id: number; photos_added: number; photos_changed: number }[];
+  bySource: { source_id: number; photos_added: number; photos_changed: number; videos_added: number; videos_changed: number }[];
 }
 
 interface NoticeState {
@@ -78,7 +81,7 @@ export async function checkScanReport(): Promise<ScanReport | null> {
   if (through === null || through <= remembered) return report;
   if (report.photos_added + report.photos_changed > 0) {
     useScanNotice.setState({
-      notice: { after: report.after_scan_id, through, added: report.photos_added, changed: report.photos_changed, processing: report.photos_processing, bySource: report.by_source ?? [] },
+      notice: { after: report.after_scan_id, through, added: report.photos_added, changed: report.photos_changed, videosAdded: report.videos_added, videosChanged: report.videos_changed, processing: report.photos_processing, bySource: report.by_source ?? [] },
     });
   } else {
     saveScanSeen(key, through);

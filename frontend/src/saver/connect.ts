@@ -36,5 +36,5 @@ export async function connectForSaver(server: string): Promise<ConnectResult> {
 }
 
 export async function loadSetPhotos(setId: number, cap = 3000): Promise<AssetSummary[]> {
-  return fetchAll({ set_id: setId, versions: 'latest' }, 'set_order', cap);
+  return fetchAll({ set_id: setId, versions: 'latest', media_kind: 'image' }, 'set_order', cap);
 }

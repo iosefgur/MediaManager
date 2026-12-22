@@ -274,7 +274,7 @@ def _requeue_in_background(app, engine) -> None:
 
     async def run() -> None:
         try:
-            await requeue_missing(engine)
+            await requeue_missing(engine, videos=app.state.status.video_tools_available)
         except Exception as exc:
             log.warning("requeue after restoring a source failed (%s)", type(exc).__name__)
 

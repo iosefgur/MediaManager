@@ -151,7 +151,7 @@ export interface paths {
         put?: never;
         /**
          * Photo counts per year, month or day for a filter, used to size the scroll bar. Changes nothing.
-         * @description The bucket counts plus `undated_count` are the number of photos `queryAssets` lists for the same filter, whatever the filter (also `set_id`, `person_ids`, `person_any` and `face_cluster_id`), the sort and `group_by`. Use this sum as the total of a list. Each photo is counted once.
+         * @description The bucket counts plus `undated_count` are the number of photos `queryAssets` lists for the same filter, whatever the filter (also `set_id`, `person_ids`, `person_any` and `face_cluster_id`), the sort and `group_by`. Use this sum as the total of a list. Each photo is counted once. `video_count` and `undated_video_count` are the videos among them, so a client can word the total ("120 photos", "8 videos", or "128 items, 8 of them videos") without a second request.
          */
         post: operations["getTimeline"];
         delete?: never;
@@ -204,6 +204,8 @@ export interface paths {
          *     If the photo has a `read_error`, `thumb`, `preview`, `screen` and `full` answer 404 `image_unreadable`; do not wait for it. `original` still works while a copy is present. 404 `file_missing` means no copy of the file is present, in the library or on the server's disk.
          *
          *     Caching: clients should always send `edit_version` (`AssetSummary.edit_version`, 0 if not edited). The image for a photo and edit version never changes, so such answers carry `Cache-Control: private, max-age=31536000, immutable` and the client never asks twice. The exception is a `screen` request answered with a stand-in preview (too slow, or the original could not be read): it carries `Cache-Control: private, no-store`, so the next request can get the real image. Without `edit_version` the answer follows the current version and carries `private, no-cache` with an ETag (304 on If-None-Match). Error answers carry `no-store`. Clients fetch with the Authorization header; tokens are never accepted in the URL.
+         *
+         *     **Videos.** `thumb` and `preview` show a poster frame, taken about 1 second into the video (the first frame of a clip shorter than 2 seconds), upright and sized like a photo's. A video has no larger image: `screen` and `full` answer with the `preview` as the final image (`X-Image-Variant: preview`, cached like any final answer), so the viewer works unchanged. `original` returns the video file itself, with its own MIME type, streamed and never held in memory; to play a video use `createStreamLink`, which also allows seeking. A video whose frame cannot be made has `read_error: corrupt_video` and answers 404 `image_unreadable` as above.
          */
         get: operations["getAssetImage"];
         put?: never;
@@ -227,9 +229,58 @@ export interface paths {
         };
         /**
          * Photos that look like this one, best first. Works while the AI worker is off.
-         * @description One page only, with both cursors null and no total; every photo is more or less similar, so show "best N". `items` is empty if this photo has no embedding yet. Hidden photos are never returned (an original would otherwise be the best match for its edited photo).
+         * @description One page only, with both cursors null and no total; every photo is more or less similar, so show "best N". `items` is empty if this photo has no embedding yet, and always for a video (videos have none, so they are never returned either). Hidden photos are never returned (an original would otherwise be the best match for its edited photo).
          */
         get: operations["listSimilarAssets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assets/{id}/stream-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A link that an outside player (VLC) can open to play this video, valid for 6 hours.
+         * @description The app calls this when the user plays a video and hands `url_path`, after the server's own address (`http://<server>:8775`), to the player configured in the app. The player needs no Authorization header: the link itself is the permission, so treat it like a password and never log it. Each call makes a new link. A link belongs to this session and this video: it stops working after `expires_at`, when the session ends (sign-out, password change, the user is disabled), and when the video is no longer visible to users. Members and the admin may play. A hidden or unknown asset is 404; an image is 409 `not_a_video`; 409 `file_missing` if no visible copy of the video is present. Whether the source can be read is checked when the player asks (`streamVideo`). Sends no event.
+         */
+        post: operations["createStreamLink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/stream/{token}/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description From `createStreamLink`: 32 random bytes, base64url without padding. The server stores only its SHA-256. */
+                token: string;
+                /** @description Ignored by the server. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * The video file for a player, with HTTP Range so it can seek. HEAD gives the same headers without the body.
+         * @description Opened by the outside player, not by the app, so the permission is the link in the path (`createStreamLink`), not an Authorization header (which is ignored here). On every request the server checks that the link exists and has not expired, its session is still valid, the user is active and the video is still visible; otherwise 401 `unauthenticated` (unknown, expired or revoked link) or 404 `not_found` (the video is hidden now). It never writes anything: the file is read through the server's path resolver, from the first present visible copy whose source can be read (library copies first, lowest ID first), and a copy whose size differs from what the last scan recorded is skipped. 404 `file_missing` if no copy is present; 409 `library_unavailable` if the present copies' sources cannot be read now.
+         *
+         *     Range: one range per request (`bytes=a-b`, `bytes=a-`, `bytes=-n`) is answered with 206 and `Content-Range`; a request for several ranges gets the whole file with 200; a range that starts after the end is 416 `range_not_satisfiable` with `Content-Range: bytes *\/<size>`. Every answer carries `Accept-Ranges: bytes`, a strong `ETag` (the content hash), `Content-Type` (the video's MIME type), `Content-Disposition: inline` with the file name and `Cache-Control: private, no-store`. `If-Range` that does not match the ETag gives the whole file. Data is sent in chunks as it is read, never held in memory. The server's access log must show this path with the token replaced by `***`.
+         */
+        get: operations["streamVideo"];
         put?: never;
         post?: never;
         delete?: never;
@@ -456,6 +507,12 @@ export interface paths {
          *     group 2, and `total_is_minimum` is always true.
          *
          *     The search never waits longer than 3 seconds for the worker, and never fails because of it.
+         *
+         *
+         *     **Videos** are searched by text only (tags, places, descriptions, file and folder names), in
+         *     the same groups and order as photos found by text; they have no faces and no embedding, so
+         *     `matched` never holds `person` or `meaning` for a video, and group 1 and 3 hold no videos.
+         *     `filter.media_kind` limits the results to images or videos.
          */
         post: operations["searchAssets"];
         delete?: never;
@@ -1111,7 +1168,7 @@ export interface paths {
         put?: never;
         /**
          * Ask the AI about a photo.
-         * @description Returns at once with status `open`. The answer comes later as a `question.changed` event; if the AI worker is off, the question waits for it.
+         * @description Returns at once with status `open`. The answer comes later as a `question.changed` event; if the AI worker is off, the question waits for it. The AI does not look at videos: a video is 409 `not_an_image`.
          */
         post: operations["askQuestion"];
         delete?: never;
@@ -1213,7 +1270,7 @@ export interface paths {
         put?: never;
         /**
          * Save a new version of a photo's edits. The photo file is not touched. Admin only.
-         * @description `operations` is the full list, not a change to the last one. To undo everything, save an empty list. 409 `revision_conflict` if `base_version` is not the current version (0 if none). Only the admin edits images (403 `forbidden` for members); members read edits with `listEdits`.
+         * @description `operations` is the full list, not a change to the last one. To undo everything, save an empty list. 409 `revision_conflict` if `base_version` is not the current version (0 if none). Only the admin edits images (403 `forbidden` for members); members read edits with `listEdits`. A video is 409 `not_an_image`.
          */
         post: operations["saveEdit"];
         delete?: never;
@@ -1235,7 +1292,7 @@ export interface paths {
         put?: never;
         /**
          * Render unsaved edits on the 1600-pixel preview. Saves nothing. Admin only.
-         * @description Admin only, like `saveEdit` (403 `forbidden` for members): it exists only to edit images.
+         * @description Admin only, like `saveEdit` (403 `forbidden` for members): it exists only to edit images. A video is 409 `not_an_image`.
          */
         post: operations["previewEdit"];
         delete?: never;
@@ -1257,7 +1314,7 @@ export interface paths {
         put?: never;
         /**
          * Store the result of an external editor as a new photo made from this one. Admin only.
-         * @description Only the admin adds photo files: a member gets 403 `forbidden`, checked before the upload is read. The server names the file `<name>_<tool>.<ext>` after the source copy, adding `_2`, `_3` and so on if the name is taken by any file in either root, and links it with `derived_from_id`. The source copy is `file_id`, or by default the first present visible copy (library files first). Where the file goes depends on `Status.library_writable`: while it is false (the NAS is a read-only source), the file is stored on the server's disk (`root: local`) in the folder that mirrors the source copy's folder, and is shown in that folder; when it is true, beside the source copy on the NAS (`root: library`). A local source copy always gives a local file. The response's `files` holds the new file with its `root`. The creation is logged as a `create_file` operation and cannot be undone. Only images; the whole request may be up to 500 MiB (413 `payload_too_large`). A hidden photo, or a `file_id` that is not a present visible copy of this photo, is 404. 409 codes: `file_missing` (no present visible copy), `already_exists` if the library already has this exact image, `output_unavailable` (the server's output folder cannot be written) and, only when writing to the NAS, `library_unavailable`.
+         * @description Only the admin adds photo files: a member gets 403 `forbidden`, checked before the upload is read. The server names the file `<name>_<tool>.<ext>` after the source copy, adding `_2`, `_3` and so on if the name is taken by any file in either root, and links it with `derived_from_id`. The source copy is `file_id`, or by default the first present visible copy (library files first). Where the file goes depends on `Status.library_writable`: while it is false (the NAS is a read-only source), the file is stored on the server's disk (`root: local`) in the folder that mirrors the source copy's folder, and is shown in that folder; when it is true, beside the source copy on the NAS (`root: library`). A local source copy always gives a local file. The response's `files` holds the new file with its `root`. The creation is logged as a `create_file` operation and cannot be undone. Only images, made from an image (a video as the source is 409 `not_an_image`, checked before the upload is read); the whole request may be up to 500 MiB (413 `payload_too_large`). A hidden photo, or a `file_id` that is not a present visible copy of this photo, is 404. 409 codes: `file_missing` (no present visible copy), `already_exists` if the library already has this exact image, `output_unavailable` (the server's output folder cannot be written) and, only when writing to the NAS, `library_unavailable`.
          */
         post: operations["createDerivedAsset"];
         delete?: never;
@@ -1329,7 +1386,7 @@ export interface paths {
         };
         /**
          * Scans, newest first. Each scan reads one source.
-         * @description To list the photos of one scan, use the filter `found_by_scans` with `after` = its ID − 1 and `through` = its ID; the count is its `photos_added` + `photos_changed`.
+         * @description To list the photos of one scan, use the filter `found_by_scans` with `after` = its ID − 1 and `through` = its ID; the count is its `photos_added` + `photos_changed`, videos included (`videos_added`, `videos_changed`).
          */
         get: operations["listScans"];
         put?: never;
@@ -1352,7 +1409,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * New and changed photos found by scans after a given one, for the notice "12 new photos, 3 changed".
+         * New and changed photos and videos found by scans after a given one, for the notice "12 new photos, 3 changed".
          * @description Covers the finished scans (any status but `running`: a failed or cancelled scan may still have added photos) with `after_scan_id` < ID ≤ `through_scan_id`, of every source, whole and folder scans alike; `by_source` splits the counts per source. Counts follow the rules of `queryAssets` with the default filter: hidden originals and photos whose files are all gone are not counted, and each photo counts once (as added if it is both). They equal the photos that `queryAssets` lists for `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}`, which is what "Show" opens. The client remembers, per server and user, the highest `through_scan_id` it has reported, and passes it as `after` at its next start and after each `scan.changed` whose status is not `running`. Without a remembered value (first start), it calls without `after`, stores `through_scan_id` and shows no notice, so a first start does not announce the whole library. Scans from before this report existed record no photos and count 0.
          */
         get: operations["getScanReport"];
@@ -1453,7 +1510,7 @@ export interface paths {
         put?: never;
         /**
          * Run one kind of processing again, for example after changing a model.
-         * @description Decisions made by people are kept. A selection may cover the whole library. `provider: gemini` is accepted only for describe_image; it sends those photos, without names or places, to Google, and fails with 409 `gemini_disabled` unless enabled in settings.
+         * @description Decisions made by people are kept. A selection may cover the whole library. For `detect_faces`, `embed_image` and `describe_image` videos are left out and counted in `skipped`; the other job types run for videos too. `provider: gemini` is accepted only for describe_image; it sends those photos, without names or places, to Google, and fails with 409 `gemini_disabled` unless enabled in settings.
          */
         post: operations["reprocessAssets"];
         delete?: never;
@@ -1720,7 +1777,7 @@ export interface components {
         ];
         Error: {
             /** @enum {string} */
-            code: "validation_failed" | "invalid_cursor" | "selection_too_large" | "unauthenticated" | "invalid_credentials" | "account_locked" | "forbidden" | "not_found" | "asset_not_in_list" | "preview_not_ready" | "image_unreadable" | "file_missing" | "revision_conflict" | "conflict" | "already_exists" | "already_running" | "already_closed" | "nothing_to_undo" | "person_merged" | "person_in_use" | "model_mismatch" | "library_read_only" | "library_unavailable" | "local_file" | "other_source" | "source_overlap" | "path_unavailable" | "output_unavailable" | "gemini_disabled" | "lease_lost" | "payload_too_large" | "internal_error" | "unavailable";
+            code: "validation_failed" | "invalid_cursor" | "selection_too_large" | "unauthenticated" | "invalid_credentials" | "account_locked" | "forbidden" | "not_found" | "asset_not_in_list" | "preview_not_ready" | "image_unreadable" | "file_missing" | "not_an_image" | "not_a_video" | "range_not_satisfiable" | "revision_conflict" | "conflict" | "already_exists" | "already_running" | "already_closed" | "nothing_to_undo" | "person_merged" | "person_in_use" | "model_mismatch" | "library_read_only" | "library_unavailable" | "local_file" | "other_source" | "source_overlap" | "path_unavailable" | "output_unavailable" | "gemini_disabled" | "lease_lost" | "payload_too_large" | "internal_error" | "unavailable";
             /** @description English text for developers; clients translate by code. */
             message: string;
             /** @description For example current_revision, or fields with their problems. */
@@ -1756,6 +1813,12 @@ export interface components {
         };
         /** @description All given conditions must hold. An empty filter means the whole library. `undated`, `favourite` and `unreadable` are conditions only when true; false means the same as leaving them out. `has_location` works both ways. `missing` is different: false, the default, leaves out photos whose files are all gone. An unknown or deleted `set_id`, or an unknown or replaced `face_cluster_id`, is 404 `not_found` in every operation that runs the filter. */
         AssetFilter: {
+            /**
+             * @description `image`: only photos, `video`: only videos, `all`: both, which is no condition (an `AssetSelection` needs another). A saved view may store it. The app's slideshow and screensaver send `image`.
+             * @default all
+             * @enum {string}
+             */
+            media_kind?: "all" | "image" | "video";
             /** Format: date */
             taken_from?: string;
             /**
@@ -1794,7 +1857,7 @@ export interface components {
             min_rating?: number;
             /** @description The whole model name, ignoring case only (`canon eos 80d` finds `Canon EOS 80D`); not a part of it. Take the value from `AssetDetail.camera.model`. */
             camera_model?: string;
-            /** @description True: only photos with a `read_error`, whose image cannot be decoded. False: no condition. To try them again after a server update, call reprocessAssets for make_previews with this filter. */
+            /** @description True: only photos and videos with a `read_error`, whose image or poster frame cannot be made. False: no condition. To try them again after a server update, call reprocessAssets for make_previews with this filter. */
             unreadable?: boolean;
             /**
              * @description `latest`: hidden files and photos (see Hidden originals) are left out; every other condition, including `folder_id` and `missing`, looks only at the visible files. `all`: every file counts. Admin only (403 `forbidden` for members), for checking the import; a saved view cannot store it (422).
@@ -1834,9 +1897,14 @@ export interface components {
         };
         AssetSummary: {
             id: components["schemas"]["Id"];
-            /** @description Now always "image". Clients must tolerate new values. */
-            asset_type: string;
-            /** @description As displayed, before edits. */
+            /**
+             * @description Clients must tolerate new values, and show an unknown type like an image without opening it.
+             * @enum {string}
+             */
+            asset_type: "image" | "video";
+            /** @description Length of a video, for the tile ("0:42"); null for images and before the video was read. */
+            duration_ms: number | null;
+            /** @description As displayed, before edits. For a video recorded on its side, already turned. */
             width: number | null;
             height: number | null;
             /** @description LocalDateTime. */
@@ -1847,10 +1915,10 @@ export interface components {
             edit_version: number;
             previews_ready: boolean;
             /**
-             * @description Not null if no previews can be made: the file is damaged or not an image it claims to be (`corrupt_image`), or has more pixels than the server decodes (`image_too_large`). Show a placeholder instead of waiting for previews.
+             * @description Not null if no previews can be made: the file is damaged or not an image it claims to be (`corrupt_image`), has more pixels than the server decodes (`image_too_large`), or no frame can be taken from the video (`corrupt_video`). Show a placeholder instead of waiting for previews. A video with `corrupt_video` may still play.
              * @enum {string|null}
              */
-            read_error: "corrupt_image" | "image_too_large" | null;
+            read_error: "corrupt_image" | "image_too_large" | "corrupt_video" | null;
             is_favourite: boolean;
             rating: number | null;
         };
@@ -1878,22 +1946,42 @@ export interface components {
                 exposure_seconds?: number | null;
                 focal_length_mm?: number | null;
             };
-            /** @enum {string|null} */
-            taken_source: "exif" | "xmp" | "file_name" | "folder" | "human" | null;
+            /** @description Null for images. Read from the file with ffprobe; each value is null if the file does not say. */
+            video: null | {
+                duration_ms: number | null;
+                /** @description As ffprobe names it, for example h264, hevc, mpeg2video. */
+                video_codec: string | null;
+                /** @description Null if the video has no sound or it is unknown. */
+                audio_codec: string | null;
+                /**
+                 * @description Degrees clockwise the player turns the picture; `width` and `height` are already turned.
+                 * @enum {integer}
+                 */
+                rotation: 0 | 90 | 180 | 270;
+            };
+            /**
+             * @description `video_tags`: the creation time stored in a video file. Clients label it like `exif` ("from the camera").
+             * @enum {string|null}
+             */
+            taken_source: "exif" | "video_tags" | "xmp" | "file_name" | "folder" | "human" | null;
             /** @description Null if unknown. */
             location: null | {
                 lat: components["schemas"]["Latitude"];
                 lon: components["schemas"]["Longitude"];
                 /** @description True if only the place is known. */
                 is_approximate: boolean;
-                /** @enum {string} */
-                source: "exif_gps" | "xmp" | "nearby_photos" | "folder_name" | "human";
+                /**
+                 * @description `video_gps`: the position stored in a video file; label it like `exif_gps`.
+                 * @enum {string}
+                 */
+                source: "exif_gps" | "video_gps" | "xmp" | "nearby_photos" | "folder_name" | "human";
                 place: components["schemas"]["Place"] | null;
             };
             location_suggestions: components["schemas"]["LocationSuggestion"][];
             files: components["schemas"]["AssetFile"][];
             /** @description Without rejected ones. */
             tags: components["schemas"]["AssetTag"][];
+            /** @description Always empty for a video. */
             faces: components["schemas"]["Face"][];
             /** @description The family's first; without rejected ones. */
             descriptions: components["schemas"]["Description"][];
@@ -1977,7 +2065,7 @@ export interface components {
             relative_path: string;
             /** @description Visible direct subfolders. */
             folder_count: number;
-            /** @description Photos with a file directly in this folder, in either root, each once. */
+            /** @description Photos and videos with a file directly in this folder, in either root, each once. */
             asset_count: number;
             /** @description Library files in this folder and all visible folders below it. */
             total_file_count: number;
@@ -2404,6 +2492,8 @@ export interface components {
             library_writable: boolean;
             /** @description True while the map file <data_dir>/map.pmtiles exists. */
             map_available: boolean;
+            /** @description True if the server found ffmpeg and ffprobe at its last start. While false, new videos are listed with their file and folder dates but without poster frames, duration or the dates and places stored in the file; they are processed after the next start with the tools in place. Playing works either way. The admin installs the tools on the server. */
+            video_tools_available: boolean;
             gemini_enabled: boolean;
             /** @description Questions from the app waiting for an answer. */
             open_questions: number;
@@ -2442,11 +2532,16 @@ export interface components {
             finished_at: string | null;
         };
         ScanListItem: components["schemas"]["Scan"] & {
-            /** @description Visible photos this scan added, counted now by the rules of `getScanReport`. Null while it runs and for scans from before photos were recorded. */
+            /** @description Visible photos and videos this scan added, counted now by the rules of `getScanReport`. Null while it runs and for scans from before photos were recorded. */
             photos_added: number | null;
-            /** @description Visible photos this scan changed; null as above. */
+            /** @description Visible photos and videos this scan changed; null as above. */
             photos_changed: number | null;
+            /** @description The videos among `photos_added`; null as above. */
+            videos_added: number | null;
+            /** @description The videos among `photos_changed`; null as above. */
+            videos_changed: number | null;
         };
+        /** @description `photos_added` and `photos_changed` count photos and videos together (the names are older than videos); `videos_added` and `videos_changed` are the videos among them. So the notice can say "12 new photos and 3 videos, 2 changed": photos are `photos_added − videos_added`. */
         ScanReport: {
             /**
              * Format: int64
@@ -2460,13 +2555,17 @@ export interface components {
             through_scan_id: number | null;
             photos_added: number;
             photos_changed: number;
+            videos_added: number;
+            videos_changed: number;
             /** @description The same counts per source of the scans, only sources with something found, in source ID order. They add up to `photos_added` and `photos_changed`. "Show" for one source adds its `source_id` to `found_by_scans`. */
             by_source: {
                 source_id: components["schemas"]["Id"];
                 photos_added: number;
                 photos_changed: number;
+                videos_added: number;
+                videos_changed: number;
             }[];
-            /** @description Of the counted photos, those with a queued or running `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for "still processing 5 of the new photos". AI jobs wait while the worker is offline (`Status.worker_online`); captions are not counted. Failed jobs do not count. */
+            /** @description Of the counted photos, those with a queued or running `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for "still processing 5 of the new photos". AI jobs wait while the worker is offline (`Status.worker_online`); captions are not counted. Failed jobs do not count. Videos count too, while their metadata, poster frame or rule tags are being made. */
             photos_processing: number;
             /**
              * Format: date-time
@@ -3092,10 +3191,15 @@ export interface operations {
                         buckets: {
                             /** @description YYYY, YYYY-MM or YYYY-MM-DD. */
                             period: string;
+                            /** @description Photos and videos. */
                             count: number;
+                            /** @description The videos among `count`. */
+                            video_count: number;
                             cover_asset_id: components["schemas"]["Id"];
                         }[];
                         undated_count: number;
+                        /** @description The videos among `undated_count`. */
+                        undated_video_count: number;
                     };
                 };
             };
@@ -3144,12 +3248,14 @@ export interface operations {
                 headers: {
                     ETag?: string;
                     "Cache-Control"?: string;
-                    /** @description The variant sent. Differs from the request only when `screen` was answered with `preview`. */
+                    /** @description The variant sent. Differs from the request only when `screen` was answered with `preview`, or `screen` or `full` of a video. */
                     "X-Image-Variant"?: "thumb" | "preview" | "screen" | "full" | "original";
                     [name: string]: unknown;
                 };
                 content: {
                     "image/*": string;
+                    /** @description `original` of a video. */
+                    "video/*": string;
                 };
             };
             /** @description Not modified (If-None-Match). */
@@ -3189,6 +3295,89 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
             422: components["responses"]["Invalid"];
+        };
+    };
+    createStreamLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The link. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description `/api/v1/stream/<token>/<file name, percent-encoded>`. The name is only there so the player shows it and can guess the format. */
+                        url_path: string;
+                        /** Format: date-time */
+                        expires_at: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    streamVideo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description From `createStreamLink`: 32 random bytes, base64url without padding. The server stores only its SHA-256. */
+                token: string;
+                /** @description Ignored by the server. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The whole file. */
+            200: {
+                headers: {
+                    "Accept-Ranges"?: "bytes";
+                    ETag?: string;
+                    "Content-Length"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "video/*": string;
+                };
+            };
+            /** @description The requested range. */
+            206: {
+                headers: {
+                    "Accept-Ranges"?: "bytes";
+                    "Content-Range"?: string;
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "video/*": string;
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description `range_not_satisfiable`. `Content-Range: bytes *\/<size>` gives the size. */
+            416: {
+                headers: {
+                    "Content-Range"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     setMyAssetState: {
@@ -4953,6 +5142,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["Invalid"];
         };
     };
@@ -5238,6 +5428,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["Invalid"];
         };
     };

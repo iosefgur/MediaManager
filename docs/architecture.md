@@ -30,7 +30,7 @@ Send each file through the raw driver as one script. SQLAlchemy's `text()` would
 
 | Area | Tables |
 |---|---|
-| Accounts | `users`, `sessions`, `workers`, `app_settings` (one row), `audit_log` |
+| Accounts | `users`, `sessions`, `stream_links` (0017), `workers`, `app_settings` (one row), `audit_log` |
 | Library | `sources` (source folders, 0016), `assets` (content), `asset_files` (locations), `folders` |
 | Sync | `scan_runs`, `scan_issues`, `scan_assets`, `fs_batches`, `fs_operations`, `suppression_tokens` |
 | Jobs | `job_types`, `jobs` |
@@ -64,6 +64,9 @@ Send each file through the raw driver as one script. SQLAlchemy's `text()` would
 | A group's suggested name always follows the person the matching face is confirmed as now | `face_clusters.match_face_id` points to the face, not the person (0014) |
 | Regrouping faces does not change their revision | Trigger `faces_revision` fires only for the box, embedding, model and person columns (0013) |
 | At most one active admin; one running scan | Partial unique indexes |
+| An asset is an image or a video, and its type never changes; video columns only on videos; a video MIME type exactly on videos; `read_error` codes of its type | Checks `assets_asset_type_check`, `assets_video_columns_check`, `assets_video_orientation_check`, `assets_mime_kind_check`, `assets_read_error_check`, trigger `assets_type_fixed` (0017) |
+| Videos get no AI: no faces, search embeddings, AI descriptions or AI tags, and no AI job (`detect_faces`, `embed_image`, `describe_image`, `suggest_people` for a photo, `answer_question`) | Triggers `*_image_only` (0017); code leaves videos out first ("Videos") |
+| A stream link is for one video and one session, lasts at most a day, and dies with its session | Foreign key with cascade, checks, trigger `stream_links_video` (0017) |
 | Every folder, file, scan, file operation and token belongs to one source and never changes it; a subfolder, a file and a folder scan are in the source of their folder; one root folder per source; a move or undo never crosses sources | `source_id` with composite foreign keys `(folder_id, source_id)` and `(parent_id, source_id)`, triggers `folders_source`, `asset_files_source`, `scan_runs_source`, `fs_operations_file_root`, index `folders_one_root` (0016) |
 | Sources in use never overlap (equal, inside, containing); a source row is never deleted; a source is not removed or moved while it is scanned or has a pending file operation; its output folder never changes | Unique `path_key`, trigger `sources_guard` (advisory lock), foreign keys from `folders` (0016) |
 | Files of a removed source are hidden | API code only: the visibility condition in "Sources" |
@@ -75,7 +78,7 @@ Code that replaces AI or rule results must limit itself to rows `WHERE decided_b
 
 ## Library rules (nas-sync-engineer)
 
-**Scope.** The library is a set of source folders ("Sources"). The first source, the photo library from before sources, has `scope: year_folders`: every top-level folder whose name is a four-digit year from `first_year` (1997) on, with no upper limit, so a new year is picked up by the next scan; other top-level folders are ignored. A source with `scope: everything` (the default for new ones) takes every folder below it. Only images are imported, in every source. The rules below are for one source folder; its local root follows them with the differences in "Two roots".
+**Scope.** The library is a set of source folders ("Sources"). The first source, the photo library from before sources, has `scope: year_folders`: every top-level folder whose name is a four-digit year from `first_year` (1997) on, with no upper limit, so a new year is picked up by the next scan; other top-level folders are ignored. A source with `scope: everything` (the default for new ones) takes every folder below it. Images and videos are imported, in every source ("Videos"); other files are skipped. The rules below are for one source folder; its local root follows them with the differences in "Two roots".
 
 **Reconciling a file.** Skip hashing if `byte_size` and `mtime_ns` are unchanged. Otherwise hash it, then:
 
@@ -85,7 +88,7 @@ Code that replaces AI or rule results must limit itself to rows `WHERE decided_b
 - *Missing:* decide only when the scan of that scope has finished. If the root cannot be read or is empty, or more than 1,000 files would become missing, fail the scan and mark nothing, unless `allow_mass_missing` is set. Assets are never deleted. All of this is per source (and per root): only files of the scanned source can become missing, and a move is recognised only between files of the same source and root.
 - *Path collision* (two names on the NAS that differ only in case or Unicode form): keep the first, record a `path_collision` issue.
 
-**Hidden originals.** Files in `[Originals]` folders (and below) are imported, hashed and paired as above, but users never see them (agents.md). The database marks them with the generated `in_originals` columns; the API applies the rules in `openapi.yaml` ("Hidden originals"). For a photo that is hidden (every file has `in_originals`), queue `extract_metadata` and `make_previews` as usual, but no AI job (`detect_faces`, `embed_image`, `describe_image`) and no `suggest_people` or `suggest_places`: an original is a near-copy of its edited photo and would double faces, people counts and questions. If a hidden photo becomes visible (its folder is renamed, or the admin moves a file out), queue the AI jobs then.
+**Hidden originals.** Files in `[Originals]` folders (and below) are imported, hashed and paired as above, but users never see them (agents.md). The database marks them with the generated `in_originals` columns; the API applies the rules in `openapi.yaml` ("Hidden originals"). For a photo that is hidden (every file has `in_originals`), queue `extract_metadata` and `make_previews` as usual, but no AI job (`detect_faces`, `embed_image`, `describe_image`) and no `suggest_people` or `suggest_places`: an original is a near-copy of its edited photo and would double faces, people counts and questions. If a hidden photo becomes visible (its folder is renamed, or the admin moves a file out), queue the AI jobs then. Hidden videos follow the same rules; a video never gets AI jobs, hidden or not.
 
 **Folder totals** (`listFolders`) are computed per request by `folder_children(parent_id)` (0009, local totals added in 0011), not cached: with 3,300 folders and 110,000 files the root takes about 5 ms warm and 45 ms cold on the development PC, so well under 200 ms on the NAS, and a cache would need refreshing after every scan, move and watcher event. Nothing refreshes anything. Revisit only if the root takes over 300 ms on the NAS.
 
@@ -113,7 +116,7 @@ For a rename that changes only case or Unicode form, compare exact names from a 
 
 The watcher skips paths with an unexpired token. Anything it misses is found by the scheduled scan.
 
-**Photos that cannot be shown.** A scan only lists and hashes files, so it never writes the `corrupt_image` scan issue. When `make_previews` cannot decode the image (`corrupt_image`, or `image_too_large` over the pixel limit), it sets `assets.read_error` and fails with the same code, without retry. When `extract_metadata` finds that neither Pillow nor libvips can open the file, it still stores the dates from the file and folder names, sets `read_error = 'corrupt_image'` if `previews_at` is null, and finishes normally. `make_previews` clears `read_error` when it succeeds. I/O errors are retried and never set it. A change of `read_error` sends `asset.changed` with aspect `previews` or `metadata`. Clients see `read_error` on every photo, filter with `unreadable: true`, and get 404 `image_unreadable` for rendered images.
+**Photos that cannot be shown.** A scan only lists and hashes files, so it never writes the `corrupt_image` scan issue. When `make_previews` cannot decode the image (`corrupt_image`, or `image_too_large` over the pixel limit), it sets `assets.read_error` and fails with the same code, without retry. When `extract_metadata` finds that neither Pillow nor libvips can open the file, it still stores the dates from the file and folder names, sets `read_error = 'corrupt_image'` if `previews_at` is null, and finishes normally. `make_previews` clears `read_error` when it succeeds. I/O errors are retried and never set it. A change of `read_error` sends `asset.changed` with aspect `previews` or `metadata`. Clients see `read_error` on every photo, filter with `unreadable: true`, and get 404 `image_unreadable` for rendered images. Videos use `corrupt_video` in the same way ("Videos").
 
 **Rule tags.** `derive_tags` keeps the rule tags of one photo up to date. It adds and deletes only rows with source `rule` and `decided_by` null, so a person's confirmation or rejection is final and a rejected tag never returns, also after a move. Tag names share one namespace: the rule reuses an existing tag of that name (ignoring case) and its kind, or creates one.
 
@@ -171,7 +174,7 @@ Recovery is as in "Creating a file"; delete uploads older than a day at startup.
 **Scanning the two roots** (nas-sync-engineer). A scan of a source reads the source folder, then its local root. A folder scan (`folder_path`) reads that folder in both roots of its source. The watcher watches only source folders on the server's own disks ("Sources"): local files change only through the app, and the scan checks them. In the local root:
 
 - The rules of "Reconciling a file" apply within the root. A move is recognised only within one root; a scan never changes a file's root. If somebody copies a local file onto the NAS by hand, it becomes a second file of the same asset (a library file); `listDuplicates` does not report the pair.
-- The year rule does not apply (every local path mirrors a library folder anyway). Skip `.mm-*.tmp`, `*.xmp` and non-images. Create missing `folders` rows as for the library.
+- The year rule does not apply (every local path mirrors a library folder anyway). Skip `.mm-*.tmp`, `*.xmp` and files that are neither images nor videos. Create missing `folders` rows as for the library.
 - Missing files: the same guard, counted per root. If `files/` cannot be read, fail the local part and mark nothing.
 - A file below an `[Originals]` folder is never local (a check constraint): record an `unsupported_name` issue and skip it.
 - Scan issues carry `root`.
@@ -220,7 +223,7 @@ Every place that applies the "Hidden originals" rules with `NOT in_originals` ad
 6. Names a string cannot match: one NAS reached as `\\NAS`, `\\nas.local` or `\\192.168.1.50`, or one share mapped twice. As a second check the API compares `os.stat(...).st_dev` and `st_ino` of the new folder and its parents with those of each source root and its parents, where `st_ino` is not 0 (SMB reports the server's file IDs; Samba gives inode numbers). Not every alias is caught; the admin sees the full path of each source.
 7. Refuse a folder that is inside or contains `MM_DATA_DIR` or `MM_OUTPUT_ROOT` (after step 2), with `details.reserved: true`. `D:\MediaManagerData` and `D:\` are refused this way.
 
-**Scope and rules per source** (nas-sync-engineer). `year_folders` reads only top-level year folders from `first_year`; `everything` reads every folder, with the same skip rules at every level (`is_ignored_dir_name`: `@...`, `.`-names, recycle bins). The missing check (`_scope_sql`) adds `af.source_id = :source` and uses the source's own scope. A root that cannot be read always fails the scan (`library_unavailable`), with or without `allow_mass_missing`, as now; an empty root fails only if the source has present files in the database, so a new, still empty folder can be added. Dates from folders and `event` tags read the path relative to the source: the Year/Month/Day rule starts at the first folder whose name is a four-digit year, and the event rule skips that folder and a month folder directly below it. In a `year_folders` source the first folder is always the year, so results there stay exactly as now (search scenarios). The file-type rule is one rule for every source (images now); videos, later, extend it for all sources at once.
+**Scope and rules per source** (nas-sync-engineer). `year_folders` reads only top-level year folders from `first_year`; `everything` reads every folder, with the same skip rules at every level (`is_ignored_dir_name`: `@...`, `.`-names, recycle bins). The missing check (`_scope_sql`) adds `af.source_id = :source` and uses the source's own scope. A root that cannot be read always fails the scan (`library_unavailable`), with or without `allow_mass_missing`, as now; an empty root fails only if the source has present files in the database, so a new, still empty folder can be added. Dates from folders and `event` tags read the path relative to the source: the Year/Month/Day rule starts at the first folder whose name is a four-digit year, and the event rule skips that folder and a month folder directly below it. In a `year_folders` source the first folder is always the year, so results there stay exactly as now (search scenarios). The file-type rule is one rule for every source: images and videos (0017, "Videos").
 
 **Watcher.** Only sources on the server's own disks are watched (`GetDriveTypeW` `DRIVE_FIXED` or `DRIVE_REMOVABLE` for the resolved path; a share never). Network shares are not watched (decided 2026-12-22; `MM_WATCH_POLLING` is dropped) and are checked by the weekly scan or "Check for new photos". The watcher starts and stops with each source, queues `folder:<source id>:<path key>`, and checks suppression tokens with the source.
 
@@ -259,6 +262,86 @@ The interval is a server setting, not part of the contract. A failed weekly scan
 
 **App** (desktop-ui-dev). "Check for new photos" for every user, disabled with progress ("12,345 files checked") while a scan runs. The client remembers, per server and user, the highest `through_scan_id` it has reported. At start, and after each `scan.changed` that ended, it calls `getScanReport(after = remembered)`; on the first start (nothing remembered) it calls without `after`, remembers `through_scan_id` and shows nothing. If `photos_added + photos_changed > 0` it shows "12 new photos, 3 changed - Show" and remembers `through_scan_id` once the user opens or closes the notice, so a notice not yet seen grows with the next scan. "Show" opens `queryAssets`/`getTimeline` with `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}` as a normal photo list, and can add "still processing N" from `photos_processing` (with "waiting for the AI computer" while `Status.worker_online` is false). A scan the user started that fails says so from `Scan.error` (`library_unavailable`: the photo library cannot be reached). The admin's scans list shows `photos_added` and `photos_changed` with "Show" (`after` = ID − 1, `through` = ID). `last_full_scan_at` can say "Last checked 3 days ago".
 
+## Videos
+
+Decided by the user on 2026-12-22; migration 0017. Videos are imported in every source next to photos and are treated as photos wherever nothing here says otherwise: identity, moves, duplicates, missing files, hidden `[Originals]` copies, sources, scans and their report, rule tags, tags by people, dates, places, ratings, favourites, sets, family descriptions, saved views, undo, sidecars. They get no AI. The app plays them in an outside player that reads the file from the server.
+
+**File types** (nas-sync-engineer, `backend/sync/paths.py`). Lower-case extensions and the MIME type stored in `assets.mime_type`:
+
+| Extensions | MIME type |
+|---|---|
+| `mp4` | `video/mp4` |
+| `m4v` | `video/x-m4v` |
+| `mov` | `video/quicktime` |
+| `3gp` | `video/3gpp` |
+| `avi` | `video/x-msvideo` |
+| `mkv` | `video/x-matroska` |
+| `mts`, `m2ts` | `video/mp2t` |
+| `wmv` | `video/x-ms-wmv` |
+| `mpg`, `mpeg` | `video/mpeg` |
+
+`mpeg` is added because it is the same format as `mpg`. Not imported: camera side files such as `.thm` and `.lrv`, `.vob` and everything else. The scanner sets `asset_type` from the extension of the file that creates the asset; the type never changes (`assets_type_fixed`), and a video MIME type goes with `asset_type = 'video'` and nothing else (`assets_mime_kind_check`). The ignore rules, the hidden `[Originals]` rules and pairing (`P/[Originals]/X.mov` with `P/X.mov`) are the same as for photos.
+
+**Identity.** BLAKE3 of the whole file, read in chunks, never held in memory, skipped when size and mtime are unchanged. Hashing reads every byte once: a 1 GB video takes 30 to 55 s over SMB at the measured 18 to 33 MB/s. The first scan after this change reads every video of every source once; it holds the one scan slot for as long as that takes. The number and total size of the videos in the library are not known yet (see "Open questions"). That first scan records every video as `added`, so the notice says, for example, "2,000 new videos" once.
+
+**Settings** (backend-core-dev, `MM_` prefix):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MM_FFMPEG` | `D:\MediaManagerData\tools\ffmpeg\bin\ffmpeg.exe` | ffmpeg, for poster frames |
+| `MM_FFPROBE` | `D:\MediaManagerData\tools\ffmpeg\bin\ffprobe.exe` | ffprobe, for metadata |
+| `MM_VIDEO_TIMEZONE` | the server's own time zone | IANA name used to turn the UTC creation time of MP4 and QuickTime files into local wall-clock time (Python's `zoneinfo` needs the `tzdata` package on Windows) |
+
+At start the server runs each tool with `-version` (5 s limit) and sets `Status.video_tools_available`. If both work, it queues `extract_metadata` and `make_previews` for videos whose `metadata_at` or `previews_at` is null, that have no `read_error` and no live job of that type, by the rule of `requeue` and for videos only; so installing the tools and restarting heals every video. The tools are separate programs called with a time limit, so a crash in a decoder never takes the server down. On the NAS later, the container image adds the distribution's ffmpeg package (it needs no AVX).
+
+**Metadata** (nas-sync-engineer, `extract_metadata`, `backend/sync/metadata.py`). `ffprobe -v error -print_format json -show_format -show_streams <file>`, 60 s limit, the file opened through the resolver, read only.
+
+- *Size and turn.* The first video stream gives the coded width and height and the rotation (the display matrix side data, or the older `rotate` tag), normalised to 0, 90, 180 or 270 degrees clockwise. Store width and height as displayed (swapped for 90 and 270) and `orientation` 1, 6, 3 or 8 for 0, 90, 180 and 270 (checked: `assets_video_orientation_check`). Non-square pixels (DV, DVD-like MPEG-2) are displayed square: width is multiplied by the sample aspect ratio.
+- *Duration and codecs.* `duration_ms` from the format's duration, else the video stream's; `video_codec` and `audio_codec` are ffprobe's `codec_name` of the first video and audio stream (`audio_codec` null without sound). Images never have these columns (`assets_video_columns_check`).
+- *Camera.* `make`/`model` from the tags `com.apple.quicktime.make`/`.model`, `com.android.manufacturer`/`.model`, or `make`/`model`, into `camera_make`/`camera_model`, so the `camera_model` filter works.
+- *Date* (a claim with source `video_tags`, `second` precision, one per asset like `exif`). In this order: `com.apple.quicktime.creationdate` (local time with its offset: take the local time, store the offset in `utc_offset_minutes`); then `creation_time` of the format, then of the video stream. In MP4, MOV, M4V and 3GP files that value is UTC by the file format: turn it into wall-clock time in `MM_VIDEO_TIMEZONE` and store that zone's offset at that moment. In AVI, MKV, MTS and the others ffprobe reports the value as written, which is local time: take it as it is, offset null. Ignore values before 1980, the empty values of the formats (1904-01-01 and 1970-01-01) and values more than a day in the future. AVCHD files (`mts`, `m2ts`) usually show no date to ffprobe and fall back to names. Then the claims from the file and folder names exactly as for photos; the order of claims is human, `exif`, `video_tags`, `xmp`, file name, folder (`apply_asset_date`, 0017), and a camera that writes local time as UTC shifts by the zone's offset (known limit).
+- *Place* (a claim with source `video_gps`, status `auto`, one per asset like `exif_gps`, same upsert). From the tags `com.apple.quicktime.location.ISO6709`, `location` or `location-eng`, in ISO 6709 form (`+48.8584+002.2945+0035.000/`); ignore 0,0 and values out of range. A person's rejection and bulk places work as for GPS in photos (`asset_locations_source_status_check`, `undo_change`, 0017); `bulkSetLocation` must treat `video_gps` as GPS when it skips or replaces positions from the file (backend-core-dev, `backend/api/changes.py`).
+- An `.xmp` beside the file is read as for photos; `write_xmp` writes sidecars of videos as for photos (`clip.mp4.xmp`).
+- *Cannot be read* (ffprobe fails or finds no video stream): store the dates from the names, set `read_error = 'corrupt_video'` if `previews_at` is null, and finish normally, as for photos.
+- *No ffprobe* (`video_tools_available` false or the call fails to start): store the dates from the names, leave `metadata_at` null, and fail without retry with error code `video_tools_missing`; the start-up rule above runs it again later. A time-out is an I/O error: retried, no `read_error`.
+- `derive_tags` runs as for photos: season, time of day and `event` tags reach videos too.
+
+**Poster frames** (backend-core-dev, `make_previews`, `backend/core/previews.py`). One frame becomes `thumb` and `preview`, made, stored and named exactly like a photo's, so the grid and the viewer need nothing new. The frame is taken at 1.0 s, or at 0 when the duration is under 2 s or unknown:
+
+```
+ffmpeg -nostdin -hide_banner -loglevel error -ss <t> -i <file> -map 0:v:0 -frames:v 1 -an -sn
+       -vf "scale=iw*sar:ih,setsar=1,scale='min(1600,iw)':'min(1600,ih)':force_original_aspect_ratio=decrease"
+       -f image2pipe -c:v png -
+```
+
+ffmpeg turns the frame upright by itself (autorotate). libvips then makes the two WebP files from the PNG in memory, as for photos. If no frame comes at 1.0 s, try 0 once; if that fails too, set `read_error = 'corrupt_video'` and fail without retry with that code. A source that cannot be read, or a time-out (120 s), is retried and sets nothing. Missing ffmpeg: fail without retry with `video_tools_missing`, as above. `make_previews` queues no AI job for a video (the trigger `jobs_image_only` would abort the transaction). There is no `screen` or `full` image of a video: `getAssetImage` answers both with the `preview` as the final image, and nothing goes into the screen cache. Known limit: frames of HDR phone videos look pale, because there is no tone mapping. One ffmpeg process decodes one frame at a time (a few hundred MB at most for 4K HEVC), started by the job runner, which runs one job at a time.
+
+**No AI.** Videos get no `detect_faces`, `embed_image`, `describe_image`, `suggest_people` (for a photo) or `answer_question`; faces, search embeddings, AI descriptions and AI tags of a video are refused by the database (triggers `*_image_only`, 0017), which only catches mistakes: code leaves videos out with `asset_type = 'image'` before it queues anything. Places to change: `make_previews` and its queueing of AI jobs, `backend/core/requeue.py` (candidates), `reprocessAssets` (videos left out and counted in `skipped` for the three AI job types), `askQuestion` (409 `not_an_image`), and the AI result store in `backend/ai` (no change is expected, because no job for a video can exist; ai-pipeline-dev checks and adds a test). People counts, face groups and name suggestions never see videos. A person cannot be named on a video for now, because it has no faces. Search by meaning, `listSimilarAssets` and `getWorkerImage` never involve videos. Editing (`saveEdit`, `previewEdit`, `createDerivedAsset`) is for images only: a video is 409 `not_an_image`.
+
+**Playing** (backend-core-dev; `createStreamLink`, `streamVideo`). The app asks for a link and starts the player the user chose (VLC for now) with `http://<server>:8775/api/v1/stream/<token>/<file name>`. Plain HTTP on the home network is accepted (decided 2026-12-13); the link is the permission, because a player cannot send the app's Authorization header.
+
+- *Link.* 32 random bytes, base64url without padding (43 characters); `stream_links` stores only the SHA-256, with the session and the video, for 6 hours (at most 24 by a check). Ending the session (sign-out, password change, disabling the user, expiry clean-up) deletes its links by cascade. The daily clean-up deletes expired links. Members and the admin may play.
+- *Each request,* including every range request the player makes while seeking: one query finds the link by its hash and checks `expires_at`, the session's `expires_at`, `users.is_active` and that the video still has a visible file (the visibility condition of "Sources"). 401 for a bad link, 404 when hidden. Do not update `sessions.last_used_at` from here.
+- *File.* The first present, visible copy whose source is not in `unavailable_source_ids`, library copies first, then by ID; skip a copy whose size on disk differs from `asset_files.byte_size` (the next scan will see the change). Open it read only through the resolver; never write. 404 `file_missing`, 409 `library_unavailable`.
+- *Range.* One range per request, 206 with `Content-Range`; several ranges get the whole file (200); 416 `range_not_satisfiable` past the end; `If-Range` and a strong `ETag` (the content hash); HEAD answers the headers. Send 1 MiB chunks read in a worker thread; never read the whole file into memory.
+- *Logs.* The token is a password for 6 hours: the access log writes `/api/v1/stream/***/<name>`, and neither server nor app logs the full URL.
+- *Network.* While the server runs on the PC, a video read from the NAS crosses the network twice (NAS to server, server to the player on another computer); phone videos (10 to 20 Mbit/s) are well within the measured SMB speed, 4K at 100 Mbit/s is close to it. Once the server runs on the NAS, it crosses once.
+
+**Lists and counts** (backend-core-dev). `AssetFilter.media_kind` (`all`, the default, `image`, `video`) is `assets.asset_type = ...`; `video` uses the partial index `assets_video_timeline`. `getTimeline` adds `video_count` per bucket and `undated_video_count` (a `count(*) FILTER (WHERE asset_type = 'video')` in the same query). `Folder.asset_count` counts photos and videos. `getScanReport`, `listScans` and `by_source` add `videos_added` and `videos_changed`, the videos among `photos_added` and `photos_changed`, from the same query. `AssetSummary` adds `duration_ms`; `AssetDetail.video` holds duration, codecs and `rotation` (from `orientation`: 1, 6, 3, 8 give 0, 90, 180, 270). Search by text finds videos like photos (tags, places, descriptions, file and folder names); they are never in the groups that need faces or meaning.
+
+**App** (desktop-ui-dev). Tiles show the poster with a play mark and the duration ("0:42"). The viewer shows the poster with a play button; Enter or the button calls `createStreamLink` and starts the player; no faces panel, "Find similar", editors or "Ask" for videos. The player is set in the app's settings like the external editors (default: VLC's usual install path if it exists); if it is missing, the app says so and opens the setting. The full URL is never logged. A filter control offers Photos, Videos, Both (`media_kind`, default Both), and saved views keep it. Wording of counts from `getTimeline`: only photos, "120 photos"; only videos, "8 videos"; both, "128 items" (the details can add "8 videos"). The scan notice uses `videos_added`: "12 new photos and 3 videos, 2 changed". The slideshow and the screensaver send `media_kind: image`, so they skip videos. `corrupt_video` shows "This video's picture cannot be made" and still offers Play. While `Status.video_tools_available` is false the admin sees "Install ffmpeg on the server to show video pictures".
+
+**Search scenarios** (agents.md section 8). The existing scenarios have no videos and `media_kind` defaults to `all`, so their exact results must not change; they run after this change on the server and in the app. Videos are added only in new scenarios, each with exact counts and files: a tag shared by photos and a video (text search lists both, the video by tag); `media_kind` `image` and `video` with the same query and with `queryAssets`/`getTimeline` counts (`video_count`); a word that matches only by meaning (no video); a search of only names and `person_any` (no video); a video found by file name and by folder name; a hidden `[Originals]` video (never found); `found_by_scans` with a video added and one changed (`videos_added`, `videos_changed`).
+
+**Who does what.**
+
+| Agent | Work |
+|---|---|
+| nas-sync-engineer | File types and MIME types, `asset_type` on insert, ffprobe metadata, date and place claims, tests with synthetic clips made by ffmpeg (`testsrc`, with rotation, creation time and location tags) |
+| backend-core-dev | Settings and the start-up check, `Status.video_tools_available`, poster frames in `make_previews`, the healing queue, AI exclusions in `requeue` and `reprocessAssets`, `askQuestion` and editing refusals, `media_kind`, timeline and scan counts, `AssetSummary`/`AssetDetail` fields, `getAssetImage` rules, stream links and `streamVideo`, log redaction, clean-up, `bulkSetLocation` with `video_gps`, search scenarios on the server |
+| ai-pipeline-dev | Check that `backend/ai` queues nothing for videos and that the store refuses nothing it should accept; a test |
+| desktop-ui-dev | Tiles, viewer and player launch, the player setting, the filter, wording, scan notice, slideshow and screensaver, `corrupt_video` and tool messages, app search scenarios |
+
 ## Images and caching
 
 | Variant | Size (long side) | Made | Stored |
@@ -268,7 +351,7 @@ The interval is a server setting, not part of the contract. A failed weekly scan
 | `screen` | 2560 px WebP | On demand, the first time a client asks | `<data_dir>/screen`, an LRU cache of `MM_SCREEN_CACHE_GB` (default 20, about 30,000 photos) |
 | `full`, `original` | Full size | Read from the file on every request | Not stored |
 
-All rendered variants are upright (EXIF orientation applied), converted to sRGB, stripped of metadata and never enlarged.
+All rendered variants are upright (EXIF orientation applied), converted to sRGB, stripped of metadata and never enlarged. A video has only `thumb` and `preview`, made from a poster frame; `screen` and `full` answer with the preview ("Videos").
 
 **Screen images** (backend-core-dev). Path `<data_dir>/screen/<hash[0:2]>/<hash[2:4]>/<hash>.2560.webp`; edited versions come later from `backend/editor/` and add the edit version to the name. To make one, open the original (either root) and use libvips `thumbnail` with shrink-on-load and `size=down`, then WebP at quality about 80; write to a temporary name and rename. In the API process:
 
@@ -301,8 +384,8 @@ A runner uses only the SQL functions: `enqueue_job`, `claim_jobs`, `heartbeat_jo
 | Job type | Runs on | `dedupe_key` | Enqueued by |
 |---|---|---|---|
 | `scan_library` | NAS | `library` (several sources), `source:<id>` (one whole source), or `folder:<source id>:<path key>` from the watcher | The weekly schedule ("Scans: schedule and report"), `startScan` (admin or member), `createSource` and `updateSource` ("Sources"), watcher |
-| `extract_metadata` | NAS | `asset:<id>` | New asset |
-| `make_previews` | NAS | `asset:<id>` | New asset |
+| `extract_metadata` | NAS | `asset:<id>` | New asset (images and videos; ffprobe for videos) |
+| `make_previews` | NAS | `asset:<id>` | New asset (a poster frame with ffmpeg for videos) |
 | `derive_tags` | NAS | `asset:<id>` | Any change of effective date or location; a file added, moved or renamed |
 | `write_xmp` | NAS | `asset:<id>` | A person changes the date, location, tags, description or edits; a copy of a photo that already has sidecars is added, moved or gone. Writes locally while the library is read-only ("Two roots") |
 | `move_files` | NAS | `request:<uuid>` | `moveFiles` |
@@ -310,7 +393,7 @@ A runner uses only the SQL functions: `enqueue_job`, `claim_jobs`, `heartbeat_jo
 | `suggest_people` | NAS (vector query) | `asset:<id>` or `person:<id>` | Faces stored; a face confirmed, rejected or cleared; people merged ("AI worker") |
 | `suggest_groups` | NAS (vector query) | `library` | Groups replaced; faces decided; people merged ("AI worker", "Suggested name of a group") |
 | `suggest_places` | NAS | `day:<date>` | Metadata stored; a location confirmed |
-| `detect_faces`, `embed_image`, `describe_image` | PC | `asset:<id>` (`asset:<id>:gemini`) | Previews ready (`describe_image` jobs wait in the queue until captions are built) |
+| `detect_faces`, `embed_image`, `describe_image` | PC | `asset:<id>` (`asset:<id>:gemini`) | Previews ready, images only (`describe_image` jobs wait in the queue until captions are built) |
 | `cluster_faces` | PC | `library` | The NAS runner, every 6 hours, if there are new undecided faces ("AI worker") |
 | `answer_question` | PC | `question:<id>` | `askQuestion` |
 | `embed_text` | PC | The text to embed: `mm_search_key(query)`, or `other_words` if people were recognised | `searchAssets`, when that text has no stored embedding |
@@ -548,7 +631,7 @@ Not undoable in this version, so the client asks before doing them: deleting a t
 - **`halfvec` indexes** over full `vector` columns halve index memory. Estimate: 200 to 250 MB for photo search, and about 150 to 200 MB for the two face indexes together (about 135,000 faces; a face is in one of them, by `decided_by`). Only search reads the photo index; the face indexes are read by background jobs.
 - **Request size:** 1 MiB for client JSON (the largest real requests, 1,000 IDs or 500 moves, are under 100 KB), 8 MiB on `/worker/*` (300 faces of 512 numbers are about 3 MB of JSON), 500 MiB for an uploaded derived file, streamed to disk rather than held in memory. Over the limit: 413 `payload_too_large`.
 - **Filter booleans:** `undated`, `favourite` and `unreadable` act only when true, so a client can send its checkbox state as it is; `has_location` works both ways; `missing: false` hides photos without files.
-- **Postponed:** videos (`asset_type` stays open to them), Hebrew captions, the Android viewer (the API stays free of desktop-only features).
+- **Postponed:** Hebrew captions, the Android viewer (the API stays free of desktop-only features). Videos were added on 2026-12-22 ("Videos"), without AI.
 
 ## Measurements (Phase 0)
 
@@ -567,7 +650,7 @@ Rejected: SigLIP int8 (its five nearest neighbours agreed with fp32 only 41% of 
 
 Calculated from these, for about 111,600 photos: faces and embeddings take about 72 hours of PC time, captions about 250 hours, and previews about 23 GB of disk. Preview speed on the NAS has not been measured.
 
-Not known yet: caption quality has not been confirmed by the user, and family recognition accuracy is untested.
+Not known yet: caption quality has not been confirmed by the user, and family recognition accuracy is untested. The number and total size of the videos in the library (needed to know how long their first scan takes) can be counted by a local script that reports only counts and bytes per extension.
 
 ## Verifying
 
@@ -599,5 +682,11 @@ For the user (Sources, 0016):
 5. The name of the first source is "Photo library" until the admin renames it. Another name?
 6. With one source the folder tree looks as before; with two or more, the sources are its top level. Or always show the source level?
 7. A source on a removable disk that is plugged in as another drive letter is a different folder; the admin points it again (`updateSource`). Acceptable?
+
+For the user (Videos, 0017):
+
+8. iPhones keep a 2 to 3 second clip beside each photo ("Live Photos", `IMG_1234.HEIC` and `IMG_1234.MOV`). Show these clips as videos of their own (the design now), or hide clips that sit beside a photo of the same name?
+9. The first check after the update finds every video already on the disks and announces them once ("2,000 new videos"), and reading each video once may take hours. Fine, or should that first import be silent?
+10. Phones store a video's time correctly. Some cameras store local time as if it were universal time; their videos would then be off by the difference between local and universal time (the date is rarely affected). Accept for now?
 
 Decided: years from 1997 with no upper limit; captions in English only for now. On 2026-12-13: roles and shared sets, plain HTTP ("Other decisions"); the search model ("AI rules"); moves on Windows ("Moving a file"); local files do not follow a moved photo ("Two roots").

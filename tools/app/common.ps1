@@ -27,6 +27,9 @@ $Defaults = @{
     DbPort      = [int](Get-ConfigValue 'DbPort' 55440)
     DbName      = (Get-ConfigValue 'DbName' 'mm_family')
     ApiPort     = [int](Get-ConfigValue 'ApiPort' 8775)
+    Ffmpeg      = (Get-ConfigValue 'FfmpegPath' (Join-Path $DataDir 'tools\ffmpeg\bin\ffmpeg.exe'))     # poster frames of videos
+    Ffprobe     = (Get-ConfigValue 'FfprobePath' (Join-Path $DataDir 'tools\ffmpeg\bin\ffprobe.exe'))   # metadata of videos
+    VideoTimezone = (Get-ConfigValue 'VideoTimezone' '')                                                    # IANA name; empty: this PC's zone
 }
 $Image      = 'pgvector/pgvector:pg16'
 $Venv       = Join-Path $DataDir 'venv-app'
@@ -205,6 +208,9 @@ function Set-AppEnvironment([hashtable]$S) {
     $env:MM_SCAN_SCHEDULE_ENABLED = 'true'
     $env:MM_SCAN_INTERVAL_DAYS = '7'
     $env:MM_ENQUEUE_AI_JOBS    = 'true'            # after previews: faces and search jobs for the AI worker
+    $env:MM_FFMPEG             = $S.Ffmpeg         # videos: poster frames (the server checks it at start)
+    $env:MM_FFPROBE            = $S.Ffprobe        # videos: duration, size, dates and places stored in the file
+    if ($S.VideoTimezone) { $env:MM_VIDEO_TIMEZONE = $S.VideoTimezone } else { Remove-Item Env:\MM_VIDEO_TIMEZONE -ErrorAction SilentlyContinue }
     $env:PYTHONIOENCODING      = 'utf-8'
     New-Item -ItemType Directory -Force $S.OutputRoot, $S.AppDataDir, (Join-Path $S.AppDataDir 'logs') | Out-Null
 }

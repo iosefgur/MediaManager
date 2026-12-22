@@ -47,6 +47,15 @@ def hidden_sql(asset_column: str) -> str:
     return HIDDEN_SQL.format(a=asset_column)
 
 
+async def _require_image(conn: AsyncConnection, asset_id: int, what: str) -> None:
+    """Videos get no AI (architecture.md, "Videos"): refuse before the database triggers have to."""
+    kind = (
+        await conn.execute(text("SELECT asset_type FROM assets WHERE id = :a"), {"a": asset_id})
+    ).scalar_one_or_none()
+    if kind == "video":
+        raise ResultInvalid(f"{what} are not made for videos")
+
+
 # ------------------------------------------------------------------ faces again
 
 
@@ -89,6 +98,7 @@ async def store_detect_faces(
     """Apply a `detect_faces` result. Matched faces keep their names, suggestions and group."""
     if not isinstance(faces, list) or len(faces) > MAX_FACES:
         raise ResultInvalid(f"at most {MAX_FACES} faces")
+    await _require_image(conn, asset_id, "faces")
     parsed = []
     for f in faces:
         try:
@@ -180,6 +190,7 @@ async def store_embed_image(
     conn: AsyncConnection, asset_id: int, model_id: int, embedding: list[float]
 ) -> None:
     emb = check_embedding(embedding, EMBEDDING_DIMS)
+    await _require_image(conn, asset_id, "search embeddings")
     await conn.execute(
         text(
             "INSERT INTO asset_embeddings (asset_id, model_id, embedding)"

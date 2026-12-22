@@ -11,10 +11,17 @@ export interface TimelineData {
   undated: number;
   /** Buckets plus undated: the number of photos the list holds. */
   total: number;
+  /** The videos among `total`. */
+  videos?: number;
 }
 
-export function sumTimeline(buckets: { period: string; count: number }[], undated: number): TimelineData {
-  return { buckets, undated, total: buckets.reduce((n, b) => n + b.count, undated) };
+export function sumTimeline(buckets: { period: string; count: number; video_count?: number }[], undated: number, undatedVideos = 0): TimelineData {
+  return {
+    buckets: buckets.map((b) => ({ period: b.period, count: b.count })),
+    undated,
+    total: buckets.reduce((n, b) => n + b.count, undated),
+    videos: buckets.reduce((n, b) => n + (b.video_count ?? 0), undatedVideos),
+  };
 }
 
 /**
@@ -34,7 +41,7 @@ export function useTimeline(filter: AssetFilter, enabled: boolean, epoch: number
     call(api.POST('/assets/timeline', { body: { filter: normalizeFilter(filter), group_by: 'month' }, signal: controller.signal }))
       .then((r) => {
         setFailure(null);
-        setData({ key, value: sumTimeline(r.buckets.map((b) => ({ period: b.period, count: b.count })), r.undated_count) });
+        setData({ key, value: sumTimeline(r.buckets, r.undated_count, r.undated_video_count) });
       })
       .catch((e) => {
         if (!isAbort(e)) {

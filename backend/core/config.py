@@ -50,3 +50,9 @@ class Settings(BaseSettings):
     preview_max_pixels: int = 300_000_000
     preview_max_pixels_fallback: int = 64_000_000
     enqueue_ai_jobs: bool = True  # after previews: detect_faces, embed_image, describe_image
+
+    # Videos (docs/architecture.md, "Videos"): separate programs, called with a time limit.
+    ffmpeg: str = r"D:\MediaManagerData\tools\ffmpeg\bin\ffmpeg.exe"  # poster frames
+    ffprobe: str = r"D:\MediaManagerData\tools\ffmpeg\bin\ffprobe.exe"  # metadata
+    # IANA name for the UTC creation time of MP4/QuickTime files; empty: the server's own zone.
+    video_timezone: str = ""

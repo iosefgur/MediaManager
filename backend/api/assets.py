@@ -206,6 +206,7 @@ async def get_timeline(body: TimelineBody, user: User, engine: Engine) -> dict:
             await conn.execute(
                 text(
                     f"SELECT to_char(a.taken_at, '{fmt}') AS period, count(*) AS count,"
+                    " count(*) FILTER (WHERE a.asset_type = 'video') AS video_count,"
                     " (array_agg(a.id ORDER BY a.taken_at DESC, a.id DESC))[1] AS cover"
                     f" FROM assets a {SUMMARY_JOIN} WHERE {cond} AND a.taken_at IS NOT NULL"
                     " GROUP BY 1 ORDER BY 1 DESC"
@@ -216,22 +217,30 @@ async def get_timeline(body: TimelineBody, user: User, engine: Engine) -> dict:
         undated = (
             await conn.execute(
                 text(
-                    f"SELECT count(*) FROM assets a {SUMMARY_JOIN}"
-                    f" WHERE {cond} AND a.taken_at IS NULL"
+                    "SELECT count(*) AS n, count(*) FILTER (WHERE a.asset_type = 'video') AS videos"
+                    f" FROM assets a {SUMMARY_JOIN} WHERE {cond} AND a.taken_at IS NULL"
                 ),
                 p,
             )
-        ).scalar_one()
+        ).one()
     return {
         "buckets": [
-            {"period": r["period"], "count": r["count"], "cover_asset_id": r["cover"]}
+            {
+                "period": r["period"],
+                "count": r["count"],
+                "video_count": r["video_count"],
+                "cover_asset_id": r["cover"],
+            }
             for r in rows
         ],
-        "undated_count": undated,
+        "undated_count": undated.n,
+        "undated_video_count": undated.videos,
     }
 
 
 # ---- One asset
+
+_ROTATION = {1: 0, 6: 90, 3: 180, 8: 270}  # EXIF orientation of a video to degrees clockwise
 
 _PLACES_SQL = """
 WITH RECURSIVE up(root, pid, depth) AS (
@@ -272,7 +281,8 @@ async def load_asset_detail(
                 " a.camera_make, a.camera_model, a.lens_model, a.iso, a.f_number,"
                 " a.exposure_seconds, a.focal_length_mm, a.taken_source, a.lat, a.lon,"
                 " a.location_is_approximate, a.location_source, a.place_id,"
-                " a.derived_from_id, a.derivation_kind, a.replaces_id"
+                " a.derived_from_id, a.derivation_kind, a.replaces_id,"
+                " a.orientation, a.video_codec, a.audio_codec"
                 f" FROM assets a {SUMMARY_JOIN} WHERE a.id = :id"
             ),
             {"id": asset_id, "uid": user_id},
@@ -384,6 +394,14 @@ async def load_asset_detail(
             "f_number": a["f_number"],
             "exposure_seconds": a["exposure_seconds"],
             "focal_length_mm": a["focal_length_mm"],
+        },
+        "video": None
+        if a["asset_type"] != "video"
+        else {
+            "duration_ms": a["duration_ms"],
+            "video_codec": a["video_codec"],
+            "audio_codec": a["audio_codec"],
+            "rotation": _ROTATION.get(a["orientation"], 0),
         },
         "taken_source": a["taken_source"],
         "location": location,
@@ -518,14 +536,14 @@ async def get_asset_image(
     engine: Engine,
     settings: Config,
     user: User,
-    variant: Annotated[Literal["thumb", "preview", "full", "original"], Query()],
+    variant: Annotated[Literal["thumb", "preview", "screen", "full", "original"], Query()],
     edit_version: Annotated[int | None, Query(ge=0, le=2_147_483_647)] = None,
 ) -> Response:
     async with engine.connect() as conn:
         a = (
             await conn.execute(
                 text(
-                    "SELECT content_hash, mime_type, byte_size, read_error,"
+                    "SELECT content_hash, mime_type, byte_size, read_error, asset_type,"
                     " coalesce((SELECT max(version) FROM photo_edit_history h"
                     " WHERE h.asset_id = a.id), 0) AS current_version,"
                     f" {hidden_asset('a')} AS hidden FROM assets a WHERE id = :id"
@@ -539,6 +557,12 @@ async def get_asset_image(
     wanted = a["current_version"] if edit_version is None else edit_version
     if wanted > a["current_version"]:
         raise ApiError(404, "not_found", "no such edit version")
+    video = a["asset_type"] == "video"
+    stand_in = video and variant in ("screen", "full")  # a video has only thumb and preview
+    if variant == "screen" and not video:
+        raise ApiError(422, "validation_failed", "the screen variant is not available yet")
+    if stand_in:
+        variant = "preview"
     if variant != "original" and wanted > 0:
         # Edited renderings belong to backend/editor; until it exists they are never ready.
         raise ApiError(404, "preview_not_ready", "this edit version is not rendered yet")
@@ -546,6 +570,8 @@ async def get_asset_image(
         raise ApiError(404, "image_unreadable", "the image cannot be decoded")
     digest = bytes(a["content_hash"]).hex()
     headers = _cache(edit_version)
+    if stand_in:
+        headers["X-Image-Variant"] = "preview"
 
     if variant in ("thumb", "preview"):
         path = preview_path(settings.data_dir, digest, variant)

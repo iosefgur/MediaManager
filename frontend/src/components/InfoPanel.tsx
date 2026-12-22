@@ -6,6 +6,7 @@ import type { AssetDetail, AssetTag, Face, Person, Tag } from '../api/types';
 import { decideFaces } from '../data/people';
 import { t, type StringKey } from '../i18n/strings';
 import { baseName, formatBytes, formatTaken } from '../lib/format';
+import { formatDuration } from '../lib/video';
 import { sourceName, useNames } from '../state/names';
 import { toastError } from '../state/toast';
 import { FaceThumb, PersonPicker } from './FaceParts';
@@ -140,7 +141,17 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
           {asset.width && asset.height ? `${asset.width} × ${asset.height}, ` : ''}
           {formatBytes(asset.byte_size)}, {asset.mime_type}
         </p>
-        {asset.read_error && <p className="warn">{t('unreadable')}</p>}
+        {asset.read_error && <p className="warn">{asset.read_error === 'corrupt_video' ? t('videoPictureFailed') : t('unreadable')}</p>}
+        {asset.video && (
+          <p className="meta" data-testid="info-video" dir="auto">
+            {[
+              formatDuration(asset.video.duration_ms) ? `${t('infoDuration')} ${formatDuration(asset.video.duration_ms)}` : null,
+              asset.video.video_codec ? `${t('infoVideoCodec')} ${asset.video.video_codec}` : null,
+              `${t('infoAudioCodec')} ${asset.video.audio_codec ?? t('infoNoSound')}`,
+              asset.video.rotation ? t('infoTurned', { degrees: asset.video.rotation }) : null,
+            ].filter(Boolean).join(', ')}
+          </p>
+        )}
       </section>
 
       <section>

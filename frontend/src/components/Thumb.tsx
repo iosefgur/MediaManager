@@ -4,6 +4,7 @@ import type { AssetSummary } from '../api/types';
 import { thumbs } from '../data/images';
 import { t } from '../i18n/strings';
 import type { ThumbResult } from '../lib/thumbs';
+import { formatDuration, isVideo } from '../lib/video';
 import { useLive } from '../state/events';
 
 /** Why a photo has no picture to show. */
@@ -42,13 +43,31 @@ export const Thumb = memo(function Thumb({ asset }: { asset: AssetSummary }) {
     return thumbs.request(id, version, setResult);
   }, [id, version, ready, readError, changedAt]);
 
+  const video = isVideo(asset);
+  const length = video ? formatDuration(asset.duration_ms) : null;
+  // A play mark and the length on a video's picture; the picture itself is a poster frame.
+  const mark = video ? (
+    <span className="video-mark" data-testid="video-mark" aria-hidden="true">
+      {!readError && <span className="video-play">▶</span>}
+      {length && <span className="video-length" dir="ltr" data-testid="video-length">{length}</span>}
+    </span>
+  ) : null;
+
   if (result?.state === 'ready') {
-    return <img className="thumb-img" src={result.url} alt="" draggable={false} />;
+    return (
+      <>
+        <img className="thumb-img" src={result.url} alt="" draggable={false} />
+        {mark}
+      </>
+    );
   }
   const text = placeholderText(result);
   return (
-    <div className={`thumb-ph ${result?.state ?? 'loading'}`} aria-hidden={text ? undefined : true}>
-      {text && <span dir="auto">{text}</span>}
-    </div>
+    <>
+      <div className={`thumb-ph ${result?.state ?? 'loading'}`} aria-hidden={text ? undefined : true}>
+        {text && <span dir="auto">{text}</span>}
+      </div>
+      {mark}
+    </>
   );
 });

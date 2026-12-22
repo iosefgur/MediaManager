@@ -168,8 +168,8 @@ describe('notice and status by source', () => {
     useNames.getState().addFolders([...TWO['null']!]);
     useScanNotice.setState({
       notice: {
-        after: 4, through: 6, added: 12, changed: 3, processing: 0,
-        bySource: [{ source_id: 1, photos_added: 10, photos_changed: 3 }, { source_id: 2, photos_added: 2, photos_changed: 0 }],
+        after: 4, through: 6, added: 12, changed: 3, processing: 0, videosAdded: 0, videosChanged: 0,
+        bySource: [{ source_id: 1, photos_added: 10, photos_changed: 3, videos_added: 0, videos_changed: 0 }, { source_id: 2, photos_added: 2, photos_changed: 0, videos_added: 0, videos_changed: 0 }],
       },
     });
     render(<ScanNotice />);
@@ -182,7 +182,7 @@ describe('notice and status by source', () => {
   });
 
   it('keeps the plain notice for one source', () => {
-    useScanNotice.setState({ notice: { after: 4, through: 6, added: 12, changed: 3, processing: 0, bySource: [{ source_id: 1, photos_added: 12, photos_changed: 3 }] } });
+    useScanNotice.setState({ notice: { after: 4, through: 6, added: 12, changed: 3, processing: 0, videosAdded: 0, videosChanged: 0, bySource: [{ source_id: 1, photos_added: 12, photos_changed: 3, videos_added: 0, videos_changed: 0 }] } });
     render(<ScanNotice />);
     expect(screen.queryByTestId('scan-sources')).not.toBeInTheDocument();
     expect(screen.getByTestId('scan-notice')).toHaveTextContent('12 new photos, 3 changed');

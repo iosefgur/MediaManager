@@ -732,7 +732,8 @@ async def test_scenario_a_removed_source_hides_its_photos_and_adding_it_again_sh
         # the report counts only what is shown
         rep = (await client.get("/scans/report", headers=ann, params={"after": world["s1"] - 1})).json()
         assert (rep["photos_added"], rep["by_source"]) == (5, [{"source_id": world["first"], "photos_added": 5,
-                                                                "photos_changed": 0}])
+                                                                "photos_changed": 0,
+                                                                "videos_added": 0, "videos_changed": 0}])
         # members cannot touch it either
         r = await client.put(f"/assets/{world['b1']}/my-state", headers=ann, json={"rating": 3, "is_favourite": False})
         assert r.status_code == 404
@@ -771,8 +772,8 @@ async def test_scenario_scan_report_and_filter_by_source(client, users, world):
     rep = (await client.get("/scans/report", headers=ann, params={"after": world["s1"] - 1})).json()
     assert (rep["through_scan_id"], rep["photos_added"], rep["photos_changed"]) == (world["s2"], 8, 0)  # bo is hidden
     assert rep["by_source"] == [
-        {"source_id": world["first"], "photos_added": 5, "photos_changed": 0},
-        {"source_id": world["orch"], "photos_added": 3, "photos_changed": 0}]
+        {"source_id": world["first"], "photos_added": 5, "photos_changed": 0, "videos_added": 0, "videos_changed": 0},
+        {"source_id": world["orch"], "photos_added": 3, "photos_changed": 0, "videos_added": 0, "videos_changed": 0}]
     span = {"after": world["s1"] - 1, "through": world["s2"]}
     assert await found(client, users, world, {"found_by_scans": span}) == ["a1", "a2", "a3", "a4", "ab", "b1", "b2", "b3"]
     assert await found(client, users, world, {"found_by_scans": {**span, "source_id": world["orch"]}}) == [

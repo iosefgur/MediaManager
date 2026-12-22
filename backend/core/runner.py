@@ -259,6 +259,7 @@ async def clean_history(engine: AsyncEngine) -> None:
                 "        (SELECT u.id FROM fs_batches u WHERE u.undoes_id = b.id)))"
             )
         )
+        await conn.execute(text("DELETE FROM stream_links WHERE expires_at < now()"))
         await conn.execute(text("DELETE FROM changes WHERE created_at < now() - interval '30 days'"))
         await conn.execute(text("DELETE FROM sets WHERE deleted_at < now() - interval '30 days'"))
         await conn.execute(text("DELETE FROM saved_views WHERE deleted_at < now() - interval '30 days'"))

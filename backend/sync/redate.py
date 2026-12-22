@@ -2,10 +2,10 @@
 
 Use it after the date rules changed. It only queues `extract_metadata` jobs (the job runner, i.e.
 the server or `backend.core.cli scan --wait`, does the reading); each job rewrites the automatic
-claims (exif, xmp, file name, folder) and removes the ones the rules no longer accept. Dates that
+claims (exif, video_tags, xmp, file name, folder) and removes the ones the rules no longer accept. Dates that
 a person set are never touched: they live in `asset_dates` rows with source 'human'.
 
-  python -m backend.sync.redate            photos that have an exif, xmp or file-name date
+  python -m backend.sync.redate            photos and videos that have a file date
   python -m backend.sync.redate --all      every photo that has a file on disk
   python -m backend.sync.redate --asset 6  one photo
 
@@ -31,7 +31,7 @@ async def requeue(engine: AsyncEngine, *, all_assets: bool = False, asset_id: in
     else:
         where = (
             f"{_PRESENT} AND EXISTS (SELECT 1 FROM asset_dates d WHERE d.asset_id = a.id"  # noqa: S608 - constants only
-            " AND d.source IN ('exif', 'xmp', 'file_name') AND d.status = 'auto')"
+            " AND d.source IN ('exif', 'video_tags', 'xmp', 'file_name') AND d.status = 'auto')"
         )
         params = {}
     async with engine.begin() as conn:

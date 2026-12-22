@@ -134,6 +134,26 @@ def _render_vips(f: BinaryIO, data_dir: Path, digest: str, max_pixels: int) -> t
     return width, height
 
 
+def render_poster(png: bytes, data_dir: Path, content_hash: bytes) -> None:
+    """Both previews of a video from one poster frame (PNG bytes, already upright and at most
+    1600 px, made by ffmpeg): stored and named exactly like a photo's."""
+    configure_vips()
+    digest = content_hash.hex()
+    try:
+        big = pyvips.Image.thumbnail_buffer(
+            png, SIZES["preview"], height=SIZES["preview"], size="down", export_profile="srgb"
+        ).copy_memory()
+        small = big.thumbnail_image(SIZES["thumb"], height=SIZES["thumb"], size="down", no_rotate=True)
+        for variant, image in (("preview", big), ("thumb", small)):
+            quality = _QUALITY[variant]
+            _write_atomic(
+                preview_path(data_dir, digest, variant),
+                lambda p, image=image, q=quality: image.webpsave(p, Q=q, effort=4, **_NO_METADATA),
+            )
+    except pyvips.Error as exc:
+        raise PreviewError("corrupt_video") from exc
+
+
 def _to_srgb(image: Image.Image) -> Image.Image:
     icc = image.info.get("icc_profile")
     if icc and image.mode in ("RGB", "RGBA", "L", "CMYK"):

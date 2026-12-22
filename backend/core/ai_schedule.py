@@ -17,7 +17,7 @@ _NEW_FACES_SQL = f"""
 SELECT EXISTS (
   SELECT 1 FROM faces f JOIN assets a ON a.id = f.asset_id
   WHERE f.model_id = (SELECT id FROM ai_models WHERE kind = 'face' AND is_active)
-    AND f.decided_by IS NULL
+    AND f.decided_by IS NULL AND a.asset_type = 'image'
     AND EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = a.id AND {visible_file('vf')})
     AND f.created_at > greatest(
           coalesce((SELECT max(started_at) FROM jobs WHERE job_type = 'cluster_faces' AND status = 'done'),

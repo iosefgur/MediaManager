@@ -74,7 +74,7 @@ export function Admin({ onClose }: { onClose: () => void }) {
     }
   }
 
-  type Row = Omit<ScanListItem, 'photos_added' | 'photos_changed'> & { photos_added?: number | null; photos_changed?: number | null };
+  type Row = Omit<ScanListItem, 'photos_added' | 'photos_changed' | 'videos_added' | 'videos_changed'> & { photos_added?: number | null; photos_changed?: number | null; videos_added?: number | null; videos_changed?: number | null };
   // A live update carries no photo counts; keep the listed ones until the list is loaded again.
   const rows: Row[] = (scans.data ?? []).map((s) => (live && live.id === s.id && live.status === 'running' ? { ...s, ...live } : s));
   if (live && !rows.some((s) => s.id === live.id)) rows.unshift(live);

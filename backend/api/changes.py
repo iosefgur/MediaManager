@@ -163,7 +163,7 @@ async def bulk_set_location(body: BulkLocationBody, user: User, engine: Engine) 
                     " EXISTS (SELECT 1 FROM asset_locations l WHERE l.asset_id = a"
                     "   AND l.status = 'confirmed') AS human,"
                     " EXISTS (SELECT 1 FROM asset_locations l WHERE l.asset_id = a"
-                    "   AND l.source IN ('exif_gps', 'xmp') AND l.status = 'auto') AS gps"
+                    "   AND l.source IN ('exif_gps', 'video_gps', 'xmp') AND l.status = 'auto') AS gps"
                     " FROM unnest(CAST(:ids AS bigint[])) AS a"
                 ),
                 {"ids": ids},
@@ -208,7 +208,7 @@ async def bulk_set_location(body: BulkLocationBody, user: User, engine: Engine) 
                     "UPDATE asset_locations SET status = 'rejected', decided_by = :u,"
                     " decided_at = clock_timestamp(), batch_id = :c"
                     " WHERE asset_id = ANY(CAST(:ids AS bigint[]))"
-                    " AND source IN ('exif_gps', 'xmp') AND status = 'auto'"
+                    " AND source IN ('exif_gps', 'video_gps', 'xmp') AND status = 'auto'"
                 ),
                 {"u": user.id, "c": change_id, "ids": targets},
             )

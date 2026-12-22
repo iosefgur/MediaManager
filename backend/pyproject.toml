@@ -16,6 +16,7 @@ dependencies = [
   "pillow>=10.4",
   "blake3>=0.4",
   "watchdog>=4.0",
+  "tzdata>=2024.1",  # zoneinfo on Windows (MM_VIDEO_TIMEZONE)
 ]
 
 [project.optional-dependencies]

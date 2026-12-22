@@ -43,7 +43,7 @@ _MIME_BY_FORMAT = {
 
 @dataclass(frozen=True)
 class DateClaim:
-    source: str  # exif | xmp | file_name | folder
+    source: str  # exif | video_tags | xmp | file_name | folder
     taken_at: datetime
     precision: str  # year | month | day | minute | second
     utc_offset_minutes: int | None = None
@@ -51,7 +51,7 @@ class DateClaim:
 
 @dataclass(frozen=True)
 class LocationClaim:
-    source: str  # exif_gps | xmp
+    source: str  # exif_gps | video_gps | xmp
     lat: float
     lon: float
 
@@ -69,6 +69,9 @@ class Metadata:
     f_number: float | None = None
     exposure_seconds: float | None = None
     focal_length_mm: float | None = None
+    duration_ms: int | None = None  # videos only (ffprobe)
+    video_codec: str | None = None
+    audio_codec: str | None = None
     dates: list[DateClaim] = field(default_factory=list)
     locations: list[LocationClaim] = field(default_factory=list)
     readable: bool = False  # False: the image could not be opened at all
@@ -485,7 +488,6 @@ def read_metadata(f: BinaryIO, relative_path: str, *, now: datetime | None = Non
             md.readable = False
 
     folder_year = folder_year_of(relative_path)
-    name = relative_path.rsplit("/", 1)[-1]
 
     if exif is not None:
         _read_exif(exif, md, now, folder_year)
@@ -500,6 +502,14 @@ def read_metadata(f: BinaryIO, relative_path: str, *, now: datetime | None = Non
     if md.width and md.height and md.orientation in (5, 6, 7, 8):
         md.width, md.height = md.height, md.width
 
+    _add_path_claims(md, relative_path, now)
+    return md
+
+
+def _add_path_claims(md: Metadata, relative_path: str, now: datetime) -> None:
+    """Add the file-name and folder date claims, then drop the file's own claims that lie after the
+    folder's period. Shared by photos and videos."""
+    name = relative_path.rsplit("/", 1)[-1]
     folder = date_from_folders(relative_path, now)
     for source, found in (("file_name", date_from_file_name(name)), ("folder", folder)):
         if found and plausible(found[0], now):
@@ -510,7 +520,6 @@ def read_metadata(f: BinaryIO, relative_path: str, *, now: datetime | None = Non
         md.dates = [
             c for c in md.dates if c.source == "folder" or not after_folder_period(c.taken_at, *folder)
         ]
-    return md
 
 
 FOLDER_GRACE = timedelta(days=14)  # New Year parties, photos taken after midnight or the day after
@@ -717,3 +726,74 @@ async def store_metadata(conn: AsyncConnection, asset_id: int, md: Metadata) -> 
             ),
             {"a": asset_id, "s": source, "la": loc.lat, "lo": loc.lon},
         )
+
+
+async def store_video_metadata(conn: AsyncConnection, asset_id: int, md: Metadata) -> None:
+    """The video form of `store_metadata`: columns from ffprobe, then the claims. The MIME type is not
+    touched (it follows the extension and `assets_mime_kind_check` ties it to the type). Claims of a
+    source that disappeared are removed, a person's decisions never; `exif` claims do not exist for
+    a video and are left alone."""
+    await conn.execute(
+        text(
+            """UPDATE assets SET width = :w, height = :h, orientation = :o,
+                      camera_make = :mk, camera_model = :md,
+                      duration_ms = :dur, video_codec = :vc, audio_codec = :ac, metadata_at = now()
+               WHERE id = :id AND asset_type = 'video'"""
+        ),
+        {
+            "id": asset_id,
+            "w": md.width,
+            "h": md.height,
+            "o": md.orientation,
+            "mk": md.camera_make,
+            "md": md.camera_model,
+            "dur": md.duration_ms,
+            "vc": md.video_codec,
+            "ac": md.audio_codec,
+        },
+    )
+    by_source = {c.source: c for c in md.dates}
+    for source in ("video_tags", "xmp", "file_name", "folder"):
+        c = by_source.get(source)
+        if c is None:
+            await conn.execute(
+                text("DELETE FROM asset_dates WHERE asset_id = :a AND source = :s AND status = 'auto'"),
+                {"a": asset_id, "s": source},
+            )
+            continue
+        await _upsert_date(conn, asset_id, c)
+    loc_by_source = {c.source: c for c in md.locations}
+    for source in ("video_gps", "xmp"):
+        loc = loc_by_source.get(source)
+        if loc is None:
+            await conn.execute(
+                text("DELETE FROM asset_locations WHERE asset_id = :a AND source = :s AND status = 'auto'"),
+                {"a": asset_id, "s": source},
+            )
+            continue
+        await conn.execute(
+            text(
+                """INSERT INTO asset_locations (asset_id, source, lat, lon, status)
+                   VALUES (:a, :s, :la, :lo, 'auto')
+                   ON CONFLICT (asset_id, source) WHERE source IN ('exif_gps', 'video_gps', 'xmp') DO UPDATE
+                     SET lat = EXCLUDED.lat, lon = EXCLUDED.lon
+                     WHERE asset_locations.status = 'auto'
+                       AND (asset_locations.lat, asset_locations.lon) IS DISTINCT FROM (EXCLUDED.lat, EXCLUDED.lon)"""
+            ),
+            {"a": asset_id, "s": source, "la": loc.lat, "lo": loc.lon},
+        )
+
+
+async def store_unreadable_video(conn: AsyncConnection, asset_id: int, relative_paths: list[str], now: datetime) -> None:
+    """ffprobe could not read the video: keep the dates from the names, mark it `corrupt_video` while
+    no poster frame exists (`make_previews` clears the mark if it does make one), and note that the
+    metadata was tried. Columns and claims from an earlier good read are left as they are."""
+    await store_path_dates(conn, asset_id, relative_paths, now)
+    await conn.execute(
+        text(
+            """UPDATE assets SET metadata_at = now(),
+                      read_error = CASE WHEN previews_at IS NULL THEN 'corrupt_video' ELSE read_error END
+               WHERE id = :id AND asset_type = 'video'"""
+        ),
+        {"id": asset_id},
+    )

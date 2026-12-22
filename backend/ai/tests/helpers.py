@@ -101,14 +101,18 @@ async def _folder(conn, name: str | None) -> int:
     ).scalar_one()
 
 
-async def make_asset(conn, hidden: bool = False) -> int:
+async def make_asset(conn, hidden: bool = False, video: bool = False) -> int:
     aid = (
         await conn.execute(
             text(
-                "INSERT INTO assets (content_hash, byte_size, mime_type) VALUES (:h, 5, 'image/jpeg')"
-                " RETURNING id"
+                "INSERT INTO assets (content_hash, byte_size, mime_type, asset_type)"
+                " VALUES (:h, 5, :mt, :t) RETURNING id"
             ),
-            {"h": os.urandom(32)},
+            {
+                "h": os.urandom(32),
+                "mt": "video/mp4" if video else "image/jpeg",
+                "t": "video" if video else "image",
+            },
         )
     ).scalar_one()
     folder = await _folder(conn, "[Originals]" if hidden else None)
