@@ -6,7 +6,7 @@ import { useBrowse } from '../state/browse';
 import { showMenuAt, type MenuItem } from '../state/contextMenu';
 import { useGroupCounts } from '../state/faceGroups';
 import { goBack, goForward, useNav } from '../state/nav';
-import { folderTrail, useNames } from '../state/names';
+import { folderPath, useNames } from '../state/names';
 import { startCheck } from '../state/scanReport';
 import { useLive } from '../state/events';
 import { useSession } from '../state/session';
@@ -33,6 +33,7 @@ function Breadcrumb() {
   const setMode = useBrowse((s) => s.setMode);
   const closeSet = useBrowse((s) => s.closeSet);
   const folders = useNames((s) => s.folders);
+  const sourceCount = useNames((s) => s.sourceCount);
   const sets = useNames((s) => s.sets);
   const scope = useSearchScope();
 
@@ -55,7 +56,7 @@ function Breadcrumb() {
     text = sets[setId] ?? t('tabSets');
     leave = { label: t('leaveSet'), run: closeSet };
   } else if (folderId !== undefined) {
-    const trail = folderTrail(folders, folderId);
+    const trail = folderPath(folders, folderId, sourceCount);
     text = trail.length > 0 ? trail.join(' › ') : t('tabFolders');
   } else text = t('allPhotos');
 
@@ -126,6 +127,7 @@ export function Header() {
   function accountMenu(): MenuItem[] {
     return [
       ...(user?.role === 'admin' ? [{ id: 'acct-settings', label: t('settingsEditors'), onSelect: () => useUi.getState().openSettings('editors') }] : []),
+      ...(user?.role === 'admin' ? [{ id: 'acct-sources', label: t('settingsSources'), onSelect: () => useUi.getState().openSettings('sources') }] : []),
       { id: 'acct-scan', label: t('scanCheck'), disabled: useLive.getState().scan?.status === 'running', onSelect: () => void startCheck() },
       { id: 'acct-pending', label: t('settingsPending'), onSelect: () => useUi.getState().openSettings('pending') },
       { id: 'acct-sep1', separator: true },

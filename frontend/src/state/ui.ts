@@ -4,7 +4,7 @@ import { create } from 'zustand';
 import { loadPrefs, savePrefs, type Prefs } from '../platform/prefs';
 import { setFullscreen } from '../platform/windowing';
 
-export type SettingsTab = 'editors' | 'pending';
+export type SettingsTab = 'editors' | 'sources' | 'pending';
 export type SidebarTab = 'folders' | 'timeline' | 'sets' | 'people' | 'views';
 
 /** Window-level view state: what is shown around the photos. The parts people choose are remembered. */

@@ -367,13 +367,13 @@ async def test_recovery_leaves_operations_alone_when_the_library_is_unreachable(
     await library(engine, settings)
     await _pending_op(engine, user_id)
     real = settings.library_root
-    settings.library_root = tmp_path / "gone"
+    hidden = tmp_path / "hidden"
+    real.rename(hidden)  # the share is gone
     assert (await recover_pending(engine, settings))["pending"] == 1
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    settings.library_root = empty
+    real.mkdir()  # the share is there but looks empty
     assert (await recover_pending(engine, settings))["pending"] == 1
-    settings.library_root = real
+    real.rmdir()
+    hidden.rename(real)
     settings.library_writable = False
     assert (await recover_pending(engine, settings))["pending"] == 1
     assert (await op_rows(engine))[0]["status"] == "pending"

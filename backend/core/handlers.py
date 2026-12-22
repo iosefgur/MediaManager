@@ -11,28 +11,30 @@ from sqlalchemy import text
 from backend.core.events import publish
 from backend.core.jobs import Handler, JobContext, JobError, enqueue
 from backend.core.previews import PreviewError, render_previews
+from backend.core.sources import open_original
+from backend.core.visibility import visible_file
 
 AI_JOBS = ("detect_faces", "embed_image", "describe_image")  # architecture.md: after previews
 READ_ERRORS = ("corrupt_image", "image_too_large")  # set assets.read_error; never retried
 _render_slot = asyncio.Semaphore(1)  # one decode at a time: memory and CPU of the NAS
 
 
-def _render(ctx: JobContext, relative_path: str, content_hash: bytes) -> tuple[int, int]:
-    from backend.sync.library import open_readonly  # reading goes through one module
-
+def _render(ctx: JobContext, loc, content_hash: bytes) -> tuple[int, int]:
     s = ctx.settings
-    with open_readonly(s, relative_path) as f:
+    with open_original(s, loc.source_path, loc.output_dir, loc.root, loc.relative_path) as f:
         return render_previews(
             f, s.data_dir, content_hash, s.preview_max_pixels, s.preview_max_pixels_fallback
         )
 
 
-def _roots_reachable(settings) -> bool:
-    """False when the library root (or a configured local output root) cannot be listed."""
-    roots = [settings.library_root]
+def _roots_reachable(settings, loc) -> bool:
+    """False when the source folder (or the output folder of a local file) cannot be listed."""
+    roots = [Path(loc.source_path)] if loc.root == "library" and loc.source_path else []
     out = getattr(settings, "output_root", None)
-    if out:
+    if loc.root == "local" and out:
         roots.append(Path(out))
+    if not roots:
+        return False
     for root in roots:
         try:
             with os.scandir(root) as it:
@@ -52,12 +54,13 @@ async def make_previews(ctx: JobContext) -> None:
         paths = (
             await conn.execute(
                 text(
-                    "SELECT relative_path FROM asset_files"
-                    " WHERE asset_id = :id AND status = 'present' ORDER BY id"
+                    "SELECT f.relative_path, f.root, s.path AS source_path, s.output_dir"
+                    " FROM asset_files f JOIN sources s ON s.id = f.source_id"
+                    " WHERE f.asset_id = :id AND f.status = 'present' ORDER BY f.id"
                 ),
                 {"id": ctx.asset_id},
             )
-        ).scalars().all()
+        ).all()
     if asset is None:
         raise JobError("not_found", f"asset {ctx.asset_id} does not exist", retry=False)
     if not paths:
@@ -65,10 +68,10 @@ async def make_previews(ctx: JobContext) -> None:
 
     size: tuple[int, int] | None = None
     failure = JobError("file_missing", f"asset {ctx.asset_id}: no copy could be read", retry=False)
-    for path in paths:  # copies are identical, so the next one only helps with read problems
+    for loc in paths:  # copies are identical, so the next one only helps with read problems
         try:
             async with _render_slot:
-                size = await asyncio.to_thread(_render, ctx, path, bytes(asset.content_hash))
+                size = await asyncio.to_thread(_render, ctx, loc, bytes(asset.content_hash))
             break
         except PreviewError as exc:
             failure = JobError(exc.code, f"asset {ctx.asset_id}", retry=exc.retry)
@@ -81,7 +84,8 @@ async def make_previews(ctx: JobContext) -> None:
         except ValueError:  # the path left the library root
             failure = JobError("path_rejected", f"asset {ctx.asset_id}", retry=False)
             break
-    if size is None and failure.code == "file_missing" and not _roots_reachable(ctx.settings):
+    share_down = size is None and failure.code == "file_missing"
+    if share_down and not all(_roots_reachable(ctx.settings, loc) for loc in paths):
         # The share is down, not the file: try again later (normal retry delay, and `requeue`).
         failure = JobError("library_unavailable", f"asset {ctx.asset_id}: library not reachable", retry=True)
     if size is None:
@@ -114,8 +118,9 @@ async def make_previews(ctx: JobContext) -> None:
         hidden = (
             await conn.execute(
                 text(
-                    "SELECT EXISTS (SELECT 1 FROM asset_files WHERE asset_id = :id)"
-                    " AND NOT EXISTS (SELECT 1 FROM asset_files WHERE asset_id = :id AND NOT in_originals)"
+                    "SELECT EXISTS (SELECT 1 FROM asset_files WHERE asset_id = :id)"  # noqa: S608 - fixed fragments
+                    " AND NOT EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = :id"
+                    f" AND {visible_file('vf')})"
                 ),
                 {"id": ctx.asset_id},
             )

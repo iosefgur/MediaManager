@@ -13,6 +13,7 @@ import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { useUi, type SettingsTab } from '../state/ui';
 import { Dialog } from './Dialog';
+import { SourcesTab } from './Sources';
 
 function EditorsTab() {
   const { list, busy } = useEditors();
@@ -195,6 +196,7 @@ export function Settings() {
   if (!tab) return null;
   const tabs: { id: SettingsTab; label: string }[] = [
     ...(admin ? [{ id: 'editors' as const, label: t('settingsEditors') }] : []),
+    ...(admin ? [{ id: 'sources' as const, label: t('settingsSources') }] : []),
     { id: 'pending', label: t('settingsPending') },
   ];
   return (
@@ -207,7 +209,7 @@ export function Settings() {
         ))}
       </div>
       <div role="tabpanel" className="settings-panel">
-        {tab === 'editors' && admin ? <EditorsTab /> : <PendingTab />}
+        {tab === 'editors' && admin ? <EditorsTab /> : tab === 'sources' && admin ? <SourcesTab /> : <PendingTab />}
       </div>
     </Dialog>
   );

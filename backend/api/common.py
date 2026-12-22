@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from backend.api.errors import ApiError
+from backend.core.visibility import visible_file
 
 MAX_ID = 9_223_372_036_854_775_807
 Id = Annotated[int, Field(ge=1, le=MAX_ID)]
@@ -146,11 +147,12 @@ async def abandon_change(conn: AsyncConnection) -> None:
 
 # ---- Hidden originals (docs/openapi.yaml, "Hidden originals")
 
-# A photo is hidden when it has files and every one is in an `[Originals]` folder. `{a}` is the
+# A photo is hidden when it has files and none is visible: a file is visible when it is not in an
+# `[Originals]` folder and its source is in use (core/visibility.py). `{a}` is the
 # alias of the assets table. Use `visible_asset("a")` in every list that is not an admin's check.
 def visible_asset(a: str = "a") -> str:
     return (
-        f"EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = {a}.id AND NOT vf.in_originals)"
+        f"EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = {a}.id AND {visible_file('vf')})"
     )
 
 

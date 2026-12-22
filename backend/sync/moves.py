@@ -9,6 +9,11 @@
 
 Every step can be interrupted. `recover_pending` reads the filesystem and finishes or fails each
 pending operation. Nothing here ever overwrites a file. Logs carry ids and codes, never paths.
+
+A move stays inside one source (docs/architecture.md "Sources"): the file, both paths and the
+destination folder are in the source of the file, the operation carries its `source_id`, and the
+disk is read through the folder of that source (`_view`), never through `settings.library_root`.
+Every path lookup below names the source.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from . import events, fsops, visibility
 from .hashing import hash_file
-from .library import PathOutsideLibrary, real_root, resolve, settings_for_root
+from .library import PathOutsideLibrary, load_source, real_root, resolve, view_for
 from .paths import extension, join, mime_for, path_key, split, storable
 
 log = logging.getLogger("mm.sync.moves")
@@ -83,6 +88,15 @@ class _Fail(Exception):
 
 
 # ---------------------------------------------------------------- helpers
+
+
+async def _view(conn: AsyncConnection, settings: Any, source_id: int, root: str = "library") -> Any:
+    """Settings whose `library_root` is the folder of `root` of the source. Raises OSError if the
+    source is unknown, removed, or has no path (nothing is then done for it)."""
+    src = await load_source(conn, source_id)
+    if src is None or src.removed:
+        raise OSError("the source is not in use")
+    return view_for(settings, src, root)
 
 
 def _dir_and_name(settings: Any, rel: str) -> tuple[str, str]:
@@ -199,9 +213,14 @@ async def _move_one(
     async with engine.connect() as conn:
         src_row = (
             await conn.execute(
-                text("SELECT relative_path FROM asset_files WHERE id = :i"), {"i": req.file_id}
+                text("SELECT relative_path, source_id FROM asset_files WHERE id = :i"), {"i": req.file_id}
             )
         ).first()
+        if src_row is not None:
+            try:
+                settings = await _view(conn, settings, src_row.source_id)
+            except OSError:
+                return MoveResult(req.file_id, "failed", None, "io_error")
     if src_row is None:
         return MoveResult(req.file_id, "failed", None, "source_missing")
 
@@ -257,7 +276,7 @@ async def _transaction_a(
                     await conn.execute(
                         text(
                             """SELECT af.id, af.asset_id, af.relative_path, af.file_name, af.folder_id, af.revision,
-                                  af.status, af.byte_size, af.mtime_ns, a.content_hash
+                                  af.status, af.byte_size, af.mtime_ns, af.source_id, a.content_hash
                            FROM asset_files af JOIN assets a ON a.id = af.asset_id WHERE af.id = :i"""
                         ),
                         {"i": req.file_id},
@@ -272,7 +291,7 @@ async def _transaction_a(
             src_path = row["relative_path"]
             folder = (
                 await conn.execute(
-                    text("SELECT relative_path FROM folders WHERE id = :i"), {"i": req.folder_id}
+                    text("SELECT relative_path, source_id FROM folders WHERE id = :i"), {"i": req.folder_id}
                 )
             ).first()
             new_name = req.new_name if req.new_name is not None else row["file_name"]
@@ -284,7 +303,7 @@ async def _transaction_a(
                     await conn.execute(
                         text(
                             """SELECT af.id, af.asset_id, af.relative_path, af.file_name, af.folder_id, af.revision,
-                                  af.status, af.root, a.content_hash
+                                  af.status, af.root, af.source_id, a.content_hash
                            FROM asset_files af JOIN assets a ON a.id = af.asset_id WHERE af.id = :i FOR UPDATE OF af"""
                         ),
                         {"i": req.file_id},
@@ -307,7 +326,10 @@ async def _transaction_a(
             elif row["status"] != "present":
                 failure = "source_missing"
             elif (
-                folder is None or not storable(new_name) or extension(new_name) != extension(row["file_name"])
+                folder is None
+                or folder.source_id != row["source_id"]  # a file moves only within its own source
+                or not storable(new_name)
+                or extension(new_name) != extension(row["file_name"])
             ):
                 failure = "io_error"
             elif dest == src_path:
@@ -317,9 +339,10 @@ async def _transaction_a(
                     await conn.execute(
                         text(
                             """SELECT id, status FROM asset_files
-                               WHERE path_key = mm_path_key(CAST(:d AS text)) AND id <> :i AND root = 'library'"""
+                               WHERE path_key = mm_path_key(CAST(:d AS text)) AND id <> :i AND root = 'library'
+                                 AND source_id = :s"""
                         ),
-                        {"d": dest, "i": req.file_id},
+                        {"d": dest, "i": req.file_id, "s": row["source_id"]},
                     )
                 ).first()
                 if clash is not None and clash.status == "present":
@@ -447,6 +470,11 @@ async def _finish_operation(conn: AsyncConnection, settings: Any, op_id: int, *,
     )
     if op["status"] != "pending":
         return
+    try:
+        settings = await _view(conn, settings, op["source_id"])  # the disk of the operation's source
+    except OSError:
+        await _fail_operation(conn, op_id, "io_error")
+        return
     src, dst = op["source_path"], op["dest_path"]
     is_undo = op["undoes_id"] is not None
     row = (
@@ -455,10 +483,11 @@ async def _finish_operation(conn: AsyncConnection, settings: Any, op_id: int, *,
                 text(
                     """SELECT af.id, af.asset_id, af.folder_id, af.relative_path, af.byte_size, af.mtime_ns,
                               af.status, a.content_hash,
-                              (af.path_key = mm_path_key(CAST(:s AS text)) AND af.root = 'library') AS at_source
+                              (af.path_key = mm_path_key(CAST(:s AS text)) AND af.root = 'library'
+                               AND af.source_id = :src) AS at_source
                        FROM asset_files af JOIN assets a ON a.id = af.asset_id WHERE af.id = :i"""
                 ),
-                {"i": op["asset_file_id"], "s": src},
+                {"i": op["asset_file_id"], "s": src, "src": op["source_id"]},
             )
         )
         .mappings()
@@ -474,8 +503,8 @@ async def _finish_operation(conn: AsyncConnection, settings: Any, op_id: int, *,
     dst_folder_path, dst_name = split(dst)
     folder = (
         await conn.execute(
-            text("SELECT id FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"),
-            {"p": dst_folder_path},
+            text("SELECT id FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"),
+            {"p": dst_folder_path, "s": op["source_id"]},
         )
     ).first()
     try:
@@ -539,9 +568,9 @@ async def _finish_operation(conn: AsyncConnection, settings: Any, op_id: int, *,
     await conn.execute(
         text(
             """DELETE FROM asset_files WHERE path_key = mm_path_key(CAST(:d AS text))
-                 AND status = 'missing' AND id <> :i AND root = 'library'"""
+                 AND status = 'missing' AND id <> :i AND root = 'library' AND source_id = :s"""
         ),
-        {"d": dst, "i": row["id"]},
+        {"d": dst, "i": row["id"], "s": op["source_id"]},
     )
     await conn.execute(
         text(
@@ -620,7 +649,7 @@ async def recover_operation(engine: AsyncEngine, settings: Any, op_id: int) -> N
             (
                 await conn.execute(
                     text(
-                        "SELECT id, operation, status, source_path, dest_path, dest_root FROM fs_operations WHERE id = :i"
+                        "SELECT id, operation, status, source_path, dest_path, dest_root, source_id FROM fs_operations WHERE id = :i"
                     ),
                     {"i": op_id},
                 )
@@ -632,11 +661,10 @@ async def recover_operation(engine: AsyncEngine, settings: Any, op_id: int) -> N
             return
         if op["dest_root"] == "library" and not settings.library_writable:
             return  # nothing is written into the library until NAS writes are approved
-        if op["dest_root"] != "library":
-            try:
-                settings_for_root(settings, op["dest_root"])
-            except OSError:
-                return  # the output folder is not known: leave it pending
+        try:
+            await _view(conn, settings, op["source_id"], op["dest_root"])
+        except OSError:
+            return  # the source folder or the output folder is not known: leave it pending
         await conn.execute(
             text(
                 "UPDATE suppression_tokens SET expires_at = now() + interval '10 minutes' WHERE fs_operation_id = :i"
@@ -667,22 +695,26 @@ async def recover_pending(engine: AsyncEngine, settings: Any) -> dict[str, int]:
     async with engine.connect() as conn:
         found = (
             await conn.execute(
-                text("SELECT id, dest_root FROM fs_operations WHERE status = 'pending' ORDER BY id")
+                text("SELECT id, dest_root, source_id FROM fs_operations WHERE status = 'pending' ORDER BY id")
             )
         ).all()
     ids = [r[0] for r in found]
     if not ids:
         return counts
-    library_ids = [r[0] for r in found if r[1] == "library"]
-    reachable = settings.library_writable
-    if reachable and library_ids:
-        try:
-            real_root(settings)
-            reachable = bool(await asyncio.to_thread(lambda: os.listdir(real_root(settings))))
-        except OSError:
-            reachable = False
-    # Files made in the local output folder never depend on the library being reachable.
-    skip = set(library_ids) if not reachable else set()
+    # A library operation waits while NAS writes are off or its source cannot be read; the other
+    # sources and the local output folder are not held back by it.
+    reachable: dict[int, bool] = {}
+    for sid in {r[2] for r in found if r[1] == "library"}:
+        ok = settings.library_writable
+        if ok:
+            try:
+                async with engine.connect() as conn:
+                    view = await _view(conn, settings, sid)
+                ok = bool(await asyncio.to_thread(lambda v=view: os.listdir(real_root(v))))
+            except OSError:
+                ok = False
+        reachable[sid] = ok
+    skip = {r[0] for r in found if r[1] == "library" and not reachable[r[2]]}
     if skip:
         async with engine.begin() as conn:
             await conn.execute(
@@ -725,7 +757,11 @@ async def _recover_create(conn: AsyncConnection, settings: Any, op_id: int) -> N
         .one()
     )
     dst = op["dest_path"]
-    settings = settings_for_root(settings, op["dest_root"])  # the root the file is made in
+    try:
+        settings = await _view(conn, settings, op["source_id"], op["dest_root"])  # the root the file is made in
+    except OSError:
+        await _fail_operation(conn, op_id, "io_error")
+        return
     dd, dn = await asyncio.to_thread(_dir_and_name, settings, dst)
     tmp = os.path.join(dd, tmp_name(op_id))
     expected = bytes(op["content_hash"])
@@ -758,7 +794,8 @@ async def _register_created(conn: AsyncConnection, settings: Any, op: Any) -> No
     st = await asyncio.to_thread(os.stat, d_abs)
     folder = (
         await conn.execute(
-            text("SELECT id FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"), {"p": folder_path}
+            text("SELECT id FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"),
+            {"p": folder_path, "s": op["source_id"]},
         )
     ).first()
     if folder is None:
@@ -794,9 +831,9 @@ async def _register_created(conn: AsyncConnection, settings: Any, op: Any) -> No
     file_id = (
         await conn.execute(
             text(
-                """INSERT INTO asset_files (asset_id, folder_id, folder_path, file_name, byte_size, mtime_ns, root)
-                   VALUES (:a, :f, :fp, :n, :s, :m, :r)
-                   ON CONFLICT (root, path_key) DO UPDATE SET asset_id = EXCLUDED.asset_id, byte_size = EXCLUDED.byte_size,
+                """INSERT INTO asset_files (asset_id, folder_id, folder_path, file_name, byte_size, mtime_ns, root, source_id)
+                   VALUES (:a, :f, :fp, :n, :s, :m, :r, :src)
+                   ON CONFLICT (source_id, root, path_key) DO UPDATE SET asset_id = EXCLUDED.asset_id, byte_size = EXCLUDED.byte_size,
                      mtime_ns = EXCLUDED.mtime_ns, status = 'present', missing_since = NULL
                    RETURNING id"""
             ),
@@ -808,6 +845,7 @@ async def _register_created(conn: AsyncConnection, settings: Any, op: Any) -> No
                 "s": st.st_size,
                 "m": st.st_mtime_ns,
                 "r": op["dest_root"],
+                "src": op["source_id"],
             },
         )
     ).scalar_one()

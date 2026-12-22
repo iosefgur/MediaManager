@@ -8,6 +8,7 @@ import { clearToken, loadToken, saveToken } from '../platform/secrets';
 import { loadPrefs, savePrefs } from '../platform/prefs';
 import { resetBrowse } from './browse';
 import { resetFolders } from './folders';
+import { resetSources } from './sources';
 import { setAuthLostHandler, stopEvents } from './events';
 
 interface SessionState {
@@ -72,6 +73,7 @@ export const useSession = create<SessionState>((set) => ({
     setToken(null);
     await clearToken().catch(() => undefined);
     resetFolders();
+    resetSources();
     resetBrowse();
     set({ phase: 'signed_out', user: null, notice: null });
   },
@@ -87,6 +89,7 @@ function handleUnauthenticated(): void {
   setToken(null);
   void clearToken().catch(() => undefined);
   resetFolders();
+  resetSources();
   resetBrowse();
   useSession.setState({ phase: 'signed_out', user: null, notice: 'err_unauthenticated' });
 }

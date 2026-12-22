@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from backend.api.common import Id
 from backend.api.errors import ApiError
 from backend.api.guard import CurrentUser
+from backend.core.visibility import visible_file
 
 SortName = Literal["taken_desc", "taken_asc", "added_desc", "name_asc", "set_order"]
 
@@ -28,6 +29,7 @@ class FoundByScans(BaseModel):
     after: Annotated[int, Field(ge=0, le=2**62)] = 0
     through: Id
     kind: Literal["added", "changed"] | None = None
+    source_id: Id | None = None  # only photos found by scans of this source (0016)
 
     @model_validator(mode="after")
     def _range(self):
@@ -222,7 +224,7 @@ async def build_where(
     # `latest`, only visible files (not in an [Originals] folder) count, for every condition.
     file_conds = ["f.asset_id = a.id"]
     if latest:
-        file_conds.append("NOT f.in_originals")
+        file_conds.append(visible_file("f"))
     if f.folder_id is not None:
         p["folder_id"] = f.folder_id
         if f.include_subfolders:
@@ -234,7 +236,8 @@ async def build_where(
         else:
             file_conds.append("f.folder_id = :folder_id")
     if f.missing:
-        gone = "pf.asset_id = a.id AND pf.status = 'present'" + (" AND NOT pf.in_originals" if latest else "")
+        gone = "pf.asset_id = a.id AND pf.status = 'present'"
+        gone += f" AND {visible_file('pf')}" if latest else ""
         where.append(f"NOT EXISTS (SELECT 1 FROM asset_files pf WHERE {gone})")
     else:
         file_conds.append("f.status = 'present'")
@@ -295,25 +298,36 @@ async def build_where(
         where.append("lower(a.camera_model) = lower(CAST(:camera_model AS text))")
         p["camera_model"] = f.camera_model
     if f.found_by_scans is not None:
-        where.append(scan_range_condition(f.found_by_scans.kind))
+        where.append(scan_range_condition(f.found_by_scans.kind, f.found_by_scans.source_id is not None))
         p.update(scan_after=f.found_by_scans.after, scan_through=f.found_by_scans.through)
+        if f.found_by_scans.source_id is not None:
+            p["scan_source"] = f.found_by_scans.source_id
     return where, p
 
 
-def _scan_rows(alias: str, kind: str | None) -> str:
+def _scan_rows(alias: str, kind: str | None, by_source: bool = False) -> str:
     k = f" AND {alias}.kind = '{kind}'" if kind else ""
+    if by_source:  # joined to scan_runs by its primary key
+        return (
+            f"EXISTS (SELECT 1 FROM scan_assets {alias}"
+            f" JOIN scan_runs r{alias} ON r{alias}.id = {alias}.scan_run_id"
+            f" WHERE {alias}.asset_id = a.id AND {alias}.scan_run_id > :scan_after"
+            f" AND {alias}.scan_run_id <= :scan_through AND r{alias}.source_id = :scan_source{k})"
+        )
     return (
         f"EXISTS (SELECT 1 FROM scan_assets {alias} WHERE {alias}.asset_id = a.id"
         f" AND {alias}.scan_run_id > :scan_after AND {alias}.scan_run_id <= :scan_through{k})"
     )
 
 
-def scan_range_condition(kind: str | None) -> str:
+def scan_range_condition(kind: str | None, by_source: bool = False) -> str:
     """Photos found in the scan range (:scan_after, :scan_through]. A photo both added and changed
-    in the range counts once, as added. `kind` is a constant from the schema's Literal."""
+    in the range counts once, as added. `kind` is a constant from the schema's Literal. With
+    `by_source` only the scans of `:scan_source` count (for `changed`, an `added` row of any source
+    in the range still makes the photo `added`)."""
     if kind == "changed":
-        return f"{_scan_rows('sa', 'changed')} AND NOT {_scan_rows('sb', 'added')}"
-    return _scan_rows("sa", kind)
+        return f"{_scan_rows('sa', 'changed', by_source)} AND NOT {_scan_rows('sb', 'added')}"
+    return _scan_rows("sa", kind, by_source)
 
 
 def keyset(

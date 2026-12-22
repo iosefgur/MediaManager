@@ -16,6 +16,7 @@ from backend.api.common import (
     Body,
     Id,
     PathId,
+    QueryId,
     audit,
     decode_cursor,
     encode_cursor,
@@ -26,7 +27,16 @@ from backend.api.filters import AssetFilter, build_where
 from backend.api.guard import Config, Engine, User, new_router, role, session_user
 from backend.core.events import CLOSE, publish
 from backend.core.jobs import WRITE_JOB_TYPES, enqueue
-from backend.core.scans import NoSuchFolder, ScanConflict, running_scan_id, start_scan
+from backend.core.scans import (
+    NoSource,
+    NoSuchFolder,
+    NoSuchSource,
+    ScanConflict,
+    SourceMismatch,
+    SourceUnavailable,
+    running_scan_id,
+    start_scan,
+)
 from backend.core.serialize import JOB_COLUMNS, SCAN_COLUMNS, iso, job_dict, scan_dict
 
 router = new_router()
@@ -56,24 +66,26 @@ async def get_status(user: User, request: Request) -> dict:
 
 
 class StartScanBody(Body):
+    source_id: Id | None = None
     folder_id: Id | None = None
     allow_mass_missing: bool = False
 
 
 @router.get("/scans", operation_id="listScans", **role("admin"))
 async def list_scans(
-    user: User, engine: Engine, cursor: Cursor = None, limit: Limit = 100
+    user: User, engine: Engine, source_id: QueryId = None, cursor: Cursor = None, limit: Limit = 100
 ) -> dict:
-    fp = fingerprint("scans")
+    fp = fingerprint("scans", source_id)
     after = decode_cursor(cursor, fp, "none")
     async with engine.connect() as conn:
         rows = (
             await conn.execute(
                 text(
                     f"SELECT {SCAN_COLUMNS} FROM scan_runs WHERE id < :after"
+                    " AND (CAST(:src AS bigint) IS NULL OR source_id = :src)"
                     " ORDER BY id DESC LIMIT :lim"
                 ),
-                {"after": after[1] if after else 2**62, "lim": limit + 1},
+                {"after": after[1] if after else 2**62, "lim": limit + 1, "src": source_id},
             )
         ).mappings().all()
         page = rows[:limit]
@@ -135,6 +147,7 @@ async def get_scan_report(
         if after is None:
             after = max(through - 1, 0) if through is not None else 0
         added = changed = processing = 0
+        by_source: list[dict] = []
         if through is not None and after < through:
             where, p = await build_where(
                 conn, AssetFilter(found_by_scans={"after": after, "through": through}), user
@@ -146,25 +159,38 @@ async def get_scan_report(
             row = (
                 await conn.execute(
                     text(
-                        f"SELECT count(*) FILTER (WHERE k = 'added') AS added,"
+                        f"SELECT src, count(*) FILTER (WHERE k = 'added') AS added,"
                         f" count(*) FILTER (WHERE k = 'changed') AS changed,"
                         f" count(*) FILTER (WHERE busy) AS busy FROM ("
                         f"SELECT CASE WHEN {added_rows} THEN 'added' ELSE 'changed' END AS k,"
+                        " (SELECT r.source_id FROM scan_assets sr JOIN scan_runs r ON r.id = sr.scan_run_id"
+                        "  WHERE sr.asset_id = a.id AND sr.scan_run_id > :scan_after"
+                        "  AND sr.scan_run_id <= :scan_through"
+                        "  ORDER BY (sr.kind = 'added') DESC, sr.scan_run_id LIMIT 1) AS src,"
                         " EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id"
                         "  AND j.job_type = ANY(:busy_types) AND j.status IN ('queued', 'running')) AS busy"
                         " FROM assets a LEFT JOIN user_asset_state us"
                         "  ON us.asset_id = a.id AND us.user_id = :uid"
-                        f" WHERE {' AND '.join(where)}) x"
+                        f" WHERE {' AND '.join(where)}) x GROUP BY src ORDER BY src"
                     ),
                     {**p, "busy_types": list(_PROCESSING_JOBS)},
                 )
-            ).one()
-            added, changed, processing = row.added, row.changed, row.busy
+            ).all()
+            for r in row:
+                added, changed, processing = added + r.added, changed + r.changed, processing + r.busy
+                if r.added or r.changed:
+                    by_source.append(
+                        {"source_id": r.src, "photos_added": r.added, "photos_changed": r.changed}
+                    )
         last_full = (
             await conn.execute(
                 text(
-                    "SELECT max(finished_at) FROM scan_runs"
-                    " WHERE folder_id IS NULL AND status = 'completed'"
+                    # the oldest, over the sources in use, of each one's newest completed whole scan;
+                    # null if one of them never completed one (or none is in use)
+                    "SELECT CASE WHEN count(*) = 0 OR count(*) FILTER (WHERE last IS NULL) > 0 THEN NULL"
+                    " ELSE min(last) END FROM (SELECT (SELECT max(r.finished_at) FROM scan_runs r"
+                    "  WHERE r.source_id = s.id AND r.folder_id IS NULL AND r.status = 'completed') AS last"
+                    " FROM sources s WHERE s.removed_at IS NULL) x"
                 )
             )
         ).scalar()
@@ -176,8 +202,8 @@ async def get_scan_report(
         queued = running is None and (
             await conn.execute(
                 text(
-                    "SELECT 1 FROM jobs WHERE job_type = 'scan_library' AND dedupe_key = 'library'"
-                    " AND status = 'queued'"
+                    "SELECT 1 FROM jobs WHERE job_type = 'scan_library'"
+                    " AND (dedupe_key = 'library' OR dedupe_key LIKE 'source:%') AND status = 'queued'"
                 )
             )
         ).first() is not None
@@ -186,6 +212,7 @@ async def get_scan_report(
         "through_scan_id": through,
         "photos_added": added,
         "photos_changed": changed,
+        "by_source": by_source,
         "photos_processing": processing,
         "last_full_scan_at": iso(last_full),
         "running": None if running is None else scan_dict(running),
@@ -195,18 +222,27 @@ async def get_scan_report(
 
 @router.post("/scans", operation_id="startScan", status_code=202, **role("member"))
 async def start_scan_endpoint(body: StartScanBody, user: User, engine: Engine) -> dict:
-    """Creates the `scan_runs` row and queues `scan_library` with `payload.scan_run_id`.
-    A member may start only a whole-library scan without `allow_mass_missing`."""
+    """Creates the `scan_runs` row and queues `scan_library` with `payload.scan_run_id` (and the
+    other sources, for a scan of every source). A member may start every source or one whole source,
+    without `allow_mass_missing`."""
     if not user.is_admin and (body.folder_id is not None or body.allow_mass_missing):
-        raise ApiError(403, "forbidden", "members may only check the whole library")
+        raise ApiError(403, "forbidden", "members may only check whole sources")
     try:
         async with engine.begin() as conn:
-            row = await start_scan(conn, body.folder_id, body.allow_mass_missing, user.id)
+            row = await start_scan(conn, body.folder_id, body.allow_mass_missing, user.id, body.source_id)
             await audit(conn, user.id, "scan.start", "scan", row["id"])
             scan = scan_dict(row)
             await publish(conn, "scan.changed", scan)
     except NoSuchFolder:
         raise ApiError(404, "not_found", "no such folder") from None
+    except NoSuchSource:
+        raise ApiError(404, "not_found", "no such source") from None
+    except SourceMismatch:
+        raise ApiError(422, "validation_failed", "the folder is not in this source") from None
+    except SourceUnavailable:
+        raise ApiError(409, "library_unavailable", "the source has no folder yet") from None
+    except NoSource:
+        raise ApiError(409, "conflict", "no source folder is in use") from None
     except ScanConflict as exc:
         raise _already_running(exc.scan_id) from None
     except IntegrityError:  # two starts at once

@@ -1,7 +1,8 @@
-"""Hidden photos (docs/architecture.md, "Hidden originals").
+"""Hidden photos (docs/architecture.md, "Hidden originals" and "Sources").
 
-A photo is hidden when every one of its files is in an `[Originals]` folder (`asset_files.in_originals`,
-a generated column: nothing here ever writes it). Hidden photos still get `extract_metadata` and
+A file is visible when it is not in an `[Originals]` folder (`asset_files.in_originals`, a generated
+column: nothing here ever writes it) and its source is in use (not removed). A photo is hidden when
+it has files and none of them is visible. Hidden photos still get `extract_metadata` and
 `make_previews`, but no AI job and no suggestion job: an original is a near-copy of its edited photo
 and would double faces, people counts and questions.
 
@@ -24,27 +25,32 @@ SUGGEST_JOBS = ("suggest_people", "suggest_places")
 HIDDEN_JOBS = AI_JOBS + SUGGEST_JOBS
 
 
-async def is_hidden(conn: AsyncConnection, asset_id: int) -> bool:
-    """True if the photo has files and all of them are in `[Originals]` folders (any status)."""
-    return bool(
-        (
-            await conn.execute(
-                text(
-                    """SELECT EXISTS (SELECT 1 FROM asset_files WHERE asset_id = :a)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM asset_files WHERE asset_id = :a AND NOT in_originals)"""
-                ),
-                {"a": asset_id},
-            )
-        ).scalar_one()
+def visible_file_sql(alias: str = "f") -> str:
+    """The condition for a visible file of an `asset_files` row called `alias` (the one helper of
+    this package; docs/architecture.md "Sources")."""
+    return (
+        f"(NOT {alias}.in_originals AND {alias}.source_id IN "  # noqa: S608
+        "(SELECT id FROM sources WHERE removed_at IS NULL))"
     )
+
+
+async def is_hidden(conn: AsyncConnection, asset_id: int) -> bool:
+    """True if the photo has files and none is visible: all are in `[Originals]` folders or in a
+    removed source (any status)."""
+    sql = f"""SELECT EXISTS (SELECT 1 FROM asset_files WHERE asset_id = :a)
+                AND NOT EXISTS (
+                    SELECT 1 FROM asset_files f WHERE f.asset_id = :a AND {visible_file_sql("f")})"""  # noqa: S608
+    return bool((await conn.execute(text(sql), {"a": asset_id})).scalar_one())
 
 
 async def queue_visible_jobs(conn: AsyncConnection, settings: Any, asset_id: int) -> list[str]:
     """Queue what a photo missed while it was hidden. Returns the job types queued.
 
     - `detect_faces`, `embed_image`, `describe_image`: only if previews exist (otherwise
-      `make_previews` queues them when it finishes) and `enqueue_ai_jobs` is on.
+      `make_previews` queues them when it finishes), `enqueue_ai_jobs` is on, and the result is
+      missing (the rule of `requeue` in `backend/core/cli.py`): a photo that comes back with a source,
+      or whose new copy is found by a scan of another source, keeps the results it has. An embedding
+      shows that the photo went through the AI worker, so a photo without faces is not queued again.
     - `suggest_people`: only if the photo already has faces (new faces queue it themselves).
     - `suggest_places`: only if the photo has a date of day precision or finer; one job per day.
     """
@@ -53,7 +59,10 @@ async def queue_visible_jobs(conn: AsyncConnection, settings: Any, asset_id: int
             await conn.execute(
                 text(
                     """SELECT previews_at IS NOT NULL AS has_previews, taken_at, taken_precision,
-                              EXISTS (SELECT 1 FROM faces WHERE asset_id = :a) AS has_faces
+                              EXISTS (SELECT 1 FROM faces WHERE asset_id = :a) AS has_faces,
+                              EXISTS (SELECT 1 FROM asset_embeddings WHERE asset_id = :a) AS has_embedding,
+                              EXISTS (SELECT 1 FROM asset_descriptions WHERE asset_id = :a
+                                      AND source = 'ai') AS has_description
                        FROM assets WHERE id = :a"""
                 ),
                 {"a": asset_id},
@@ -66,9 +75,15 @@ async def queue_visible_jobs(conn: AsyncConnection, settings: Any, asset_id: int
         return []
     queued: list[str] = []
     if row["has_previews"] and getattr(settings, "enqueue_ai_jobs", True):
+        have = {
+            "detect_faces": row["has_faces"] or row["has_embedding"],
+            "embed_image": row["has_embedding"],
+            "describe_image": row["has_description"],
+        }
         for job in AI_JOBS:
-            await _enqueue(conn, job, f"asset:{asset_id}", asset_id)
-            queued.append(job)
+            if not have[job]:
+                await _enqueue(conn, job, f"asset:{asset_id}", asset_id)
+                queued.append(job)
     if row["has_faces"]:
         await _enqueue(conn, "suggest_people", f"asset:{asset_id}", asset_id)
         queued.append("suggest_people")

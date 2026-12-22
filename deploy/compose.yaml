@@ -55,11 +55,15 @@ services:
       MM_LIBRARY_WRITABLE: "false"   # stays false until the user approves writes to the NAS
       MM_JOB_CONCURRENCY: ${MM_JOB_CONCURRENCY:-2}
       MM_SCAN_SCHEDULE_ENABLED: ${MM_SCAN_SCHEDULE_ENABLED:-true}
-      MM_SCAN_INTERVAL_MINUTES: ${MM_SCAN_INTERVAL_MINUTES:-360}
+      MM_SCAN_INTERVAL_DAYS: ${MM_SCAN_INTERVAL_DAYS:-7}   # a whole scan of each source (per source, since 0016)
+      MM_OUTPUT_ROOT: /data/output   # the app's own files, a tree per source
+      MM_BROWSE_ROOTS: /library      # where the admin's folder browser starts (the mounts below)
       MM_CORS_ORIGINS: ${MM_CORS_ORIGINS:-["tauri://localhost","http://tauri.localhost","https://tauri.localhost"]}
     ports:
       - "${MM_API_PORT:-8765}:8080"
     volumes:
+      # MM_LIBRARY_ROOT (/library, set in the Dockerfile) only seeds the first source, once. Other source
+      # folders need their own read-only mount here and a place in MM_BROWSE_ROOTS (separate with ":").
       - ${MM_LIBRARY_HOST_PATH:?set MM_LIBRARY_HOST_PATH in .env}:/library:ro   # read-only mount
       - appdata:/data                                                          # previews, map, logs
     networks: [backend, default]

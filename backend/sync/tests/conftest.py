@@ -96,11 +96,29 @@ class TestSettings:
     library_root: Path
     data_dir: Path
     library_writable: bool = True
-    first_year: int = 1997
-    last_year: int | None = None
+    first_year: int = 1997  # not read any more: the first year of a source is `sources.first_year`
+    last_year: int | None = None  # not read any more: there is no upper limit
     scan_max_missing: int = 1000
+    output_root: Path | None = None
 
     __test__ = False
+
+
+def path_key_of(path: Path) -> str:
+    """The `sources.path_key` of a folder: '/' separators, no trailing one, lower case."""
+    return path.resolve().as_posix().rstrip("/").lower()
+
+
+async def _set_first_source_path(db_name: str, path: Path) -> None:
+    conn = await asyncpg.connect(_dsn_for(db_name))
+    try:
+        await conn.execute(
+            "UPDATE sources SET path = $1, path_key = $2 WHERE output_dir = ''",
+            str(path.resolve()),  # noqa: ASYNC240
+            path_key_of(path),  # noqa: ASYNC240
+        )
+    finally:
+        await conn.close()
 
 
 @pytest_asyncio.fixture
@@ -128,11 +146,48 @@ def settings(db, tmp_path) -> TestSettings:
     lib.mkdir()
     data = tmp_path / "data"
     data.mkdir()
+    out = tmp_path / "output"
+    out.mkdir()
+    # The server fills the first source's path from MM_LIBRARY_ROOT at its first start.
+    asyncio.run(_set_first_source_path(db[1], lib))
     return TestSettings(
         database_url="postgresql://" + _dsn_for(db[1]).split("://", 1)[1],
         library_root=lib,
         data_dir=data,
+        output_root=out,
     )
+
+
+async def add_source(
+    engine: AsyncEngine,
+    root: Path,
+    *,
+    name: str = "Extra",
+    scope: str = "everything",
+    first_year: int | None = None,
+) -> int:
+    """Make a source for a folder (the folder must exist for a scan to read it); returns its ID."""
+    async with engine.begin() as c:
+        return (
+            await c.execute(
+                text(
+                    """INSERT INTO sources (name, path, path_key, scope, first_year)
+                       VALUES (:n, :p, :k, :s, :y) RETURNING id"""
+                ),
+                {
+                    "n": name,
+                    "p": str(root.resolve()),  # noqa: ASYNC240
+                    "k": path_key_of(root),  # noqa: ASYNC240
+                    "s": scope,
+                    "y": first_year,
+                },
+            )
+        ).scalar_one()
+
+
+async def first_source_id(engine: AsyncEngine) -> int:
+    async with engine.connect() as c:
+        return (await c.execute(text("SELECT id FROM sources WHERE output_dir = ''"))).scalar_one()
 
 
 @pytest_asyncio.fixture

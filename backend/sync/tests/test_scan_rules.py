@@ -286,14 +286,18 @@ async def test_unreachable_root_is_an_outage_not_deletion(engine, settings, tmp_
     root = settings.library_root
     make_image(root / "2020" / "a.jpg", 1)
     await scan(engine, settings)
-    settings.library_root = tmp_path / "not-mounted"
+    hidden = tmp_path / "not-mounted"
+    root.rename(hidden)
     s = await scan(engine, settings)
     assert (s.status, s.error, s.files_missing) == ("failed", "library_unavailable", 0)
-    empty = tmp_path / "empty-mount"
-    empty.mkdir()
-    settings.library_root = empty
+    root.mkdir()  # mounted, but looks empty
     s = await scan(engine, settings)
     assert (s.status, s.error) == ("failed", "library_unavailable")
+    # With allow_mass_missing an unreadable or empty root still fails: it is an outage.
+    s = await scan(engine, settings, allow_mass_missing=True)
+    assert (s.status, s.error) == ("failed", "library_unavailable")
+    root.rmdir()
+    hidden.rename(root)
     assert {f["status"] for f in await files(engine)} == {"present"}
 
 

@@ -13,9 +13,13 @@ class Settings(BaseSettings):
 
     # Fixed by backend/INTERFACES.md.
     database_url: str = Field(repr=False)
-    library_root: Path
+    # Since migration 0016 the sources table holds every source folder. library_root only seeds the
+    # path of the first source, once (backend/core/sources.py `seed_first_source`).
+    library_root: Path | None = None
     library_writable: bool = False
     data_dir: Path  # previews, map file, logs
+    output_root: Path | None = None  # the app's own files: <output_root>/<source output_dir>/files
+    browse_roots: str = ""  # Linux: starting points of the folder browser, separated by os.pathsep
     first_year: int = 1997
     last_year: int | None = None  # None: no upper limit, 2027 and later are included
     scan_max_missing: int = 1000
@@ -38,7 +42,7 @@ class Settings(BaseSettings):
     job_poll_seconds: float = Field(5.0, gt=0)
     job_stop_grace_seconds: float = Field(10.0, ge=0)
     scan_schedule_enabled: bool = False
-    scan_interval_days: int = Field(7, ge=1)  # a whole-library scan every this many days
+    scan_interval_days: int = Field(7, ge=1)  # a whole scan of each source every this many days
     watch_enabled: bool = True  # watch the library for changes (a hint; the scan decides)
     watch_polling: bool = False  # true only for network shares; a local disk uses inotify
 

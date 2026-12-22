@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import text
 
 from backend.sync.scanner import ScanOptions, scan_library
 
@@ -69,14 +70,16 @@ async def test_year_scope_no_upper_limit_by_default(engine, settings):
     assert [r["t"] for r in tops] == ["1997", "2027"]
 
 
-async def test_last_year_still_limits(engine, settings):
+async def test_first_year_of_the_source_limits_and_lowering_it_marks_nothing(engine, settings):
     root = settings.library_root
     make_image(root / "2026" / "a.jpg", 1)
-    make_image(root / "2027" / "a.jpg", 2)
-    settings.last_year = 2026
+    make_image(root / "1999" / "a.jpg", 2)
+    async with engine.begin() as c:
+        await c.execute(text("UPDATE sources SET first_year = 2000"))
     s = await scan_library(engine, settings, options=OPT)
     assert s.files_added == 1
-    # Lowering the limit later must not mark the files outside it as missing.
-    settings.last_year = 2025
+    # Raising the first year later must not mark the files below it as missing: they are out of scope.
+    async with engine.begin() as c:
+        await c.execute(text("UPDATE sources SET first_year = 2020"))
     s = await scan_library(engine, settings, options=OPT)
     assert s.status == "completed" and s.files_missing == 0

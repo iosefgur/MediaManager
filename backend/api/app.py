@@ -11,7 +11,19 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api import accounts, assets, changes, files, people, search, sets, system, tags, workers
+from backend.api import (
+    accounts,
+    assets,
+    changes,
+    files,
+    people,
+    search,
+    sets,
+    sources,
+    system,
+    tags,
+    workers,
+)
 from backend.api.errors import install_error_handlers
 from backend.api.limits import BodyLimit
 from backend.core.config import Settings
@@ -19,6 +31,7 @@ from backend.core.db import listen, make_engine
 from backend.core.events import Hub, publish
 from backend.core.runner import JobRunner
 from backend.core.scans import queue_scheduled_scan
+from backend.core.sources import seed_first_source
 from backend.core.status import StatusProvider
 from backend.core.wake import Wake
 
@@ -73,6 +86,10 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
         app.state.offers = {}  # worker id -> job type -> when it was last offered (claimJobs)
         hub = app.state.hub = Hub(engine)
         stop = asyncio.Event()
+        try:  # the first source takes MM_LIBRARY_ROOT once, before recovery and any scan
+            await seed_first_source(engine, settings)
+        except Exception as exc:
+            log.error("the first source was not set up (%s)", type(exc).__name__)
         runner = JobRunner(settings, engine) if run_background else None
         wake = app.state.wake = Wake()
 
@@ -93,6 +110,7 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
             asyncio.create_task(listen(settings.database_url, handlers, stop)),
             asyncio.create_task(hub.run(stop)),
             asyncio.create_task(_status_monitor(app, stop)),
+            asyncio.create_task(app.state.status.probe_loop(stop)),
         ]
         if runner:
             tasks.append(asyncio.create_task(runner.run()))
@@ -100,6 +118,7 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
                 from backend.sync.watcher import LibraryWatcher
 
                 watcher = LibraryWatcher(engine, settings, polling=settings.watch_polling)
+                app.state.watcher = watcher  # told when a source changes (api/sources.py)
                 tasks.append(asyncio.create_task(watcher.run(stop)))
             if settings.scan_schedule_enabled:
                 tasks.append(asyncio.create_task(_scan_schedule(app, stop)))
@@ -130,7 +149,7 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
         expose_headers=["ETag", "Retry-After"],
     )
     install_error_handlers(app)
-    for module in (accounts, assets, changes, files, people, search, sets, system, tags, workers):
+    for module in (accounts, assets, changes, files, people, search, sets, sources, system, tags, workers):
         app.include_router(module.router, prefix=PREFIX)
     app.add_api_websocket_route(f"{PREFIX}/events", system.events_socket, name="openEventStream")
     return app

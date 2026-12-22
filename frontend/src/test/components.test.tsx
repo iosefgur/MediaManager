@@ -62,7 +62,7 @@ describe('TagChip', () => {
 });
 
 describe('StatusBar', () => {
-  const status = (worker_online: boolean): Status => ({ worker_online, worker_last_seen_at: null, library_available: true, library_writable: false, map_available: false, gemini_enabled: false, open_questions: 0 });
+  const status = (worker_online: boolean): Status => ({ worker_online, worker_last_seen_at: null, library_available: true, unavailable_source_ids: [], library_writable: false, map_available: false, gemini_enabled: false, open_questions: 0 });
   beforeEach(() => useLive.setState({ connection: 'live', status: status(false), jobs: { queued: 0, running: 0, failed: 0 }, scan: null }));
   it('says clearly that the AI worker is off and that browsing still works', () => {
     render(<StatusBar />);

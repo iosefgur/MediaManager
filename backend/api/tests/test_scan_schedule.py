@@ -24,6 +24,11 @@ async def tick(engine, days=7):
         return await queue_scheduled_scan(conn, days)
 
 
+async def first_source(engine):
+    async with engine.connect() as conn:
+        return (await conn.execute(text("SELECT id FROM sources WHERE output_dir = ''"))).scalar_one()
+
+
 async def jobs(engine):
     async with engine.connect() as conn:
         return (await conn.execute(text(
@@ -48,7 +53,8 @@ def test_the_interval_is_in_days_and_replaces_minutes():
 async def test_the_first_scan_is_queued_once_and_without_a_run_id(engine):
     assert await tick(engine) is True
     [job] = await jobs(engine)
-    assert (job.status, job.dedupe_key, job.payload) == ("queued", "library", {})
+    first = await first_source(engine)
+    assert (job.status, job.dedupe_key, job.payload) == ("queued", "library", {"source_ids": [first]})
     assert await tick(engine) is False  # one live job is never enqueued onto
     assert len(await jobs(engine)) == 1
 

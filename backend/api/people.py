@@ -40,6 +40,7 @@ from backend.api.guard import Config, Engine, User, new_router, role
 from backend.core.db import is_retryable, run_transaction
 from backend.core.events import publish, publish_asset_changes
 from backend.core.jobs import enqueue, queue_group_suggestions
+from backend.core.visibility import visible_file
 
 router = new_router()
 
@@ -55,7 +56,7 @@ def _listed(a: str) -> str:
     """The photo list's rule: a present file outside [Originals]. Lists and counts use it."""
     return (
         f"EXISTS (SELECT 1 FROM asset_files lf WHERE lf.asset_id = {a}.id"
-        " AND lf.status = 'present' AND NOT lf.in_originals)"
+        f" AND lf.status = 'present' AND {visible_file('lf')})"
     )
 
 
@@ -72,7 +73,7 @@ photo_counts AS (
   SELECT g.root, count(DISTINCT f.asset_id) AS n
   FROM grp g JOIN faces f ON f.person_id = g.id AND f.person_status = 'confirmed'
   WHERE EXISTS (SELECT 1 FROM asset_files pf WHERE pf.asset_id = f.asset_id
-                AND pf.status = 'present' AND NOT pf.in_originals)
+                AND pf.status = 'present' AND {visible_file('pf')})
   GROUP BY g.root)
 SELECT p.id, p.name, p.revision, p.merged_into_id,
   coalesce(p.cover_face_id, (
@@ -688,7 +689,7 @@ FROM (
   SELECT c.id, c.match_face_id, c.match_score, count(*) AS face_count,
     count(DISTINCT f.asset_id) FILTER (WHERE f.model_id = {_ACTIVE_FACE_MODEL} AND EXISTS (
       SELECT 1 FROM asset_files pf WHERE pf.asset_id = f.asset_id
-      AND pf.status = 'present' AND NOT pf.in_originals)) AS photo_count
+      AND pf.status = 'present' AND {visible_file('pf')})) AS photo_count
   FROM face_clusters c JOIN faces f ON f.cluster_id = c.id AND f.decided_by IS NULL
     JOIN assets a ON a.id = f.asset_id
   WHERE c.model_id = {_ACTIVE_FACE_MODEL} AND {_listed('a')}

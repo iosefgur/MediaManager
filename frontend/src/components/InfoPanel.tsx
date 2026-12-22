@@ -6,6 +6,7 @@ import type { AssetDetail, AssetTag, Face, Person, Tag } from '../api/types';
 import { decideFaces } from '../data/people';
 import { t, type StringKey } from '../i18n/strings';
 import { baseName, formatBytes, formatTaken } from '../lib/format';
+import { sourceName, useNames } from '../state/names';
 import { toastError } from '../state/toast';
 import { FaceThumb, PersonPicker } from './FaceParts';
 import { TagPicker } from './TagPicker';
@@ -115,6 +116,8 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
     }
   }
 
+  const folders = useNames((s) => s.folders);
+  const sourceCount = useNames((s) => s.sourceCount);
   const loc = asset.location;
   const human = asset.descriptions[0];
   return (
@@ -126,6 +129,7 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
             <li key={f.id} dir="auto" title={f.relative_path}>
               <span className="fname">{baseName(f.relative_path)}</span>
               <span className="fpath" dir="auto">
+                {sourceCount > 1 && sourceName(folders, f.source_id) ? `${sourceName(folders, f.source_id)} › ` : ''}
                 {f.relative_path.slice(0, Math.max(0, f.relative_path.length - f.file_name.length))}
               </span>
               {f.status === 'missing' && <span className="warn"> ({t('copyMissing')})</span>}

@@ -61,7 +61,7 @@ describe('scan report', () => {
     startScanReports(KEY);
     await flush();
     expect(get).toHaveBeenCalledWith('/scans/report', { params: { query: { after: 4 } } });
-    expect(useScanNotice.getState().notice).toEqual({ after: 4, through: 6, added: 12, changed: 3, processing: 5 });
+    expect(useScanNotice.getState().notice).toEqual({ after: 4, through: 6, added: 12, changed: 3, processing: 5, bySource: [] });
     useLive.setState({ status: { worker_online: false } as never });
     render(<ScanNotice />);
     expect(screen.getByTestId('scan-notice')).toHaveTextContent('12 new photos, 3 changed');

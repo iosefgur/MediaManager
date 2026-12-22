@@ -105,3 +105,21 @@ def year_folder(name: str, first_year: int, last_year: int | None) -> bool:
         return False
     y = int(name)
     return y >= first_year and (last_year is None or y <= last_year)
+
+
+def is_year_name(name: str) -> bool:
+    """Exactly four ASCII digits. Whether the year is plausible is decided where it is used."""
+    return len(name) == 4 and name.isascii() and name.isdigit()
+
+
+def year_index(folders: list[str]) -> int | None:
+    """Index of the first folder (a path without its file name) whose name is a four-digit year.
+
+    Dates and event tags read the path from this folder on, so the same rule serves a source that
+    holds only year folders (the year is always the first folder, index 0) and one that holds
+    everything (the year folder may be anywhere, or absent). Names are compared as they are.
+    """
+    for i, name in enumerate(folders):
+        if is_year_name(name):
+            return i
+    return None

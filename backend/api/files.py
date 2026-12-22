@@ -31,6 +31,7 @@ from backend.api.filters import SUMMARY_COLUMNS, SUMMARY_JOIN, summary_dict
 from backend.api.guard import Config, Engine, User, new_router, role
 from backend.core.jobs import enqueue
 from backend.core.serialize import iso
+from backend.core.visibility import visible_file
 
 router = new_router()
 
@@ -38,26 +39,28 @@ router = new_router()
 def _folder_dict(r) -> dict:
     return {
         k: r[k]
-        for k in ("id", "parent_id", "name", "relative_path", "folder_count", "asset_count",
+        for k in ("id", "source_id", "parent_id", "name", "relative_path", "folder_count", "asset_count",
                   "total_file_count", "total_bytes", "total_local_file_count", "total_local_bytes")
     }
 
 
 @router.get("/folders", operation_id="listFolders", **role("member"))
 async def list_folders(user: User, engine: Engine, parent_id: QueryId = None) -> dict:
-    """Visible subfolders with counts and totals, computed per request by `folder_children` (0009)."""
+    """Visible subfolders with counts and totals, computed per request by `folder_children` (0016).
+    Without `parent_id`: the root folder of every source in use, named with the source's name."""
     async with engine.connect() as conn:
-        if parent_id is None:
-            parent_id = (
-                await conn.execute(text("SELECT id FROM folders WHERE parent_id IS NULL"))
-            ).scalar_one()
-        else:
+        if parent_id is not None:
             row = (
                 await conn.execute(
-                    text("SELECT in_originals FROM folders WHERE id = :id"), {"id": parent_id}
+                    text(
+                        "SELECT f.in_originals, s.removed_at IS NOT NULL AS removed FROM folders f"
+                        " JOIN sources s ON s.id = f.source_id WHERE f.id = :id"
+                    ),
+                    {"id": parent_id},
                 )
             ).first()
-            if row is None or row.in_originals:  # a hidden folder does not exist for clients
+            # a hidden folder, or one of a removed source, does not exist for clients
+            if row is None or row.in_originals or row.removed:
                 raise ApiError(404, "not_found", "no such folder")
         rows = await conn.execute(
             text("SELECT * FROM folder_children(:p) ORDER BY lower(name), id"), {"p": parent_id}
@@ -80,7 +83,7 @@ async def list_duplicates(
             (
                 await conn.execute(
                     text(
-                        "SELECT asset_id FROM asset_files WHERE status = 'present' AND NOT in_originals"
+                        f"SELECT asset_id FROM asset_files WHERE status = 'present' AND {visible_file()}"
                         " AND asset_id > :after GROUP BY asset_id HAVING count(*) > 1"
                         " ORDER BY asset_id LIMIT :lim"
                     ),
@@ -101,8 +104,8 @@ async def list_duplicates(
         files = (
             await conn.execute(
                 text(
-                    "SELECT asset_id, id, folder_id, file_name, relative_path, status, revision"
-                    " FROM asset_files WHERE status = 'present' AND NOT in_originals"
+                    "SELECT asset_id, id, source_id, root, folder_id, file_name, relative_path, status,"
+                    f" revision FROM asset_files WHERE status = 'present' AND {visible_file()}"
                     " AND asset_id = ANY(CAST(:ids AS bigint[])) ORDER BY asset_id, id"
                 ),
                 {"ids": page},
@@ -154,24 +157,27 @@ async def move_files(body: MoveBody, user: User, engine: Engine, settings: Confi
             for r in (
                 await conn.execute(
                     text(
-                        "SELECT id, file_name, revision, status FROM asset_files"
+                        "SELECT id, source_id, file_name, revision, status FROM asset_files"
                         " WHERE id = ANY(CAST(:ids AS bigint[]))"
+                        " AND source_id IN (SELECT id FROM sources WHERE removed_at IS NULL)"
                     ),
                     {"ids": [m.file_id for m in body.moves]},
                 )
             ).mappings()
         }
-        folders = set(  # a hidden folder is not a destination (404, as if it did not exist)
-            (
+        folders = {  # a hidden folder is not a destination (404, as if it did not exist)
+            r["id"]: r["source_id"]
+            for r in (
                 await conn.execute(
                     text(
-                        "SELECT id FROM folders WHERE id = ANY(CAST(:ids AS bigint[]))"
+                        "SELECT id, source_id FROM folders WHERE id = ANY(CAST(:ids AS bigint[]))"
                         " AND NOT in_originals"
+                        " AND source_id IN (SELECT id FROM sources WHERE removed_at IS NULL)"
                     ),
                     {"ids": [m.folder_id for m in body.moves]},
                 )
-            ).scalars()
-        )
+            ).mappings()
+        }
         targets: set[tuple[int, str]] = set()
         for m in body.moves:  # the whole request is checked before anything is queued
             f = files.get(m.file_id)
@@ -179,6 +185,8 @@ async def move_files(body: MoveBody, user: User, engine: Engine, settings: Confi
                 raise ApiError(404, "not_found", "unknown file or folder")
             if m.new_name is not None and _ext(m.new_name) != _ext(f["file_name"]):
                 raise ApiError(422, "validation_failed", "a rename cannot change the extension")
+            if folders[m.folder_id] != f["source_id"]:
+                raise ApiError(409, "other_source", "a file moves only within its own source folder")
         for m in body.moves:
             f = files[m.file_id]
             if f["revision"] != m.revision:
@@ -262,6 +270,7 @@ def _make_directory(settings, parent_path: str, name: str) -> str | None:
 
 @router.post("/folders", operation_id="createFolder", status_code=201, **role("admin"))
 async def create_folder(body: CreateFolderBody, user: User, engine: Engine, settings: Config) -> dict:
+    from backend.sync.library import view_for
     from backend.sync.paths import is_ignored_dir_name, is_originals_dir, join, storable, year_folder
 
     if (err := _library_error(settings)) is not None:
@@ -275,13 +284,21 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
     async with engine.begin() as conn:
         parent = (
             await conn.execute(
-                text("SELECT id, relative_path, in_originals FROM folders WHERE id = :i"),
+                text(
+                    "SELECT f.id, f.relative_path, f.in_originals, f.source_id, s.removed_at, s.path,"
+                    " s.output_dir, s.scope, s.first_year FROM folders f"
+                    " JOIN sources s ON s.id = f.source_id WHERE f.id = :i"
+                ),
                 {"i": body.parent_id},
             )
         ).mappings().first()
-        if parent is None or parent["in_originals"]:
+        if parent is None or parent["in_originals"] or parent["removed_at"] is not None:
             raise ApiError(404, "not_found", "no such folder")
-        if parent["relative_path"] == "" and not year_folder(name, settings.first_year, settings.last_year):
+        if (
+            parent["relative_path"] == ""
+            and parent["scope"] == "year_folders"
+            and not year_folder(name, parent["first_year"], None)
+        ):
             raise ApiError(422, "validation_failed", "a top-level folder must be a year")
         new_path = join(parent["relative_path"], name)
         await conn.execute(
@@ -293,7 +310,11 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
         ).first()
         taken = (
             await conn.execute(
-                text("SELECT 1 FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"), {"p": new_path}
+                text(
+                    "SELECT 1 FROM folders WHERE source_id = :s"
+                    " AND path_key = mm_path_key(CAST(:p AS text))"
+                ),
+                {"p": new_path, "s": parent["source_id"]},
             )
         ).first()
         if still_there is None:
@@ -313,17 +334,18 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
             op_id = (
                 await conn.execute(
                     text(
-                        "INSERT INTO fs_operations (operation, dest_path, requested_by, batch_id)"
-                        " VALUES ('create_folder', :d, :u, :b) RETURNING id"
+                        "INSERT INTO fs_operations (source_id, operation, dest_path, requested_by, batch_id)"
+                        " VALUES (:s, 'create_folder', :d, :u, :b) RETURNING id"
                     ),
-                    {"d": new_path, "u": user.id, "b": batch_id},
+                    {"s": parent["source_id"], "d": new_path, "u": user.id, "b": batch_id},
                 )
             ).scalar_one()
         except IntegrityError as exc:  # another creation of the same path is pending
             raise ApiError(409, "already_exists", "a folder with that name is being created") from exc
         await audit(conn, user.id, "folder.create", "fs_batch", batch_id)
     # The directory.
-    code = await asyncio.to_thread(_make_directory, settings, parent["relative_path"], name)
+    view = view_for(settings, {"path": parent["path"], "output_dir": parent["output_dir"]})
+    code = await asyncio.to_thread(_make_directory, view, parent["relative_path"], name)
     if code is not None:
         await _fail_operation(engine, op_id, code)
         if code == "destination_exists":
@@ -338,19 +360,20 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
         row = (
             await conn.execute(
                 text(
-                    "INSERT INTO folders (parent_id, parent_path, name) VALUES (:p, :pp, :n)"
-                    " ON CONFLICT (path_key) DO NOTHING RETURNING id, relative_path"
+                    "INSERT INTO folders (source_id, parent_id, parent_path, name) VALUES (:s, :p, :pp, :n)"
+                    " ON CONFLICT (source_id, path_key) DO NOTHING RETURNING id, relative_path"
                 ),
-                {"p": parent["id"], "pp": parent["relative_path"], "n": name},
+                {"s": parent["source_id"], "p": parent["id"], "pp": parent["relative_path"], "n": name},
             )
         ).mappings().first()
         if row is None:  # a scan found it first
             row = (
                 await conn.execute(
                     text(
-                        "SELECT id, relative_path FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"
+                        "SELECT id, relative_path FROM folders"
+                        " WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"
                     ),
-                    {"p": new_path},
+                    {"p": new_path, "s": parent["source_id"]},
                 )
             ).mappings().one()
         await conn.execute(
@@ -361,7 +384,8 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
             {"i": op_id},
         )
     return {
-        "id": row["id"], "parent_id": parent["id"], "name": name, "relative_path": row["relative_path"],
+        "id": row["id"], "source_id": parent["source_id"], "parent_id": parent["id"], "name": name,
+        "relative_path": row["relative_path"],
         "folder_count": 0, "asset_count": 0, "total_file_count": 0, "total_bytes": 0,
         "total_local_file_count": 0, "total_local_bytes": 0,
         "batch_id": batch_id,
@@ -373,7 +397,8 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
 
 def _operation_dict(r) -> dict:
     return {
-        "id": r["id"], "operation": r["operation"], "status": r["status"], "batch_id": r["batch_id"],
+        "id": r["id"], "source_id": r["source_id"], "operation": r["operation"], "status": r["status"],
+        "batch_id": r["batch_id"],
         "undoes_id": r["undoes_id"], "file_id": r["asset_file_id"], "source_path": r["source_path"],
         "dest_path": r["dest_path"], "error_code": r["error_code"], "requested_by": r["requested_by"],
         "created_at": iso(r["created_at"]), "finished_at": iso(r["finished_at"]),
@@ -408,7 +433,8 @@ async def list_file_operations(
         rows = (
             await conn.execute(
                 text(
-                    "SELECT id, operation, status, batch_id, undoes_id, asset_file_id, source_path,"
+                    "SELECT id, source_id, operation, status, batch_id, undoes_id, asset_file_id,"
+                    " source_path,"
                     " dest_path, error_code, requested_by, created_at, finished_at FROM fs_operations"
                     f" WHERE {' AND '.join(where) or 'true'} ORDER BY id DESC LIMIT :lim"
                 ),
@@ -481,10 +507,24 @@ async def list_file_batches(
 async def undo_file_batch(id: PathId, user: User, engine: Engine, settings: Config) -> dict:
     if (err := _library_error(settings)) is not None:
         raise err
-    from backend.sync.library import real_root
+    from backend.sync.library import real_root, view_for
 
+    async with engine.connect() as conn:
+        used = (
+            await conn.execute(
+                text(
+                    "SELECT DISTINCT s.id, s.path, s.output_dir, s.removed_at IS NOT NULL AS removed"
+                    " FROM fs_operations o JOIN sources s ON s.id = o.source_id WHERE o.batch_id = :b"
+                ),
+                {"b": id},
+            )
+        ).mappings().all()
+    if any(u["removed"] for u in used):
+        raise ApiError(404, "not_found", "no such batch")
     try:
-        await asyncio.to_thread(real_root, settings)
+        for u in used:  # every source the batch touched must be reachable
+            view = view_for(settings, {"path": u["path"], "output_dir": u["output_dir"]})
+            await asyncio.to_thread(real_root, view)
     except OSError as exc:
         raise ApiError(409, "library_unavailable", "the library cannot be reached") from exc
     async with engine.begin() as conn:

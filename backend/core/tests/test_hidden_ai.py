@@ -15,7 +15,7 @@ async def test_hidden_photo_gets_no_ai_jobs(settings, engine):
         parent = (await conn.execute(text("SELECT id, relative_path FROM folders WHERE relative_path = '2020/05'"))).one()
         fid = (await conn.execute(
             text("INSERT INTO folders (parent_id, parent_path, name) VALUES (:p, :pp, '[Originals]')"
-                 " ON CONFLICT (path_key) DO UPDATE SET name = folders.name RETURNING id"),
+                 " ON CONFLICT (source_id, path_key) DO UPDATE SET name = folders.name RETURNING id"),
             {"p": parent.id, "pp": parent.relative_path})).scalar_one()
         await conn.execute(
             text("UPDATE asset_files SET folder_id = :f, folder_path = '2020/05/[Originals]' WHERE asset_id = :a"),

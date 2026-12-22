@@ -464,6 +464,76 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Source folders, in use first, then removed ones; each by ID. Not paged (a handful).
+         * @description Admin only, because it shows server paths. Members see the sources in use as the top level of `listFolders`, by name.
+         */
+        get: operations["listSources"];
+        put?: never;
+        /**
+         * Add a folder the server can read as a source, and queue a scan of it.
+         * @description The server makes the path canonical (docs/architecture.md, "Comparing source paths": a mapped drive becomes its share, links and junctions are followed, a trailing separator is dropped), then checks it can list the folder. If a removed source has the same folder, that source comes back (200, `restored: true`) with its old name and scope unless others are sent; its photos are shown again with everything people added. Otherwise a new source is made (201) with `scope: everything` by default. Either way a scan of the source is queued (`job_id`; it runs after a scan in progress) and reported like any other (`getScanReport`). Errors, checked in this order: 422 `validation_failed` (not an absolute path, not a UNC path with a share, or a name over 100 characters); 409 `path_unavailable` with `details.reason` `not_found`, `not_a_folder`, `access_denied` or `timeout` (10 s); 409 `already_exists` with `details.source_id` if a source in use has this folder; 409 `source_overlap` if the folder is inside or contains a source in use (`details.source_id`) or the server's own data or output folder (`details.reserved: true`); 409 `already_exists` with `details.field: name` if a source in use has the name (ignoring case). Sends `source.changed`, and for a restored source `resync` (`source`).
+         */
+        post: operations["createSource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sources/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a source. Its photos are hidden; nothing is deleted.
+         * @description Sets `removed_at`. From then on its files count as hidden (see Hidden originals), so lists, counts, search, map, people counts, questions and suggestions leave out photos that have no visible file in another source; its folders answer 404; it is not scanned or watched. No file on disk, photo, tag, face, person, rating, set or saved view is deleted, and the app's own files of the source stay on the server's disk. `createSource` with the same folder brings everything back. 409 `already_running` while a scan of the source runs or is queued, and `conflict` while one of its file operations is pending; the client may try again once they end. Removing the last source is allowed. Sends `source.changed` and `resync` (`source`).
+         */
+        delete: operations["deleteSource"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename a source, change its scope, or point it to the same photos at a new path.
+         * @description A new `path` is for the same photos seen from elsewhere, for example after the server moved to the NAS: the files keep their IDs, and the scan queued afterwards (`job_id`) finds them at their relative paths. If the path holds other photos, that scan finds more than 1,000 files missing and fails without marking any (unless the admin runs it with `allow_mass_missing`). A new `scope` or `first_year` applies from the next scan, which is queued: files no longer in scope count as missing (with the same 1,000 limit); widening the scope imports more. The path is checked as in `createSource` (409 `path_unavailable`, `already_exists`, `source_overlap`). 409 `already_running` while a scan of the source runs or is queued, and `conflict` while a file operation of the source is pending (path changes only). A removed source is 404: add its folder again with `createSource`. Sends `source.changed`.
+         */
+        patch: operations["updateSource"];
+        trace?: never;
+    };
+    "/server-folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The server's folders, for choosing a source. Folders only, never files.
+         * @description The folders the server sees, which can differ from the client's: the server reads the photos. Without `path`, the starting points: local and removable drives, mapped drives (as their share, `kind: network_drive`), the shares of the sources' hosts, and on Linux the folders of `MM_BROWSE_ROOTS`. With `path`: its subfolders by name, ignoring case; a path of the form `\\host` lists the host's shares (hidden `$` shares left out). Folders with the hidden or system attribute, and names beginning with `.`, `@`, `#` or `$` (system and recycle folders of NAS boxes and Windows), are left out. At most 2,000 entries, then `truncated`. Each entry says whether it can be added as a source. A listing that takes over 10 s, or that the server may not read, is 409 `path_unavailable` (`details.reason` `not_found`, `not_a_folder`, `access_denied` or `timeout`); an invalid path is 422. Admin only: it shows the names of folders anywhere the server can read.
+         */
+        get: operations["browseServerFolders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/folders": {
         parameters: {
             query?: never;
@@ -473,13 +543,13 @@ export interface paths {
         };
         /**
          * Visible subfolders of one folder, by name, with their counts and totals. Not paged.
-         * @description Hidden folders are not listed and not counted; a hidden `parent_id` is 404. Local files (see Two roots) count as photos of the folder they mirror; their files and bytes are given apart from the library's. Totals are computed when asked (estimated well under 200 ms for the library root), so they are always current.
+         * @description Without `parent_id`, the top level: the root folder of every source in use, named with the source's name (`relative_path` is empty), with the totals of the whole source. Removed sources, and a source whose path is not set yet, are not listed. With one source the app may open its root directly, so the tree looks as before; with two or more it shows the sources as the top level. Hidden folders are not listed and not counted; a hidden `parent_id`, or one of a removed source, is 404. Local files (see Two roots) count as photos of the folder they mirror; their files and bytes are given apart from the library's. Totals are computed when asked (estimated well under 200 ms for the largest source), so they are always current.
          */
         get: operations["listFolders"];
         put?: never;
         /**
-         * Create a folder on the NAS.
-         * @description 409 codes are `already_exists`, `library_read_only` and `library_unavailable`. A hidden `parent_id` is 404, and the name `[Originals]` (any case) is 422. The creation is a batch of one operation; `undoFileBatch` with `batch_id` removes the folder again while it is empty.
+         * Create a folder in a source.
+         * @description The folder is made in the source of `parent_id` (the root folder of a source is a valid parent). 409 codes are `already_exists`, `library_read_only` and `library_unavailable` (the source cannot be reached). A hidden `parent_id`, or one of a removed source, is 404, and the name `[Originals]` (any case) is 422. The creation is a batch of one operation; `undoFileBatch` with `batch_id` removes the folder again while it is empty.
          */
         post: operations["createFolder"];
         delete?: never;
@@ -499,7 +569,7 @@ export interface paths {
         put?: never;
         /**
          * Move or rename files. Runs as a job; each file succeeds or fails on its own.
-         * @description The whole request is checked first and refused if any ID is unknown (404), any revision is old or two files would get the same path (409). Existing files are never overwritten, and a rename cannot change the extension. An `.xmp` file beside the photo moves with it. Follow progress with `job.changed` events, and read results from `listFileOperations` with the `job_id`: one `FileOperation` per file, which failed on its own with an `error_code`. The job ends `done` once every file was tried, even if some failed (`progress.failed` counts them); it ends `failed` only if it could not run at all. 409 `library_read_only` while NAS writes are not approved, and `local_file` if a file is stored on the server's disk (`root: local`; only library files are moved). A hidden destination folder is 404. The request is one batch: undo it with `undoFileBatch` and the `batch_id`.
+         * @description The whole request is checked first and refused if any ID is unknown (404), any revision is old or two files would get the same path (409). Existing files are never overwritten, and a rename cannot change the extension. An `.xmp` file beside the photo moves with it. Follow progress with `job.changed` events, and read results from `listFileOperations` with the `job_id`: one `FileOperation` per file, which failed on its own with an `error_code`. The job ends `done` once every file was tried, even if some failed (`progress.failed` counts them); it ends `failed` only if it could not run at all. 409 `library_read_only` while NAS writes are not approved, and `local_file` if a file is stored on the server's disk (`root: local`; only library files are moved). A file moves only within its own source: a destination folder of another source is 409 `other_source` (copying between sources is not offered). A hidden destination folder, or a file or folder of a removed source, is 404. The request is one batch: undo it with `undoFileBatch` and the `batch_id`.
          */
         post: operations["moveFiles"];
         delete?: never;
@@ -576,7 +646,7 @@ export interface paths {
         };
         /**
          * Photos that exist as two or more identical visible files in the library. Report only; nothing is deleted.
-         * @description Only present, visible library files are counted and listed; hidden files and local files (see Two roots) are not. A local file is the app's own output, not a copy in the library. There is no total: show the number loaded, with "+" while `next_cursor` is not null.
+         * @description Only present, visible library files are counted and listed; hidden files and local files (see Two roots) are not. A local file is the app's own output, not a copy in the library. Copies in different sources count like copies in one source (files of removed sources are hidden and do not count). There is no total: show the number loaded, with "+" while `next_cursor` is not null.
          */
         get: operations["listDuplicates"];
         put?: never;
@@ -1258,14 +1328,14 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Library scans, newest first.
+         * Scans, newest first. Each scan reads one source.
          * @description To list the photos of one scan, use the filter `found_by_scans` with `after` = its ID − 1 and `through` = its ID; the count is its `photos_added` + `photos_changed`.
          */
         get: operations["listScans"];
         put?: never;
         /**
          * Start a scan now ("Check for new photos"). 409 `already_running` if one is running or queued.
-         * @description A scan only reads the library and the local root; it changes no photo file, so members may start one. Members get the whole library only: a member who sends a `folder_id` that is not null, or `allow_mass_missing: true`, gets 403 `forbidden`. The admin may use both. 409 `already_running` if a scan is running, or a whole-library scan is queued (for example by the weekly schedule) and has not started yet; `details.scan_id` is the running scan, or null if it is only queued. The app then says that a check is already under way and shows its progress from `scan.changed` or `getScanReport.running`; its result is reported like any other.
+         * @description A scan only reads a source and its local root; it changes no photo file, so members may start one. Every scan reads one source, and one runs at a time. Without `source_id` and `folder_id`, every source in use is scanned, one after another, in ID order: the answer is the scan of the first, and the others follow as their own scans (each with `scan.changed`). With `source_id`, that whole source. A source that cannot be reached gets a scan that fails with `library_unavailable` and marks nothing missing; the others go on. Members may scan every source or one whole source: a member who sends a `folder_id` that is not null, or `allow_mass_missing: true`, gets 403 `forbidden`. The admin may use both; a `folder_id` scans that folder in its source, and a `source_id` that does not match it is 422. A removed or unknown source or folder is 404; a source whose path is not set is 409 `library_unavailable`; no source in use is 409 `conflict`. 409 `already_running` if a scan is running, or any scan is queued (by the weekly schedule, a new source, or another request) and has not started yet; `details.scan_id` is the running scan, or null if one is only queued. The app then says that a check is already under way and shows its progress from `scan.changed` or `getScanReport.running`; its result is reported like any other.
          */
         post: operations["startScan"];
         delete?: never;
@@ -1283,7 +1353,7 @@ export interface paths {
         };
         /**
          * New and changed photos found by scans after a given one, for the notice "12 new photos, 3 changed".
-         * @description Covers the finished scans (any status but `running`: a failed or cancelled scan may still have added photos) with `after_scan_id` < ID ≤ `through_scan_id`, whole-library and folder scans alike. Counts follow the rules of `queryAssets` with the default filter: hidden originals and photos whose files are all gone are not counted, and each photo counts once (as added if it is both). They equal the photos that `queryAssets` lists for `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}`, which is what "Show" opens. The client remembers, per server and user, the highest `through_scan_id` it has reported, and passes it as `after` at its next start and after each `scan.changed` whose status is not `running`. Without a remembered value (first start), it calls without `after`, stores `through_scan_id` and shows no notice, so a first start does not announce the whole library. Scans from before this report existed record no photos and count 0.
+         * @description Covers the finished scans (any status but `running`: a failed or cancelled scan may still have added photos) with `after_scan_id` < ID ≤ `through_scan_id`, of every source, whole and folder scans alike; `by_source` splits the counts per source. Counts follow the rules of `queryAssets` with the default filter: hidden originals and photos whose files are all gone are not counted, and each photo counts once (as added if it is both). They equal the photos that `queryAssets` lists for `{"found_by_scans": {"after": after_scan_id, "through": through_scan_id}}`, which is what "Show" opens. The client remembers, per server and user, the highest `through_scan_id` it has reported, and passes it as `after` at its next start and after each `scan.changed` whose status is not `running`. Without a remembered value (first start), it calls without `after`, stores `through_scan_id` and shows no notice, so a first start does not announce the whole library. Scans from before this report existed record no photos and count 0.
          */
         get: operations["getScanReport"];
         put?: never;
@@ -1650,7 +1720,7 @@ export interface components {
         ];
         Error: {
             /** @enum {string} */
-            code: "validation_failed" | "invalid_cursor" | "selection_too_large" | "unauthenticated" | "invalid_credentials" | "account_locked" | "forbidden" | "not_found" | "asset_not_in_list" | "preview_not_ready" | "image_unreadable" | "file_missing" | "revision_conflict" | "conflict" | "already_exists" | "already_running" | "already_closed" | "nothing_to_undo" | "person_merged" | "person_in_use" | "model_mismatch" | "library_read_only" | "library_unavailable" | "local_file" | "output_unavailable" | "gemini_disabled" | "lease_lost" | "payload_too_large" | "internal_error" | "unavailable";
+            code: "validation_failed" | "invalid_cursor" | "selection_too_large" | "unauthenticated" | "invalid_credentials" | "account_locked" | "forbidden" | "not_found" | "asset_not_in_list" | "preview_not_ready" | "image_unreadable" | "file_missing" | "revision_conflict" | "conflict" | "already_exists" | "already_running" | "already_closed" | "nothing_to_undo" | "person_merged" | "person_in_use" | "model_mismatch" | "library_read_only" | "library_unavailable" | "local_file" | "other_source" | "source_overlap" | "path_unavailable" | "output_unavailable" | "gemini_disabled" | "lease_lost" | "payload_too_large" | "internal_error" | "unavailable";
             /** @description English text for developers; clients translate by code. */
             message: string;
             /** @description For example current_revision, or fields with their problems. */
@@ -1695,7 +1765,7 @@ export interface components {
             taken_to?: string;
             /** @description True: only photos without a date. False: no condition. */
             undated?: boolean;
-            /** @description Photos with a file in this folder, in either root (see Two roots). */
+            /** @description Photos with a file in this folder, in either root (see Two roots). The root folder of a source (top of listFolders) means the whole source. A folder of a removed source matches nothing. */
             folder_id?: components["schemas"]["Id"];
             /** @default true */
             include_subfolders?: boolean;
@@ -1752,6 +1822,8 @@ export interface components {
                  * @enum {string}
                  */
                 kind?: "added" | "changed";
+                /** @description Only photos found by scans of this source, as `ScanReport.by_source` counts them. Every photo is created by exactly one scan, so the sources' counts add up to the total. An unknown source is not an error and matches nothing. */
+                source_id?: components["schemas"]["Id"];
             };
         };
         /** @description Photos by ID, or every photo that matches a filter (at least one condition; `face_cluster_id` counts as one). The filter is evaluated again for each request. If its face group was replaced since the `dry_run` or since the photos were listed, the request fails with 404 `not_found` and changes nothing; it never falls back to another group. */
@@ -1844,15 +1916,17 @@ export interface components {
         };
         AssetFile: {
             id: components["schemas"]["Id"];
+            /** @description The source folder the file is in (or, for a local file, mirrors). Name it with the top level of listFolders. */
+            source_id: components["schemas"]["Id"];
             /**
-             * @description `library`: in the NAS photo library. `local`: created by the app and stored on the server's own disk, not on the NAS; during this stage label it "Saved on this PC". A local file is never hidden and is never moved by `moveFiles`. See Two roots.
+             * @description `library`: in its source folder (the NAS photo library or another source). `local`: created by the app and stored on the server's own disk, not on the NAS; during this stage label it "Saved on this PC". A local file is never hidden and is never moved by `moveFiles`. See Two roots.
              * @enum {string}
              */
             root: "library" | "local";
             /** @description For a local file, the library folder it mirrors. */
             folder_id: components["schemas"]["Id"];
             file_name: string;
-            /** @description For display only. The same form in both roots. */
+            /** @description For display only, relative to the source. The same form in both roots. With several sources, show the source name before it. */
             relative_path: string;
             /** @enum {string} */
             status: "present" | "missing";
@@ -1891,10 +1965,15 @@ export interface components {
         /** @description Counts include only present, visible files: missing files and everything in hidden folders are left out. The totals count files, so a photo with two copies counts twice, as two files, like a file manager would; `asset_count` counts photos. Local files (see Two roots) count in `asset_count`, because they are shown in this folder, and in the `total_local_*` fields; `total_file_count` and `total_bytes` count library files only, so they match the NAS. */
         Folder: {
             id: components["schemas"]["Id"];
-            /** Format: int64 */
+            source_id: components["schemas"]["Id"];
+            /**
+             * Format: int64
+             * @description Null for the root folder of a source.
+             */
             parent_id: number | null;
+            /** @description For the root folder of a source, the source name. */
             name: string;
-            /** @description For display only. */
+            /** @description For display only, relative to the source; empty for its root folder. */
             relative_path: string;
             /** @description Visible direct subfolders. */
             folder_count: number;
@@ -1904,7 +1983,7 @@ export interface components {
             total_file_count: number;
             /**
              * Format: int64
-             * @description The size of those files on the NAS, in bytes.
+             * @description The size of those files in the source, in bytes.
              */
             total_bytes: number;
             /** @description Local files ("Saved on this PC") in this folder and all visible folders below it. */
@@ -1917,6 +1996,8 @@ export interface components {
         };
         FileOperation: {
             id: components["schemas"]["Id"];
+            /** @description Both paths are in this source; an operation never crosses sources. */
+            source_id: components["schemas"]["Id"];
             /**
              * @description `delete_folder` only undoes a `create_folder`; `dest_path` is the folder removed.
              * @enum {string}
@@ -2228,14 +2309,98 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        /** @description An absolute folder path on the server: `D:\Photos`, `\\host\share\folder` (UNC), a mapped drive such as `Z:\Pics`, or `/share/Pics` when the server runs on Linux. `/` may be used for `\` on Windows. Relative paths, `..` parts, device paths and control characters are 422. */
+        ServerPath: string;
+        /**
+         * @description `everything`: every folder below the source, whatever its name (system and recycle folders such as `@Recycle` or `$RECYCLE.BIN` excepted, as everywhere). `year_folders`: only top-level folders named with a four-digit year from `first_year` on, with no upper limit; the first source (the earlier photo library) has this rule.
+         * @default everything
+         * @enum {string}
+         */
+        SourceScope: "everything" | "year_folders";
+        Source: {
+            id: components["schemas"]["Id"];
+            name: string;
+            /** @description As the server opens it, canonical. Null only for the first source until the server has started once with MM_LIBRARY_ROOT. */
+            path: string | null;
+            scope: components["schemas"]["SourceScope"];
+            /** @description Only for year_folders. */
+            first_year: number | null;
+            /** @description Its root folder: parent_id for listFolders, folder_id for filters and createFolder. */
+            root_folder_id: components["schemas"]["Id"];
+            /** @description Could be read at the last check. Always false while removed. */
+            available: boolean;
+            /** @description Changes are noticed at once by the file watcher. Only folders on the server's own disks are watched; network shares and mapped drives are not, and are checked by the weekly scan or "Check for new photos". */
+            watched: boolean;
+            /**
+             * Format: date-time
+             * @description When a scan of the whole source last completed.
+             */
+            last_full_scan_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Set while removed.
+             */
+            removed_at: string | null;
+            revision: components["schemas"]["Revision"];
+        };
+        SourceAdded: components["schemas"]["Source"] & {
+            /** @description True if a removed source with this folder came back. */
+            restored: boolean;
+            /**
+             * Format: int64
+             * @description The queued scan_library job; follow it with scan.changed.
+             */
+            job_id: number | null;
+        };
+        ServerFolderList: {
+            /** @description The canonical path listed; null for the starting points. */
+            path: string | null;
+            /** @description To go up; null at a drive, a share root or the starting points (then call without path). */
+            parent_path: string | null;
+            items: components["schemas"]["ServerFolder"][];
+            /** @description More than 2,000 entries; type a longer path. */
+            truncated: boolean;
+        };
+        ServerFolder: {
+            /** @description Folder, share or drive name; a drive shows its label too, as `D: (Data)`. */
+            name: string;
+            /** @description Canonical; pass it back as path, or to createSource. */
+            path: string;
+            /** @enum {string} */
+            kind: "drive" | "network_drive" | "share" | "folder";
+            /** @description createSource would accept this folder (it may still be unreadable). */
+            can_add: boolean;
+            /**
+             * @description Why it cannot be added: it is a source in use, lies inside one, contains one (`source_id` names it), or is or holds the server's own data folder (`reserved`).
+             * @enum {string|null}
+             */
+            reason: "is_source" | "inside_source" | "contains_source" | "reserved" | null;
+            /** Format: int64 */
+            source_id: number | null;
+            /**
+             * Format: int64
+             * @description Adding this folder brings back this removed source and its photos.
+             */
+            removed_source_id: number | null;
+        };
+        /** @description Fetch the top level of listFolders again (and listSources, for the admin). For `removed` and `restored` a `resync` (`source`) follows, as many photos were hidden or shown. No path is sent. */
+        SourceChangedEvent: {
+            source_id: components["schemas"]["Id"];
+            /** @enum {string} */
+            change: "added" | "updated" | "removed" | "restored";
+        };
         Status: {
             /** @description False: new faces, captions, answers and meaning-based search wait. */
             worker_online: boolean;
             /** Format: date-time */
             worker_last_seen_at: string | null;
-            /** @description False: the NAS photo library cannot be read; previews, the screen cache and local files still work. */
+            /** @description False: at least one source in use cannot be read (or has no path yet); previews, the screen cache and local files still work. */
             library_available: boolean;
-            /** @description False (now, until NAS writes are approved): the NAS is a read-only file source. Photos are read from it, but the app writes nothing to it: moves, renames and new folders are switched off (409 `library_read_only`), and derived files and `.xmp` sidecars are saved on the server's own disk instead (local output mode; files with `root: local`, "Saved on this PC"). Viewing, tagging, editing and everything else work as usual. True: the app may write to the NAS; moves are on, and new derived files and sidecars go beside the photos on the NAS. */
+            /** @description Sources in use that could not be read at the last check (every 60 s, 3 s each, in the background). Their photos show previews, but no `screen` or `original` image is made from them, and their scans fail without marking anything missing. */
+            unavailable_source_ids: components["schemas"]["Id"][];
+            /** @description One switch for every source. False (now, until NAS writes are approved): every source is a read-only file source. Photos are read from it, but the app writes nothing to it: moves, renames and new folders are switched off (409 `library_read_only`), and derived files and `.xmp` sidecars are saved on the server's own disk instead (local output mode; files with `root: local`, "Saved on this PC"). Viewing, tagging, editing and everything else work as usual. True: the app may write to the NAS; moves are on, and new derived files and sidecars go beside the photos on the NAS. */
             library_writable: boolean;
             /** @description True while the map file <data_dir>/map.pmtiles exists. */
             map_available: boolean;
@@ -2254,9 +2419,14 @@ export interface components {
         /** @description `files_*` count files in both roots, including new copies of photos already in the library and hidden originals. The photos users can see are counted in `ScanListItem` and `ScanReport`. */
         Scan: {
             id: components["schemas"]["Id"];
+            /** @description The source read. Scans from before sources are of the first source. */
+            source_id: components["schemas"]["Id"];
             /** @enum {string} */
             status: "running" | "completed" | "failed" | "cancelled";
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Null: the whole source.
+             */
             folder_id: number | null;
             files_seen: number;
             files_added: number;
@@ -2264,7 +2434,7 @@ export interface components {
             files_moved: number;
             files_missing: number;
             files_failed: number;
-            /** @description For example library_unavailable or too_many_missing. */
+            /** @description For example library_unavailable (this source cannot be read) or too_many_missing. */
             error?: string | null;
             /** Format: date-time */
             started_at: string;
@@ -2290,16 +2460,22 @@ export interface components {
             through_scan_id: number | null;
             photos_added: number;
             photos_changed: number;
+            /** @description The same counts per source of the scans, only sources with something found, in source ID order. They add up to `photos_added` and `photos_changed`. "Show" for one source adds its `source_id` to `found_by_scans`. */
+            by_source: {
+                source_id: components["schemas"]["Id"];
+                photos_added: number;
+                photos_changed: number;
+            }[];
             /** @description Of the counted photos, those with a queued or running `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for "still processing 5 of the new photos". AI jobs wait while the worker is offline (`Status.worker_online`); captions are not counted. Failed jobs do not count. */
             photos_processing: number;
             /**
              * Format: date-time
-             * @description When the newest completed whole-library scan finished, for "Last checked 3 days ago".
+             * @description For "Last checked 3 days ago": of the sources in use, the oldest time at which each last completed a scan of the whole source; null if one of them never did.
              */
             last_full_scan_at: string | null;
             /** @description The scan in progress, if any. */
             running: components["schemas"]["Scan"] | null;
-            /** @description A whole-library scan is queued and has not started yet. */
+            /** @description A scan is queued and has not started yet (also the next source of a scan of every source). */
             queued: boolean;
         };
         /** @enum {string} */
@@ -2498,10 +2674,15 @@ export interface components {
             /** @constant */
             type?: "status.changed";
             data?: components["schemas"]["Status"];
+        } | {
+            /** @constant */
+            type?: "source.changed";
+            data?: components["schemas"]["SourceChangedEvent"];
         });
+        /** @description `source`: a source was removed or came back, so many photos were hidden or shown. */
         ResyncEvent: {
             /** @enum {string} */
-            reason: "bulk_change" | "scan" | "merge" | "events_lost";
+            reason: "bulk_change" | "scan" | "merge" | "source" | "events_lost";
         };
         AssetChangedEvent: {
             asset_ids: components["schemas"]["Id"][];
@@ -3353,10 +3534,171 @@ export interface operations {
             422: components["responses"]["Invalid"];
         };
     };
+    listSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every source. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["Source"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    createSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    path: components["schemas"]["ServerPath"];
+                    /** @description Shown as the top of the folder tree. Default: the last part of the path (the share name for a share root). Spaces at either end are removed. */
+                    name?: string;
+                    scope?: components["schemas"]["SourceScope"];
+                    /** @description Only with scope year_folders (default 1997 there); 422 otherwise. */
+                    first_year?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description A removed source with this folder is back. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceAdded"];
+                };
+            };
+            /** @description Added. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceAdded"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Invalid"];
+        };
+    };
+    deleteSource: {
+        parameters: {
+            query: {
+                revision: components["parameters"]["RevisionQuery"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    updateSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    revision: components["schemas"]["Revision"];
+                    name?: string;
+                    path?: components["schemas"]["ServerPath"];
+                    scope?: components["schemas"]["SourceScope"];
+                    /** @description Only with scope year_folders. */
+                    first_year?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated. `job_id` is set if a scan was queued. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceAdded"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Invalid"];
+        };
+    };
+    browseServerFolders: {
+        parameters: {
+            query?: {
+                /** @description An absolute server path, as typed by the admin or from an earlier answer. Mapped drives and links are listed under their canonical path. */
+                path?: components["schemas"]["ServerPath"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The folders. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFolderList"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Invalid"];
+        };
+    };
     listFolders: {
         parameters: {
             query?: {
-                /** @description Default: the library root. */
+                /** @description Default: the top level, one root folder per source. */
                 parent_id?: components["schemas"]["Id"];
             };
             header?: never;
@@ -4997,6 +5339,8 @@ export interface operations {
     listScans: {
         parameters: {
             query?: {
+                /** @description Only scans of this source (removed ones included). */
+                source_id?: components["schemas"]["Id"];
                 cursor?: components["parameters"]["Cursor"];
                 limit?: components["parameters"]["Limit"];
             };
@@ -5035,11 +5379,16 @@ export interface operations {
                 "application/json": {
                     /**
                      * Format: int64
-                     * @description Default: the whole library. Admin only.
+                     * @description Default: every source in use.
+                     */
+                    source_id?: number | null;
+                    /**
+                     * Format: int64
+                     * @description Default: the whole source. Admin only.
                      */
                     folder_id?: number | null;
                     /**
-                     * @description Accept that many files are gone. Without it, such a scan fails and marks nothing missing. Admin only.
+                     * @description Accept that more than 1,000 files of a source are gone. Without it, such a scan fails and marks nothing missing. A source that cannot be read never marks anything, even with it. Admin only.
                      * @default false
                      */
                     allow_mass_missing?: boolean;

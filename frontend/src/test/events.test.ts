@@ -6,7 +6,7 @@ import { backoffSeconds, handleEvent, onAssetsChanged, useLive } from '../state/
 const status = (online: boolean): Status => ({
   worker_online: online,
   worker_last_seen_at: null,
-  library_available: true,
+  library_available: true, unavailable_source_ids: [],
   library_writable: false,
   map_available: false,
   gemini_enabled: false,

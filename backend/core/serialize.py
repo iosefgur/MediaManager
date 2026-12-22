@@ -47,6 +47,7 @@ def job_dict(row: Mapping[str, Any]) -> dict:
 def scan_dict(row: Mapping[str, Any]) -> dict:
     return {
         "id": row["id"],
+        "source_id": row["source_id"],
         "status": row["status"],
         "folder_id": row["folder_id"],
         "files_seen": row["files_seen"],
@@ -66,6 +67,6 @@ JOB_COLUMNS = (
     "error_message, created_at, finished_at"
 )
 SCAN_COLUMNS = (
-    "id, status, folder_id, files_seen, files_added, files_changed, files_moved, files_missing, "
+    "id, source_id, status, folder_id, files_seen, files_added, files_changed, files_moved, files_missing, "
     "files_failed, error, started_at, finished_at"
 )

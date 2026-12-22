@@ -1,6 +1,10 @@
 # ruff: noqa: E501, S608
 """Library scanner: resumable, idempotent, one bad file never stops it.
 
+A scan reads one source (docs/architecture.md "Sources"): its folder, its scope (`year_folders` or
+`everything`), its own folders and files in the database. Nothing of another source is read, marked
+missing or matched as a move.
+
 Walk order is a pre-order walk with names sorted by code point. `scan_runs.cursor` is the last
 directory whose own files are finished, so every directory whose path (as a tuple of names) is
 less than or equal to the cursor is done. A resumed scan skips those.
@@ -24,6 +28,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
@@ -32,7 +37,15 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from . import events, visibility
 from .hashing import FileEmpty, FileUnstable, Hashed, hash_file
-from .library import PathOutsideLibrary, is_link_or_reparse, real_root, resolve
+from .library import (
+    PathOutsideLibrary,
+    SourceInfo,
+    SourceView,
+    is_link_or_reparse,
+    load_source,
+    real_root,
+    resolve,
+)
 from .paths import (
     is_ignored_dir_name,
     is_image_name,
@@ -52,6 +65,14 @@ Heartbeat = Callable[[dict | None], Awaitable[None]]
 
 class ScanBusy(Exception):
     """Another scan handler holds the scan lock. Retry later."""
+
+
+class SourceNotScannable(Exception):
+    """The source does not exist or has been removed: there is nothing to scan and no row is made."""
+
+
+class SourceNotNamed(ValueError):
+    """No source was named and there is not exactly one source (`mm_only_source()` is NULL)."""
 
 
 @dataclass
@@ -90,6 +111,7 @@ class ScanSummary:
     files_missing: int
     files_failed: int
     extra: dict[str, int] = field(default_factory=dict)
+    source_id: int = 0
 
 
 @dataclass
@@ -144,7 +166,11 @@ class Scanner:
         self.options = options or ScanOptions()
         self.heartbeat = heartbeat
         self.run_id: int = 0
-        self.scope: str = ""  # relative path; '' is the whole library
+        self.source: SourceInfo | None = None
+        self.source_id: int = 0
+        self.view: SourceView | None = None  # settings whose library_root is the source folder
+        self.resumed = False  # start() took over a run that was already `running`
+        self.scope: str = ""  # relative path; '' is the whole source
         self.allow_mass_missing = False
         self.cursor: tuple[str, ...] | None = None
         self.fail_code: str | None = None
@@ -162,11 +188,20 @@ class Scanner:
     async def start(
         self,
         *,
+        source_id: int | None = None,
         folder_path: str | None = None,
         allow_mass_missing: bool = False,
         started_by: int | None = None,
+        resume_only: bool = False,
     ) -> int:
-        """Take the scan lock and create the run, or resume the one that is `running`."""
+        """Take the scan lock and create the run, or resume the one that is `running`.
+
+        A run that is already `running` is resumed whatever source is asked for (its source is the
+        one that is scanned, see `self.source_id`): with the lock held, no handler works on it, so it
+        was left by a crash or made by the API for this job. Otherwise a new run is made for
+        `source_id`, which must be named unless exactly one source exists. With `resume_only` a
+        new run is never made: if nothing is running, `noop` is set.
+        """
         lock = await self.engine.connect()
         await lock.execution_options(isolation_level="AUTOCOMMIT")
         got = (await lock.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": SCAN_LOCK_KEY})).scalar()
@@ -180,7 +215,7 @@ class Scanner:
                     (
                         await conn.execute(
                             text(
-                                """SELECT r.id, r.cursor, r.allow_mass_missing, f.relative_path AS scope
+                                """SELECT r.id, r.cursor, r.allow_mass_missing, r.source_id, f.relative_path AS scope
                                FROM scan_runs r LEFT JOIN folders f ON f.id = r.folder_id
                                WHERE r.status = 'running'"""
                             )
@@ -189,10 +224,24 @@ class Scanner:
                     .mappings()
                     .first()
                 )
+                if row is None and resume_only:
+                    self.noop = True
+                    return 0
                 if row is None:
+                    if source_id is None:
+                        source_id = (await conn.execute(text("SELECT mm_only_source()"))).scalar()
+                        if source_id is None:
+                            raise SourceNotNamed("a scan must name its source")
+                    source = await load_source(conn, source_id)
+                    if source is None or source.removed:
+                        raise SourceNotScannable
+                    self._set_source(source)
                     folder_id = None
                     if folder_path:
-                        resolve(self.settings, folder_path)  # raises if it leaves the library
+                        if self.view is None:
+                            self.noop = True  # no path: nothing to scan a folder of
+                            return 0
+                        resolve(self.view, folder_path)  # raises if it leaves the source
                         folder_id = await self._existing_folder_id(conn, folder_path)
                         if folder_id is None and await self._is_dir(folder_path):
                             folder_id = await self._ensure_folder_in(conn, folder_path)
@@ -202,16 +251,20 @@ class Scanner:
                     self.run_id = (
                         await conn.execute(
                             text(
-                                """INSERT INTO scan_runs (folder_id, allow_mass_missing, started_by)
-                                   VALUES (:f, :a, :u) RETURNING id"""
+                                """INSERT INTO scan_runs (source_id, folder_id, allow_mass_missing, started_by)
+                                   VALUES (:s, :f, :a, :u) RETURNING id"""
                             ),
-                            {"f": folder_id, "a": allow_mass_missing, "u": started_by},
+                            {"s": source.id, "f": folder_id, "a": allow_mass_missing, "u": started_by},
                         )
                     ).scalar_one()
                     self.scope = folder_path or ""
                     self.allow_mass_missing = allow_mass_missing
                     self.cursor = None
                 else:
+                    source = await load_source(conn, row["source_id"])
+                    assert source is not None  # foreign key
+                    self._set_source(source)
+                    self.resumed = True
                     self.run_id = row["id"]
                     self.scope = row["scope"] or ""
                     self.allow_mass_missing = bool(row["allow_mass_missing"]) or allow_mass_missing
@@ -222,12 +275,22 @@ class Scanner:
                             {"i": self.run_id},
                         )
             log.info(
-                "scan run %s started or resumed, scope=%s", self.run_id, "folder" if self.scope else "library"
+                "scan run %s started or resumed, source=%s scope=%s",
+                self.run_id,
+                self.source_id,
+                "folder" if self.scope else "source",
             )
         except BaseException:
             await self.close()
             raise
         return self.run_id
+
+    def _set_source(self, source: SourceInfo) -> None:
+        self.source = source
+        self.source_id = source.id
+        self.view = SourceView(self.settings, Path(source.path)) if source.path else None
+        self._folder_ids = {}
+        self._root_id = None
 
     async def close(self) -> None:
         lock, self._lock_conn = self._lock_conn, None
@@ -240,37 +303,62 @@ class Scanner:
     # ---------------------------------------------------------------- walking
 
     def _in_scope_year(self, name: str) -> bool:
-        return year_folder(name, self.settings.first_year, getattr(self.settings, "last_year", None))
+        """A top-level folder of a `year_folders` source that is read (no upper limit)."""
+        assert self.source is not None and self.source.first_year is not None
+        return year_folder(name, self.source.first_year, None)
 
     def _abs(self, rel: str) -> str:
-        return str(resolve(self.settings, rel))
+        assert self.view is not None
+        return real_root(self.view) if not rel else str(resolve(self.view, rel))
+
+    async def _has_present_files(self) -> bool:
+        async with self.engine.connect() as conn:
+            return bool(
+                (
+                    await conn.execute(
+                        text(
+                            """SELECT EXISTS (SELECT 1 FROM asset_files WHERE source_id = :s
+                                              AND root = 'library' AND status = 'present')"""
+                        ),
+                        {"s": self.source_id},
+                    )
+                ).scalar_one()
+            )
 
     async def walk(self) -> None:
-        """Visit every directory in scope. Sets `fail_code` if the library cannot be read."""
+        """Visit every directory in scope. Sets `fail_code` if the source cannot be read."""
+        if self.view is None:  # a source with no path
+            self.fail_code = "library_unavailable"
+            return
         try:
-            root = real_root(self.settings)
+            root = real_root(self.view)
             entries = await asyncio.to_thread(lambda: os.listdir(root))
         except OSError:
             self.fail_code = "library_unavailable"
             return
-        if not entries:  # an unmounted share often looks like an empty folder
+        # An unmounted share often looks like an empty folder. A new, still empty source is not an
+        # outage, so an empty folder fails only where the database says there were photos in it.
+        if not entries and await self._has_present_files():
             self.fail_code = "library_unavailable"
             return
 
+        assert self.source is not None
+        year_rule = self.source.year_folders
         if self.scope:
-            first = self.scope.split("/", 1)[0]
-            if not self._in_scope_year(first):
+            if year_rule and not self._in_scope_year(self.scope.split("/", 1)[0]):
                 return
             if not await self._is_dir(self.scope):
                 return  # the folder is gone; finalize decides about its files
             await self._walk_dir(self.scope)
-        else:
+        elif year_rule:
             tops: list[str] = []
             for name in sorted(entries):
                 if self._in_scope_year(name) and await self._is_dir(name):
                     tops.append(name)
             for top in tops:
                 await self._walk_dir(top)
+        else:
+            await self._walk_dir("")  # the source folder itself, then everything below it
         await self._flush_idle(force=True)
 
     async def _is_dir(self, rel: str) -> bool:
@@ -287,7 +375,7 @@ class Scanner:
         return self.cursor is not None and parts <= self.cursor
 
     async def _walk_dir(self, rel: str) -> None:
-        parts = tuple(rel.split("/"))
+        parts = tuple(rel.split("/")) if rel else ()  # the source folder itself is the empty path
         if self._done(parts) and self.cursor is not None and self.cursor[: len(parts)] != parts:
             return  # the whole subtree is before the cursor
         try:
@@ -337,10 +425,10 @@ class Scanner:
                    FROM unnest(CAST(:names AS text[])) AS n(name)
                    LEFT JOIN asset_files af
                           ON af.path_key = mm_path_key(mm_join_path(CAST(:d AS text), n.name))
-                         AND af.root = 'library'
+                         AND af.root = 'library' AND af.source_id = :s
                    LEFT JOIN assets a ON a.id = af.asset_id"""
             ),
-            {"d": rel, "names": names},
+            {"d": rel, "names": names, "s": self.source_id},
         )
         return {r["name"]: r for r in res.mappings()}
 
@@ -424,7 +512,7 @@ class Scanner:
         path = join(rel, it.name)
         try:
             it.hashed = await asyncio.to_thread(
-                hash_file, self.settings, path, quiet_seconds=self.options.quiet_seconds
+                hash_file, self.view, path, quiet_seconds=self.options.quiet_seconds
             )
         except FileNotFoundError:
             it.outcome = "vanished"
@@ -445,10 +533,11 @@ class Scanner:
                     text(
                         """SELECT pg_try_advisory_xact_lock(hashtextextended(mm_path_key(CAST(:p AS text)), 0)) AS got,
                                   EXISTS (SELECT 1 FROM fs_operations o WHERE o.status = 'pending'
+                                          AND o.source_id = :s
                                           AND ((o.dest_root = 'library' AND o.dest_path_key = mm_path_key(CAST(:p AS text)))
                                                OR (o.source_root = 'library' AND o.source_path_key = mm_path_key(CAST(:p AS text))))) AS busy"""
                     ),
-                    {"p": p},
+                    {"p": p, "s": self.source_id},
                 )
             ).one()
             if not r.got or r.busy:
@@ -622,10 +711,11 @@ class Scanner:
         await conn.execute(
             text(
                 """INSERT INTO asset_files (asset_id, folder_id, folder_path, file_name, byte_size,
-                                            mtime_ns, last_scan_id)
-                   VALUES (:a, :f, :fp, :n, :s, :m, :r)"""
+                                            mtime_ns, last_scan_id, source_id)
+                   VALUES (:a, :f, :fp, :n, :s, :m, :r, :src)"""
             ),
             {
+                "src": self.source_id,
                 "a": asset_id,
                 "f": folder_id,
                 "fp": rel,
@@ -642,13 +732,14 @@ class Scanner:
             text(
                 """SELECT af.id, af.folder_id, af.file_name, af.relative_path
                    FROM asset_files af
-                   WHERE af.asset_id = :a AND af.root = 'library' AND af.last_scan_id IS DISTINCT FROM :r
+                   WHERE af.asset_id = :a AND af.root = 'library' AND af.source_id = :src
+                     AND af.last_scan_id IS DISTINCT FROM :r
                      AND NOT EXISTS (SELECT 1 FROM fs_operations o
                                      WHERE o.status = 'pending' AND o.asset_file_id = af.id)
                    ORDER BY (mm_path_key(af.file_name) = mm_path_key(CAST(:n AS text))) DESC,
                             (af.status = 'missing') DESC, af.id"""
             ),
-            {"a": asset_id, "r": self.run_id, "n": name},
+            {"a": asset_id, "r": self.run_id, "n": name, "src": self.source_id},
         )
         for cand in res.mappings().all():
             if await asyncio.to_thread(self._lexists, cand["relative_path"]):
@@ -669,14 +760,20 @@ class Scanner:
     async def _root_folder_id(self, conn: AsyncConnection) -> int:
         if self._root_id is None:
             self._root_id = (
-                await conn.execute(text("SELECT id FROM folders WHERE parent_id IS NULL"))
+                await conn.execute(
+                    text("SELECT id FROM folders WHERE parent_id IS NULL AND source_id = :s"),
+                    {"s": self.source_id},
+                )
             ).scalar_one()
         return self._root_id
 
     async def _existing_folder_id(self, conn: AsyncConnection, rel: str) -> int | None:
         return (
             await conn.execute(
-                text("SELECT id FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"), {"p": rel}
+                text(
+                    "SELECT id FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"
+                ),
+                {"p": rel, "s": self.source_id},
             )
         ).scalar()
 
@@ -688,6 +785,8 @@ class Scanner:
             return await self._ensure_folder_in(conn, rel)
 
     async def _ensure_folder_in(self, conn: AsyncConnection, rel: str, *, cache: bool = True) -> int:
+        if not rel:
+            return await self._root_folder_id(conn)
         if rel in self._folder_ids:
             return self._folder_ids[rel]
         parent_rel, name = split(rel)
@@ -698,25 +797,29 @@ class Scanner:
         )
         row = (
             await conn.execute(
-                text("SELECT id, name FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"),
-                {"p": rel},
+                text(
+                    "SELECT id, name FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"
+                ),
+                {"p": rel, "s": self.source_id},
             )
         ).first()
         if row is None:
             fid = (
                 await conn.execute(
                     text(
-                        """INSERT INTO folders (parent_id, parent_path, name) VALUES (:pi, :pp, :n)
-                           ON CONFLICT (path_key) DO NOTHING RETURNING id"""
+                        """INSERT INTO folders (source_id, parent_id, parent_path, name) VALUES (:s, :pi, :pp, :n)
+                           ON CONFLICT (source_id, path_key) DO NOTHING RETURNING id"""
                     ),
-                    {"pi": parent_id, "pp": parent_rel, "n": name},
+                    {"s": self.source_id, "pi": parent_id, "pp": parent_rel, "n": name},
                 )
             ).scalar()
             if fid is None:  # created by someone else just now
                 fid = (
                     await conn.execute(
-                        text("SELECT id FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"),
-                        {"p": rel},
+                        text(
+                            "SELECT id FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"
+                        ),
+                        {"p": rel, "s": self.source_id},
                     )
                 ).scalar_one()
         else:
@@ -823,19 +926,27 @@ class Scanner:
                 "new_assets": self.c.new_assets,
                 "replaced": self.c.replaced,
             },
+            source_id=self.source_id,
         )
 
     def _scope_sql(self) -> tuple[str, dict[str, Any]]:
+        """Which files of this source the scan decides about (the scan's own scope, never another
+        source's files)."""
+        assert self.source is not None
+        base = "af.source_id = :src AND "
         if self.scope:
             return (
-                "(af.relative_path = CAST(:scope AS text) OR left(af.relative_path, length(CAST(:scope AS text)) + 1) = CAST(:scope AS text) || '/')",
-                {"scope": self.scope},
+                base
+                + "(af.relative_path = CAST(:scope AS text) OR left(af.relative_path, length(CAST(:scope AS text)) + 1) = CAST(:scope AS text) || '/')",
+                {"scope": self.scope, "src": self.source_id},
             )
+        if not self.source.year_folders:
+            return base + "true", {"src": self.source_id}
         return (
-            "(split_part(af.relative_path, '/', 1) ~ '^[0-9]{4}$' "
-            "AND CAST(split_part(af.relative_path, '/', 1) AS integer) >= :first_year "
-            "AND (CAST(:last_year AS integer) IS NULL OR CAST(split_part(af.relative_path, '/', 1) AS integer) <= CAST(:last_year AS integer)))",
-            {"first_year": self.settings.first_year, "last_year": getattr(self.settings, "last_year", None)},
+            base
+            + "(split_part(af.relative_path, '/', 1) ~ '^[0-9]{4}$' "
+            "AND CAST(split_part(af.relative_path, '/', 1) AS integer) >= :first_year)",
+            {"first_year": self.source.first_year, "src": self.source_id},
         )
 
     async def _mark_missing(self, conn: AsyncConnection) -> str | None:
@@ -884,11 +995,11 @@ class Scanner:
         return None
 
     async def _link_earlier_edit_pairs(self, conn: AsyncConnection) -> None:
-        scope = ""
-        params: dict[str, Any] = {}
+        scope = "AND e.source_id = :src AND o.source_id = :src"
+        params: dict[str, Any] = {"src": self.source_id}
         if self.scope:
-            scope = (
-                "AND (e.relative_path = CAST(:scope AS text) OR left(e.relative_path, "
+            scope += (
+                " AND (e.relative_path = CAST(:scope AS text) OR left(e.relative_path, "
                 "length(CAST(:scope AS text)) + 1) = CAST(:scope AS text) || '/')"
             )
             params["scope"] = self.scope
@@ -928,15 +1039,24 @@ async def scan_library(
     engine: AsyncEngine,
     settings: Any,
     *,
+    source_id: int | None = None,
     folder_path: str | None = None,
     allow_mass_missing: bool = False,
     started_by: int | None = None,
     options: ScanOptions | None = None,
     heartbeat: Heartbeat | None = None,
 ) -> ScanSummary:
-    """Run (or resume) one scan from start to finish in its own transactions."""
+    """Run (or resume) one scan of one source from start to finish in its own transactions.
+
+    `source_id` may be left out only while exactly one source exists (`mm_only_source()`).
+    """
     scanner = Scanner(engine, settings, options=options, heartbeat=heartbeat)
-    await scanner.start(folder_path=folder_path, allow_mass_missing=allow_mass_missing, started_by=started_by)
+    await scanner.start(
+        source_id=source_id,
+        folder_path=folder_path,
+        allow_mass_missing=allow_mass_missing,
+        started_by=started_by,
+    )
     if scanner.noop:
         await scanner.close()
         return ScanSummary(0, "completed", None, 0, 0, 0, 0, 0, 0)

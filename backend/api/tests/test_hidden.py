@@ -201,7 +201,8 @@ async def test_tag_counts_leave_hidden_photos_out(client, users, hl):
 
 async def test_folders_list_totals_and_hide_hidden_ones(client, users, hl):
     ann = H(users, "ann")
-    top = next(f for f in (await client.get("/folders", headers=ann)).json()["items"] if f["name"] == "HidTest")
+    top = next(f for f in (await client.get("/folders", headers=ann, params={"parent_id": hl["root"]})).json()["items"]
+               if f["name"] == "HidTest")
     # visible present files below: a, e (edit), both, twice (4 directly) + b, twice2 in Sub = 6 files of 100 bytes
     # ("lost" is missing; its hidden copy and everything in [Originals] folders are not counted)
     assert top["folder_count"] == 1  # Sub; [Originals] is not a folder for clients
@@ -214,13 +215,14 @@ async def test_folders_list_totals_and_hide_hidden_ones(client, users, hl):
         r = await client.get("/folders", headers=ann, params={"parent_id": hl[hidden]})
         assert (r.status_code, r.json()["code"]) == (404, "not_found"), hidden
     # sorted by name, ignoring case
-    names = [f["name"] for f in (await client.get("/folders", headers=ann)).json()["items"]]
+    names = [f["name"] for f in (await client.get("/folders", headers=ann, params={"parent_id": hl["root"]})).json()["items"]]
     assert names == sorted(names, key=str.lower)
 
 
 async def test_folders_list_has_every_required_key_of_the_schema(client, users, hl):
-    import yaml
     from pathlib import Path
+
+    import yaml
 
     spec = yaml.safe_load((Path(__file__).parents[3] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
     required = set(spec["components"]["schemas"]["Folder"]["required"])
@@ -233,7 +235,8 @@ async def test_folders_list_has_every_required_key_of_the_schema(client, users, 
 
 async def test_a_folder_total_counts_a_photo_with_two_copies_twice(client, users, hl):
     ann = H(users, "ann")
-    top = next(f for f in (await client.get("/folders", headers=ann)).json()["items"] if f["name"] == "HidTest")
+    top = next(f for f in (await client.get("/folders", headers=ann, params={"parent_id": hl["root"]})).json()["items"]
+               if f["name"] == "HidTest")
     photos = await query(client, ann, folder_id=hl["top"])
     assert top["total_file_count"] == 6 and len(photos) == 5  # `twice` has two files
 

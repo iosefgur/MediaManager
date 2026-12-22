@@ -7,7 +7,7 @@ import { formatNumber } from '../lib/format';
 import { useBrowse } from '../state/browse';
 import { showMenu, showMenuAt, type MenuItem } from '../state/contextMenu';
 import { useLive } from '../state/events';
-import { isHiddenFolder as hidden, syncFolders, toggleFolder, useFolders, visibleFolders } from '../state/folders';
+import { isHiddenFolder as hidden, isSourceRoot, syncFolders, toggleFolder, useFolders, visibleFolders } from '../state/folders';
 import { folderTrail, useNames } from '../state/names';
 import { useFollowDay } from '../state/topDay';
 import { useUi } from '../state/ui';
@@ -32,6 +32,7 @@ export function FolderTree() {
   const focusRequest = useUi((s) => s.folderFocusRequest);
   const names = useNames((s) => s.folders);
   const followDay = useFollowDay();
+  const unavailable = useLive((s) => s.status?.unavailable_source_ids);
   const refs = useRef<Map<number, HTMLElement>>(new Map());
   const setFocus = (id: number | null) => useFolders.setState({ focus: id });
 
@@ -182,6 +183,11 @@ export function FolderTree() {
                   onKeyDown={(e) => onKeyDown(e, index)}
                 >
                   <span className="name">{folder.name}</span>
+                  {isSourceRoot(folder) && unavailable?.includes(folder.source_id) && (
+                    <span className="pill warn" data-testid="source-unavailable" title={t('sourceUnavailableHint')}>
+                      {t('sourceUnavailable')}
+                    </span>
+                  )}
                   {total > 0 && (
                     <span className="count" data-testid="folder-total" title={hint}>
                       <span aria-hidden="true">{formatNumber(total)}</span>

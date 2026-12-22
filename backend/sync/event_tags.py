@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .paths import is_originals_dir
+from .paths import is_originals_dir, year_index
 
 MAX_TAG_LENGTH = 100
 
@@ -102,9 +102,18 @@ def event_name_of_folder(
 
 
 def event_name_for_path(relative_path: str) -> str | None:
-    """Event of a file path: the first folder below the year (skipping month, day and camera folders)
-    that has a meaningful name."""
-    folders = relative_path.split("/")[1:-1]  # drop the year folder and the file name
+    """Event of a file path (relative to its source): the first folder below the year (skipping
+    month, day and camera folders) that has a meaningful name.
+
+    The year is the first folder named with four digits; folders above it say nothing. A path without
+    a year folder (a source that holds everything) has no year level: its folders count from the top,
+    and a month name at the top is skipped like one below a year. In a source of year folders the
+    year is always the first folder, so the result is the same as when the rule was only for them.
+    """
+    folders = relative_path.split("/")[:-1]  # drop the file name
+    yi = year_index(folders)
+    start = 0 if yi is None else yi + 1
+    folders = folders[start:]
     for i, folder in enumerate(folders):
         if is_originals_dir(folder):
             break  # `[Originals]` and everything below it is hidden: it never names an event

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from backend.core.config import Settings
 from backend.core.db import make_engine
 from backend.core.migrate import migrate
+from backend.core.sources import seed_first_source
 
 ADMIN_URL = os.environ.get("MM_TEST_ADMIN_URL", "postgresql://postgres:dev@127.0.0.1:55439/postgres")
 
@@ -49,6 +50,7 @@ def settings(database_url: str, tmp_path_factory: pytest.TempPathFactory) -> Set
         database_url=database_url,
         library_root=root / "library",
         data_dir=root / "data",
+        output_root=root / "output",
         job_poll_seconds=0.2,
         job_stop_grace_seconds=1,
         enqueue_ai_jobs=False,
@@ -58,6 +60,7 @@ def settings(database_url: str, tmp_path_factory: pytest.TempPathFactory) -> Set
 @pytest_asyncio.fixture(scope="session")
 async def engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
     eng = make_engine(settings)
+    await seed_first_source(eng, settings)  # the first source takes library_root, as at server start
     yield eng
     await eng.dispose()
 

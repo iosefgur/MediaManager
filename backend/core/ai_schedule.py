@@ -9,20 +9,21 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from backend.core.jobs import enqueue
+from backend.core.visibility import visible_file
 
 KEEP_QUERY_EMBEDDINGS = 5000
 
-_NEW_FACES_SQL = """
+_NEW_FACES_SQL = f"""
 SELECT EXISTS (
   SELECT 1 FROM faces f JOIN assets a ON a.id = f.asset_id
   WHERE f.model_id = (SELECT id FROM ai_models WHERE kind = 'face' AND is_active)
     AND f.decided_by IS NULL
-    AND EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = a.id AND NOT vf.in_originals)
+    AND EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = a.id AND {visible_file('vf')})
     AND f.created_at > greatest(
           coalesce((SELECT max(started_at) FROM jobs WHERE job_type = 'cluster_faces' AND status = 'done'),
                    '-infinity'),
           coalesce((SELECT max(created_at) FROM face_clusters), '-infinity')))
-"""
+"""  # noqa: S608 - only fixed SQL fragments are interpolated, no user value
 
 
 async def queue_cluster_faces(engine: AsyncEngine) -> bool:

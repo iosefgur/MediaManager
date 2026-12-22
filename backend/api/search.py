@@ -31,6 +31,7 @@ from backend.api.filters import (
 )
 from backend.api.guard import Engine, User, new_router, role
 from backend.core.jobs import enqueue
+from backend.core.visibility import visible_file
 
 router = new_router()
 
@@ -84,7 +85,7 @@ def _text_flags(words: list[str], params: dict) -> dict[str, str]:
         + _like_words(words, "t.search_key", params) + ")",
         "description": "EXISTS (SELECT 1 FROM asset_descriptions d WHERE d.asset_id = a.id"
         " AND d.status <> 'rejected' AND " + _like_words(words, "mm_search_key(d.body)", params) + ")",
-        "file_name": "EXISTS (SELECT 1 FROM asset_files sf WHERE sf.asset_id = a.id AND NOT sf.in_originals"
+        "file_name": f"EXISTS (SELECT 1 FROM asset_files sf WHERE sf.asset_id = a.id AND {visible_file('sf')}"
         " AND " + _like_words(words, "mm_search_key(sf.relative_path)", params) + ")",
     }
     if sum(len(w) for w in words) >= 3:  # one or two letters would match every place

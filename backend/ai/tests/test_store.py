@@ -220,3 +220,18 @@ async def test_clusters_reject_double_membership(engine):
         model = await face_model(conn)
         with pytest.raises(ResultInvalid):
             await store_clusters(conn, model, [[1, 2], [2, 3]])
+
+
+async def test_photos_of_a_removed_source_get_no_suggest_job(engine):
+    async with engine.begin() as conn:
+        model = await face_model(conn)
+        user = await make_user(conn)
+        person = await make_person(conn, user)
+        await sample_faces(conn, user, person, rand_vec(new_seed()), model)
+        asset = await make_asset(conn)
+        await conn.execute(text("UPDATE sources SET removed_at = now() WHERE id = 1"))
+        res = await store_detect_faces(conn, asset, model, [face((0.1, 0.1, 0.2, 0.2), rand_vec(new_seed()))])
+        assert not res.suggest_queued
+        await conn.execute(text("UPDATE sources SET removed_at = NULL WHERE id = 1"))
+        res = await store_detect_faces(conn, asset, model, [face((0.1, 0.1, 0.2, 0.2), rand_vec(new_seed()))])
+        assert res.suggest_queued

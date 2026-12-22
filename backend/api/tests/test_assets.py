@@ -227,7 +227,10 @@ async def test_asset_detail(client, users, library):
 
 async def test_folders(client, users, library):
     L, h = library, users["ann"][1]
-    top = (await client.get("/folders", headers=h)).json()["items"]
+    sources = (await client.get("/folders", headers=h)).json()["items"]  # the top level: one folder per source
+    assert [(f["name"], f["parent_id"], f["relative_path"], f["id"]) for f in sources] == [
+        ("Photo library", None, "", L["root"])]
+    top = (await client.get("/folders", headers=h, params={"parent_id": L["root"]})).json()["items"]
     assert [f["name"] for f in top] == ["2014", "Misc"]
     assert top[0]["folder_count"] == 1 and top[0]["relative_path"] == "2014"
     jul = (await client.get("/folders", headers=h, params={"parent_id": L["y2014"]})).json()["items"]

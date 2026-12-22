@@ -6,12 +6,12 @@ import pytest
 import yaml
 from fastapi.routing import APIRoute, APIWebSocketRoute
 
-from backend.api import accounts, assets, changes, files, people, search, sets, system, tags, workers
+from backend.api import accounts, assets, changes, files, people, search, sets, sources, system, tags, workers
 from backend.api.app import PREFIX
 from backend.api.guard import GuardedRoute
 
 SPEC = yaml.safe_load((Path(__file__).parents[3] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
-MODULES = (accounts, assets, changes, files, people, search, sets, system, tags, workers)
+MODULES = (accounts, assets, changes, files, people, search, sets, sources, system, tags, workers)
 
 # What the server must serve so far (the other operations come in later phases).
 PHASE_2 = {
@@ -29,6 +29,7 @@ PHASE_3_UNDO = {
     "createFolder", "listFileOperations", "listFileBatches", "undoFileBatch", "undoChange",
     "bulkSetLocation",
 }
+SOURCES = {"listSources", "createSource", "updateSource", "deleteSource", "browseServerFolders"}
 PHASE_4 = {
     "searchAssets", "listSimilarAssets", "listWorkers", "createWorker", "revokeWorker",
     "claimJobs", "heartbeatJob", "completeJob", "failJob", "getWorkerImage", "getFaceEmbeddings",
@@ -67,7 +68,7 @@ def test_routes_match_spec():
     assert not ws  # it is added by the app, with the path below
     assert spec_ops[("/events", "get")]["x-required-role"] == system.WEBSOCKET_ROLES["/events"]
     seen.add("openEventStream")
-    assert seen == PHASE_2 | PHASE_3 | PHASE_3_UNDO | PHASE_4
+    assert seen == PHASE_2 | PHASE_3 | PHASE_3_UNDO | PHASE_4 | SOURCES
 
 
 def test_app_serves_nothing_else(app):

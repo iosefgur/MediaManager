@@ -11,6 +11,10 @@ operation (the suppression tokens follow by trigger); transaction B locks again,
 filesystem and the `folders` table, and marks the operation `done`. `recover_folder_operation`
 finishes or fails whatever a crash left pending; running a step twice is harmless.
 
+A folder belongs to one source: every operation names it (`source_id`; a reversal takes it from the
+operation it undoes), looks folders and files up in that source only, and reads the disk through
+that source's folder.
+
 Locks: the folder's own path and its parent's, in `lock_paths`. Moves lock their destination
 folder's path, so a folder cannot be removed while something moves into it.
 """
@@ -101,7 +105,8 @@ async def _result(engine: AsyncEngine, op_id: int) -> FolderResult:
                 await conn.execute(
                     text(
                         """SELECT o.status, o.error_code, o.batch_id,
-                                  (SELECT f.id FROM folders f WHERE f.path_key = o.dest_path_key) AS folder_id
+                                  (SELECT f.id FROM folders f WHERE f.source_id = o.source_id
+                                                                AND f.path_key = o.dest_path_key) AS folder_id
                            FROM fs_operations o WHERE o.id = :i"""
                     ),
                     {"i": op_id},
@@ -123,20 +128,30 @@ async def _insert_failed(
     batch_id: int | None,
     undoes_id: int | None,
     job_id: int | None,
+    source_id: int | None,
 ) -> int:
     return (
         await conn.execute(
             text(
                 """INSERT INTO fs_operations (operation, status, job_id, batch_id, undoes_id, dest_path,
-                          requested_by, error_code, finished_at)
-                   VALUES (:o, 'failed', :j, :b, :u, :d, :r, :c, now()) RETURNING id"""
+                          requested_by, error_code, finished_at, source_id)
+                   VALUES (:o, 'failed', :j, :b, :u, :d, :r, :c, now(), :s) RETURNING id"""
             ),
-            {"o": operation, "j": job_id, "b": batch_id, "u": undoes_id, "d": path, "r": requested_by, "c": code},
+            {
+                "o": operation, "j": job_id, "b": batch_id, "u": undoes_id, "d": path, "r": requested_by,
+                "c": code, "s": source_id,
+            },  # fmt: skip
         )
     ).scalar_one()
 
 
 # ---------------------------------------------------------------- creating
+
+
+async def _source_of_undone(conn: AsyncConnection, undoes_id: int) -> int:
+    return (
+        await conn.execute(text("SELECT source_id FROM fs_operations WHERE id = :i"), {"i": undoes_id})
+    ).scalar_one()
 
 
 async def create_folder(
@@ -155,7 +170,7 @@ async def create_folder(
         parent = (
             (
                 await conn.execute(
-                    text("SELECT relative_path, in_originals FROM folders WHERE id = :i"), {"i": parent_id}
+                    text("SELECT relative_path, in_originals, source_id FROM folders WHERE id = :i"), {"i": parent_id}
                 )
             )
             .mappings()
@@ -164,7 +179,11 @@ async def create_folder(
     if parent is None or parent["in_originals"]:
         raise FolderRefused("parent_not_found")
     return await create_folder_at(
-        engine, settings, join(parent["relative_path"], name), requested_by=requested_by
+        engine,
+        settings,
+        join(parent["relative_path"], name),
+        requested_by=requested_by,
+        source_id=parent["source_id"],
     )
 
 
@@ -177,15 +196,26 @@ async def create_folder_at(
     batch_id: int | None = None,
     undoes_id: int | None = None,
     job_id: int | None = None,
+    source_id: int | None = None,
 ) -> FolderResult:
-    """Create the folder `path` (its parent must exist). `batch_id`, `undoes_id` and `job_id` are
-    given for the redo of a removal; without them the trigger makes a batch of one operation."""
+    """Create the folder `path` of a source (its parent must exist). `batch_id`, `undoes_id` and
+    `job_id` are given for the redo of a removal; without them the trigger makes a batch of one
+    operation. `source_id` is the source of the folder; a redo takes it from the operation it undoes,
+    and it may be left out only while exactly one source exists."""
     if not settings.library_writable:
         raise MoveRefused("library_read_only")
     redo = undoes_id is not None
+    async with engine.connect() as conn:
+        if source_id is None and redo:
+            source_id = await _source_of_undone(conn, undoes_id)
+        if source_id is None:
+            source_id = (await conn.execute(text("SELECT mm_only_source()"))).scalar()
+    if source_id is None:
+        raise FolderRefused("source_not_named")
     op_id, code = await _create_a(
-        engine, settings, path, requested_by=requested_by, batch_id=batch_id, undoes_id=undoes_id, job_id=job_id
-    )
+        engine, settings, path, requested_by=requested_by, batch_id=batch_id, undoes_id=undoes_id,
+        job_id=job_id, source_id=source_id,
+    )  # fmt: skip
     if code == "skipped":
         return FolderResult(None, "skipped")
     if op_id is None or code is not None:
@@ -209,6 +239,7 @@ async def _create_a(
     batch_id: int | None,
     undoes_id: int | None,
     job_id: int | None,
+    source_id: int,
 ) -> tuple[int | None, str | None]:
     """Transaction A. (pending operation id, None), or (failed record id or None, error code)."""
     parent, _name = split(path)
@@ -218,7 +249,8 @@ async def _create_a(
         code: str | None = None
         parent_row = (
             await conn.execute(
-                text("SELECT id FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"), {"p": parent}
+                text("SELECT id FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"),
+                {"p": parent, "s": source_id},
             )
         ).first()
         if parent_row is None:
@@ -226,17 +258,18 @@ async def _create_a(
         elif (
             await conn.execute(
                 text(
-                    """SELECT EXISTS (SELECT 1 FROM folders WHERE path_key = mm_path_key(CAST(:p AS text)))
-                          OR EXISTS (SELECT 1 FROM asset_files WHERE path_key = mm_path_key(CAST(:p AS text)))"""
+                    """SELECT EXISTS (SELECT 1 FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text)))
+                          OR EXISTS (SELECT 1 FROM asset_files WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text)))"""
                 ),
-                {"p": path},
+                {"p": path, "s": source_id},
             )
         ).scalar_one():
             code = "destination_exists"
         else:
             try:
-                parent_ok = await asyncio.to_thread(moves._dir_exists, settings, parent)
-                state = await asyncio.to_thread(_dir_state, settings, path) if parent_ok else "absent"
+                view = await moves._view(conn, settings, source_id)
+                parent_ok = await asyncio.to_thread(moves._dir_exists, view, parent)
+                state = await asyncio.to_thread(_dir_state, view, path) if parent_ok else "absent"
             except (OSError, PathOutsideLibrary):
                 parent_ok, state, code = False, "absent", "io_error"
             if code is None and not parent_ok:
@@ -249,6 +282,7 @@ async def _create_a(
             fid = await _insert_failed(
                 conn, "create_folder", path, code,
                 requested_by=requested_by, batch_id=batch_id, undoes_id=undoes_id, job_id=job_id,
+                source_id=source_id,
             )  # fmt: skip
             return fid, code
         try:
@@ -256,10 +290,10 @@ async def _create_a(
                 op_id = (
                     await conn.execute(
                         text(
-                            """INSERT INTO fs_operations (operation, job_id, batch_id, undoes_id, dest_path, requested_by)
-                               VALUES ('create_folder', :j, :b, :u, :d, :r) RETURNING id"""
+                            """INSERT INTO fs_operations (operation, job_id, batch_id, undoes_id, dest_path, requested_by, source_id)
+                               VALUES ('create_folder', :j, :b, :u, :d, :r, :s) RETURNING id"""
                         ),
-                        {"j": job_id, "b": batch_id, "u": undoes_id, "d": path, "r": requested_by},
+                        {"j": job_id, "b": batch_id, "u": undoes_id, "d": path, "r": requested_by, "s": source_id},
                     )
                 ).scalar_one()
         except IntegrityError as e:
@@ -271,6 +305,7 @@ async def _create_a(
             fid = await _insert_failed(
                 conn, "create_folder", path, "destination_exists",
                 requested_by=requested_by, batch_id=batch_id, undoes_id=undoes_id, job_id=job_id,
+                source_id=source_id,
             )  # fmt: skip
             return fid, "destination_exists"
         return op_id, None
@@ -287,13 +322,18 @@ async def _finish_create(conn: AsyncConnection, settings: Any, op_id: int, *, re
         return
     path = op["dest_path"]
     parent, name = split(path)
+    try:
+        settings = await moves._view(conn, settings, op["source_id"])
+    except OSError:
+        await moves._fail_operation(conn, op_id, "io_error")
+        return
     parent_row = (
         (
             await conn.execute(
                 text(
-                    "SELECT id, relative_path FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"
+                    "SELECT id, relative_path FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"
                 ),
-                {"p": parent},
+                {"p": parent, "s": op["source_id"]},
             )
         )
         .mappings()
@@ -327,10 +367,10 @@ async def _finish_create(conn: AsyncConnection, settings: Any, op_id: int, *, re
     # state == 'dir' while recovering: made before the crash (or by somebody just now): adopt it.
     await conn.execute(
         text(
-            """INSERT INTO folders (parent_id, parent_path, name) VALUES (:pi, :pp, :n)
-               ON CONFLICT (path_key) DO NOTHING"""
+            """INSERT INTO folders (source_id, parent_id, parent_path, name) VALUES (:s, :pi, :pp, :n)
+               ON CONFLICT (source_id, path_key) DO NOTHING"""
         ),
-        {"pi": parent_row["id"], "pp": parent_row["relative_path"], "n": name},
+        {"s": op["source_id"], "pi": parent_row["id"], "pp": parent_row["relative_path"], "n": name},
     )
     await events.notify(conn, "resync", {"reason": "bulk_change"})
     moves._step("before_db_commit")
@@ -351,21 +391,26 @@ async def delete_folder_at(
     batch_id: int,
     undoes_id: int,
     job_id: int | None = None,
+    source_id: int | None = None,
 ) -> FolderResult:
     """Remove the empty folder `path`, as the reversal of operation `undoes_id` (a `create_folder`).
+    The folder is in the source of that operation (`source_id` may repeat it).
 
-    Fails with `folder_not_empty` if the library knows any folder or file in it (present or
+    Fails with `folder_not_empty` if the source knows any folder or file in it (present or
     missing), if a move into it is pending, or if the directory has any entry.
     """
     if not settings.library_writable:
         raise MoveRefused("library_read_only")
     async with engine.begin() as conn:
+        if source_id is None:
+            source_id = await _source_of_undone(conn, undoes_id)
         await moves._lock(conn, path)
-        code = await _not_empty_in_database(conn, path, exclude_op=None)
+        code = await _not_empty_in_database(conn, path, source_id, exclude_op=None)
         if code is not None:
             fid = await _insert_failed(
                 conn, "delete_folder", path, code,
                 requested_by=requested_by, batch_id=batch_id, undoes_id=undoes_id, job_id=job_id,
+                source_id=source_id,
             )  # fmt: skip
             return FolderResult(fid, "failed", code, batch_id=batch_id)
         try:
@@ -373,10 +418,10 @@ async def delete_folder_at(
                 op_id = (
                     await conn.execute(
                         text(
-                            """INSERT INTO fs_operations (operation, job_id, batch_id, undoes_id, dest_path, requested_by)
-                               VALUES ('delete_folder', :j, :b, :u, :d, :r) RETURNING id"""
+                            """INSERT INTO fs_operations (operation, job_id, batch_id, undoes_id, dest_path, requested_by, source_id)
+                               VALUES ('delete_folder', :j, :b, :u, :d, :r, :s) RETURNING id"""
                         ),
-                        {"j": job_id, "b": batch_id, "u": undoes_id, "d": path, "r": requested_by},
+                        {"j": job_id, "b": batch_id, "u": undoes_id, "d": path, "r": requested_by, "s": source_id},
                     )
                 ).scalar_one()
         except IntegrityError as e:
@@ -385,6 +430,7 @@ async def delete_folder_at(
             fid = await _insert_failed(
                 conn, "delete_folder", path, "folder_not_empty",
                 requested_by=requested_by, batch_id=batch_id, undoes_id=undoes_id, job_id=job_id,
+                source_id=source_id,
             )  # fmt: skip
             return FolderResult(fid, "failed", "folder_not_empty", batch_id=batch_id)
     moves._step("after_pending_commit")
@@ -395,22 +441,25 @@ async def delete_folder_at(
     return await _result(engine, op_id)
 
 
-async def _not_empty_in_database(conn: AsyncConnection, path: str, exclude_op: int | None) -> str | None:
-    """`folder_not_empty` if the library holds anything in the folder: a folder, a file (present or
+async def _not_empty_in_database(
+    conn: AsyncConnection, path: str, source_id: int, exclude_op: int | None
+) -> str | None:
+    """`folder_not_empty` if the source holds anything in the folder: a folder, a file (present or
     missing), or a pending operation that would put something there."""
     found = (
         await conn.execute(
             text(
                 """SELECT EXISTS (SELECT 1 FROM folders c JOIN folders f ON c.parent_id = f.id
-                                  WHERE f.path_key = mm_path_key(CAST(:p AS text)))
+                                  WHERE f.source_id = :s AND f.path_key = mm_path_key(CAST(:p AS text)))
                        OR EXISTS (SELECT 1 FROM asset_files x JOIN folders f ON x.folder_id = f.id
-                                  WHERE f.path_key = mm_path_key(CAST(:p AS text)))
+                                  WHERE f.source_id = :s AND f.path_key = mm_path_key(CAST(:p AS text)))
                        OR EXISTS (SELECT 1 FROM fs_operations o
-                                  WHERE o.status = 'pending' AND o.id IS DISTINCT FROM CAST(:x AS bigint)
+                                  WHERE o.status = 'pending' AND o.source_id = :s
+                                    AND o.id IS DISTINCT FROM CAST(:x AS bigint)
                                     AND left(o.dest_path_key, length(mm_path_key(CAST(:p AS text))) + 1)
                                         = mm_path_key(CAST(:p AS text)) || '/')"""
             ),
-            {"p": path, "x": exclude_op},
+            {"p": path, "x": exclude_op, "s": source_id},
         )
     ).scalar_one()
     return "folder_not_empty" if found else None
@@ -427,7 +476,12 @@ async def _finish_delete(conn: AsyncConnection, settings: Any, op_id: int) -> No
     if op["status"] != "pending":
         return
     path = op["dest_path"]
-    if await _not_empty_in_database(conn, path, exclude_op=op_id) is not None:
+    try:
+        settings = await moves._view(conn, settings, op["source_id"])
+    except OSError:
+        await moves._fail_operation(conn, op_id, "io_error")
+        return
+    if await _not_empty_in_database(conn, path, op["source_id"], exclude_op=op_id) is not None:
         await moves._fail_operation(conn, op_id, "folder_not_empty")
         return
     try:
@@ -458,8 +512,10 @@ async def _finish_delete(conn: AsyncConnection, settings: Any, op_id: int) -> No
             return
         moves._step("after_rmdir")
     await conn.execute(
-        text("DELETE FROM folders WHERE path_key = mm_path_key(CAST(:p AS text)) AND parent_id IS NOT NULL"),
-        {"p": path},
+        text(
+            "DELETE FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text)) AND parent_id IS NOT NULL"
+        ),
+        {"p": path, "s": op["source_id"]},
     )
     await events.notify(conn, "resync", {"reason": "bulk_change"})
     moves._step("before_db_commit")

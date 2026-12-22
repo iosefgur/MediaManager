@@ -125,79 +125,15 @@ async def _scan_and_wait(settings: Settings) -> None:
     print(f"took {time.monotonic() - start:.1f} s")
 
 
-REQUEUE_BATCH = 500
-_PREVIEW_CANDIDATES = """
-    SELECT a.id FROM assets a
-    WHERE a.previews_at IS NULL
-      AND (SELECT j.status || ':' || coalesce(j.error_code, '') FROM jobs j
-           WHERE j.job_type = 'make_previews' AND j.asset_id = a.id ORDER BY j.id DESC LIMIT 1)
-          IN ('failed:file_missing', 'failed:library_unavailable')
-      AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND f.missing_since IS NULL)
-      AND a.id > :after ORDER BY a.id LIMIT :n"""
-# Finished jobs are deleted after 7 days (runner.py), so "no job row" does not mean "never
-# processed" and an old failure row does not mean "still broken". Each query checks the result.
-_METADATA_CANDIDATES = """
-    SELECT a.id FROM assets a
-    WHERE (SELECT j.status || ':' || coalesce(j.error_code, '') FROM jobs j
-           WHERE j.job_type = 'extract_metadata' AND j.asset_id = a.id ORDER BY j.id DESC LIMIT 1)
-          = 'failed:unreadable'
-      AND NOT coalesce(a.metadata_at > (SELECT j.finished_at FROM jobs j
-           WHERE j.job_type = 'extract_metadata' AND j.asset_id = a.id ORDER BY j.id DESC LIMIT 1), false)
-      AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND f.missing_since IS NULL)
-      AND a.id > :after ORDER BY a.id LIMIT :n"""
-# AI jobs: visible, previews exist, no job row, and no result row. A photo without faces leaves
-# no result, and the three AI jobs are always queued together (make_previews, queue_visible_jobs),
-# so an embedding shows that the photo went through the AI worker.
-_AI_BASE = """
-    SELECT a.id FROM assets a
-    WHERE a.previews_at IS NOT NULL
-      AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND NOT f.in_originals)
-      AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.job_type = :jt)
-      {result}
-      AND a.id > :after ORDER BY a.id LIMIT :n"""
-_EMBEDDED = "AND NOT EXISTS (SELECT 1 FROM asset_embeddings e WHERE e.asset_id = a.id)"
-_AI_CANDIDATES = {
-    "embed_image": _AI_BASE.format(result=_EMBEDDED),
-    "describe_image": _AI_BASE.format(
-        result="AND NOT EXISTS (SELECT 1 FROM asset_descriptions d WHERE d.asset_id = a.id AND d.source = 'ai')"
-    ),
-    "detect_faces": _AI_BASE.format(
-        result="AND NOT EXISTS (SELECT 1 FROM faces x WHERE x.asset_id = a.id) " + _EMBEDDED
-    ),
-}
-
-
 async def _requeue(settings: Settings, dry_run: bool) -> dict[str, int]:
     """Queue the missing previews and AI jobs. Touches the database only, never the files."""
-    from backend.core.handlers import AI_JOBS
-    from backend.core.jobs import enqueue
+    from backend.core.requeue import requeue_missing
 
-    counts: dict[str, int] = {}
-    plans = [("make_previews", _PREVIEW_CANDIDATES, {}), ("extract_metadata", _METADATA_CANDIDATES, {})] + [
-        (jt, _AI_CANDIDATES[jt], {"jt": jt}) for jt in AI_JOBS
-    ]
     engine = make_engine(settings)
     try:
-        for job_type, sql, extra in plans:
-            total, after = 0, 0
-            while True:
-                async with engine.begin() as conn:
-                    ids = (
-                        await conn.execute(
-                            text(sql), {"after": after, "n": REQUEUE_BATCH, **extra}
-                        )
-                    ).scalars().all()
-                    if not ids:
-                        break
-                    if not dry_run:
-                        for asset_id in ids:
-                            await enqueue(conn, job_type, f"asset:{asset_id}", asset_id)
-                total += len(ids)
-                after = ids[-1]
-            counts[job_type] = total
+        return await requeue_missing(engine, dry_run)
     finally:
         await engine.dispose()
-    return counts
 
 
 def main(argv: list[str] | None = None) -> None:

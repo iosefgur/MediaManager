@@ -42,10 +42,24 @@ export async function loadChildren(parent: number | null): Promise<void> {
     const { items } = await call(api.GET('/folders', { params: { query: parent ? { parent_id: parent } : {} } }));
     loadedKeys.add(key);
     useNames.getState().addFolders(items);
+    if (parent === null) useNames.getState().setSourceCount(items.filter(isSourceRoot).length || 1);
     useFolders.setState((s) => ({ children: { ...s.children, [key]: items.filter((f) => !isHiddenFolder(f.name)) } }));
+    // With one source the tree starts at its root's children, so they are needed at once.
+    const only = soleRoot(items);
+    if (parent === null && only) await loadChildren(only.id);
   } catch (e) {
     toastError(errorMessage(e));
   }
+}
+
+/** The top level of the server lists one root folder per source, named with the source's name. */
+export function isSourceRoot(f: Folder): boolean {
+  return f.parent_id === null && f.relative_path === '';
+}
+
+/** The only source's root, when there is exactly one: its folders are then the top of the tree. */
+export function soleRoot(items: Folder[] | undefined): Folder | null {
+  return items && items.length === 1 && isSourceRoot(items[0]!) ? items[0]! : null;
 }
 
 export function isLoaded(parent: number | null): boolean {
@@ -69,13 +83,15 @@ export interface Visible {
 /** The rows on screen from the top: a collapsed folder counts as one row. */
 export function visibleFolders(children: Record<string, Folder[]>, open: Set<number>): Visible[] {
   const out: Visible[] = [];
+  const only = soleRoot(children['null']);
   const walk = (parent: number | null, depth: number) => {
     for (const folder of children[String(parent)] ?? []) {
       out.push({ folder, depth });
       if (open.has(folder.id)) walk(folder.id, depth + 1);
     }
   };
-  walk(null, 0);
+  if (only) walk(only.id, 0);
+  else walk(null, 0);
   return out;
 }
 

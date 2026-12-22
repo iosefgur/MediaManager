@@ -597,13 +597,19 @@ async def test_undo_file_batch_rules(client, users, engine, ul, writable, settin
 async def test_undo_file_batch_needs_a_reachable_library(client, users, engine, ul, settings):
     app = client._transport.app
     batch = await make_batch(engine, users, moves=1)
-    gone = settings.model_copy(update={"library_writable": True, "library_root": settings.library_root / "not-there"})
-    app.state.settings = gone
+    app.state.settings = settings.model_copy(update={"library_writable": True})
+    async with engine.begin() as conn:  # the source's folder is not there (the database holds the path)
+        row = (await conn.execute(text("SELECT id, path, path_key FROM sources WHERE output_dir = ''"))).one()
+        await conn.execute(text("UPDATE sources SET path = :p, path_key = :k WHERE id = :i"),
+                           {"p": row.path + "-not-there", "k": row.path_key + "-not-there", "i": row.id})
     try:
         r = await client.post(f"/file-batches/{batch}/undo", headers=H(users, "root"))
         assert (r.status_code, r.json()["code"]) == (409, "library_unavailable")
     finally:
         app.state.settings = settings
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE sources SET path = :p, path_key = :k WHERE id = :i"),
+                               {"p": row.path, "k": row.path_key, "i": row.id})
     async with engine.begin() as conn:
         await conn.execute(text("DELETE FROM fs_batches"))
 
@@ -643,8 +649,9 @@ async def test_create_folder(client, users, engine, ul, writable, settings):
     assert (f["name"], f["parent_id"], f["relative_path"], f["folder_count"], f["asset_count"],
             f["total_file_count"], f["total_bytes"]) == ("05 Trip", year, "2030/05 Trip", 0, 0, 0, 0)
     assert (library / "2030" / "05 Trip").is_dir()
-    import yaml
     from pathlib import Path
+
+    import yaml
     spec = yaml.safe_load((Path(__file__).parents[3] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
     assert set(spec["components"]["schemas"]["Folder"]["required"]) <= set(f)
     in_db = await row(engine, "SELECT id, parent_id FROM folders WHERE id = :i", i=f["id"])

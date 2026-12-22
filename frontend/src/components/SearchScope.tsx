@@ -3,7 +3,7 @@ import { t } from '../i18n/strings';
 import { iso, joinNames } from '../lib/peopleText';
 import { limitOf, type Limit } from '../lib/searchScope';
 import { useBrowse } from '../state/browse';
-import { folderTrail, useNames } from '../state/names';
+import { folderPath, useNames } from '../state/names';
 
 interface Scope {
   /** The search is limited (by the offered scope, or by something chosen during it). */
@@ -26,6 +26,7 @@ export function useSearchScope(): Scope {
   const picked = useBrowse((s) => s.picked);
   const before = useBrowse((s) => s.before);
   const folders = useNames((s) => s.folders);
+  const sourceCount = useNames((s) => s.sourceCount);
   const sets = useNames((s) => s.sets);
   const on = !!search && mode === 'browse';
   const limit = on ? limitOf(filter, picked) : null;
@@ -34,7 +35,7 @@ export function useSearchScope(): Scope {
   if (!on) return { limited: false, heading: null, offer: null };
 
   const folderName = (id: number) => {
-    const trail = folderTrail(folders, id);
+    const trail = folderPath(folders, id, sourceCount);
     return trail.length > 0 ? trail.join(' › ') : null;
   };
   const names = (l: { ids: number[] }) => joinNames(l.ids.map(personName));

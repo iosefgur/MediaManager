@@ -11,8 +11,11 @@ from backend.core.tests.test_handlers import jpeg, make_asset
 
 async def test_unreachable_library_is_retried_not_failed(settings, engine, tmp_path):
     _, _, job = await make_asset(engine, settings, "share-down.jpg", jpeg())
-    down = settings.model_copy(update={"library_root": tmp_path / "no-such-share"})
-    runner = JobRunner(down, engine, dict(HANDLERS))
+    async with engine.begin() as conn:  # the share is down: the first source's folder is not there
+        row = (await conn.execute(text("SELECT id, path, path_key FROM sources WHERE output_dir = ''"))).one()
+        await conn.execute(text("UPDATE sources SET path = :p, path_key = :k WHERE id = :i"),
+                           {"p": str(tmp_path / "no-such-share"), "k": f"/no-such-share-{row.id}", "i": row.id})
+    runner = JobRunner(settings, engine, dict(HANDLERS))
     task = asyncio.create_task(runner.run())
     try:
         async with asyncio.timeout(20):
@@ -25,6 +28,9 @@ async def test_unreachable_library_is_retried_not_failed(settings, engine, tmp_p
     finally:
         runner.stop()
         await task
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE sources SET path = :p, path_key = :k WHERE id = :i"),
+                               {"p": row.path, "k": row.path_key, "i": row.id})
     assert (r.status, r.error_code) == ("queued", "library_unavailable")
 
 
@@ -61,7 +67,7 @@ async def test_requeue(settings, engine, capsys):
         parent = (await conn.execute(text("SELECT id, relative_path FROM folders WHERE relative_path = '2020/05'"))).one()
         fid = (await conn.execute(
             text("INSERT INTO folders (parent_id, parent_path, name) VALUES (:p, :pp, '[Originals]')"
-                 " ON CONFLICT (path_key) DO UPDATE SET name = folders.name RETURNING id"),
+                 " ON CONFLICT (source_id, path_key) DO UPDATE SET name = folders.name RETURNING id"),
             {"p": parent.id, "pp": parent.relative_path})).scalar_one()
         await conn.execute(
             text("UPDATE asset_files SET folder_id = :f, folder_path = '2020/05/[Originals]' WHERE asset_id = :a"),
@@ -191,7 +197,7 @@ async def test_requeue_hidden_and_without_previews_stay_out(settings, engine):
         parent = (await conn.execute(text("SELECT id, relative_path FROM folders WHERE relative_path = '2020/05'"))).one()
         fid = (await conn.execute(
             text("INSERT INTO folders (parent_id, parent_path, name) VALUES (:p, :pp, '[Originals]')"
-                 " ON CONFLICT (path_key) DO UPDATE SET name = folders.name RETURNING id"),
+                 " ON CONFLICT (source_id, path_key) DO UPDATE SET name = folders.name RETURNING id"),
             {"p": parent.id, "pp": parent.relative_path})).scalar_one()
         await conn.execute(
             text("UPDATE asset_files SET folder_id = :f, folder_path = '2020/05/[Originals]' WHERE asset_id = :a"),

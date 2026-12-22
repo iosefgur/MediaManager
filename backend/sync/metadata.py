@@ -20,7 +20,7 @@ from typing import Any, BinaryIO
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from .paths import ORIGINALS_DIR
+from .paths import ORIGINALS_DIR, year_index
 
 log = logging.getLogger("mm.sync.metadata")
 
@@ -171,8 +171,11 @@ def looks_like_clock_reset(dt: datetime, folder_year: int | None) -> bool:
 
 
 def folder_year_of(relative_path: str) -> int | None:
-    first = relative_path.split("/", 1)[0]
-    return int(first) if len(first) == 4 and first.isascii() and first.isdigit() else None
+    """The year of the first four-digit folder of a path (the file name is not a folder). In a
+    source of year folders that is always the first folder."""
+    folders = relative_path.split("/")[:-1]
+    i = year_index(folders)
+    return int(folders[i]) if i is not None else None
 
 
 _NAME_DATE = re.compile(
@@ -206,9 +209,12 @@ def date_from_folders(relative_path: str, now: datetime) -> tuple[datetime, str]
     comps = [c for c in relative_path.split("/")[:-1] if c.lower() != ORIGINALS_DIR]
     if not comps:
         return None
+    # The Year/Month/Day rule starts at the first folder named with a year. Above it nothing counts.
+    # Without a year folder (a source that holds everything) every folder may carry a date in its name.
+    yi = year_index(comps)
     best: tuple[datetime, str] | None = None
     # A folder name that starts with a full date wins; the deepest such folder is used.
-    for comp in comps[1:]:
+    for comp in comps[0 if yi is None else yi + 1 :]:
         m = _DIR_DMY.match(comp)
         if m:
             dt = _make(int(m.group(3)), int(m.group(2)), int(m.group(1)))
@@ -224,9 +230,12 @@ def date_from_folders(relative_path: str, now: datetime) -> tuple[datetime, str]
                     best = (dt, "day" if d else "month")
     if best:
         return best
-    year = folder_year_of(comps[0])
-    if year is None or year < MIN_YEAR:
+    if yi is None:
         return None
+    year = int(comps[yi])
+    if year < MIN_YEAR:
+        return None
+    comps = comps[yi:]
     month = day = None
     if len(comps) > 1 and re.fullmatch(r"\d{1,2}", comps[1]) and 1 <= int(comps[1]) <= 12:
         month = int(comps[1])

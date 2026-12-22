@@ -668,3 +668,5 @@ body:has(.viewer, .slideshow) .fs-exit { display: none; }
 /* A long search is on its way (see lib/busy.ts): progress cursor, input still works. */
 html.busy-progress, html.busy-progress * { cursor: progress !important; }
 .group-heading { margin: 6px 4px 2px; font-size: 0.85em; font-weight: 700; color: var(--muted, inherit); }
+.scan-sources { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.scan-sources li { display: flex; align-items: center; gap: 12px; }

@@ -18,6 +18,28 @@ for f in "$dir"/tests/[0-9]*.sql; do
   echo "ok $(basename "$f")"
 done
 
+# Upgrade tests: tests/upgrade/NNNN_before.sql writes synthetic rows into a database migrated up to,
+# but not including, migration NNNN; NNNN_after.sql checks them once the rest is applied.
+updb=mm_upgrade_test
+for before in "$dir"/tests/upgrade/[0-9]*_before.sql; do
+  [ -e "$before" ] || continue
+  n=$(basename "$before" _before.sql)
+  dropdb --if-exists "$updb"
+  createdb "$updb"
+  for f in "$dir"/[0-9]*.sql; do
+    [ "$(basename "$f" | cut -c1-4)" -lt "$n" ] || continue
+    psql -X -q -v ON_ERROR_STOP=1 -d "$updb" -1 -f "$f" >/dev/null || { echo "FAIL upgrade $n: $(basename "$f")"; exit 1; }
+  done
+  psql -X -q -v ON_ERROR_STOP=1 -d "$updb" -f "$before" >/dev/null || { echo "FAIL upgrade $n: before"; exit 1; }
+  for f in "$dir"/[0-9]*.sql; do
+    [ "$(basename "$f" | cut -c1-4)" -ge "$n" ] || continue
+    psql -X -q -v ON_ERROR_STOP=1 -d "$updb" -1 -f "$f" >/dev/null || { echo "FAIL upgrade $n: $(basename "$f")"; exit 1; }
+  done
+  psql -X -q -v ON_ERROR_STOP=1 -d "$updb" -f "$(dirname "$before")/${n}_after.sql" >/dev/null || { echo "FAIL upgrade $n: after"; exit 1; }
+  dropdb "$updb"
+  echo "ok upgrade $n"
+done
+
 # Two sessions claim at the same time: they must get different jobs, without waiting.
 run -c "SELECT enqueue_job('scan_library', 'synthetic:' || i) FROM generate_series(1, 2) i" >/dev/null
 out=$(mktemp)

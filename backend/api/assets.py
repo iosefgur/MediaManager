@@ -40,6 +40,7 @@ from backend.api.guard import Config, CurrentUser, Engine, User, new_router, rol
 from backend.core.jobs import enqueue
 from backend.core.previews import PreviewError, preview_path, render_full_jpeg
 from backend.core.serialize import local_iso
+from backend.core.visibility import visible_file
 
 router = new_router()
 _full_slot = asyncio.Semaphore(1)  # one full-size render at a time
@@ -129,7 +130,7 @@ async def query_assets(body: QueryBody, user: User, engine: Engine) -> dict:
             before = keyset(spec, (row["sort_key"], row["id"]), p, backwards=True)
             return bool(await read([before] if before else [], True, 1))
 
-        backwards, checked, from_start = False, False, start is not None
+        backwards, from_start = False, start is not None
         conds: list[str] = []
         if got is not None:
             key, cid, direction = got
@@ -315,8 +316,8 @@ async def load_asset_detail(
         return (await conn.execute(text(sql), p)).mappings().all()
 
     files = await many(
-        "SELECT id, folder_id, file_name, relative_path, status, revision FROM asset_files"
-        f" WHERE asset_id = :id {'AND NOT in_originals' if latest else ''} ORDER BY id LIMIT 200"
+        "SELECT id, source_id, root, folder_id, file_name, relative_path, status, revision FROM asset_files"
+        f" WHERE asset_id = :id {'AND ' + visible_file(None) if latest else ''} ORDER BY id LIMIT 200"
     )
     tags = await many(
         "SELECT t.id AS tag_id, t.name, t.kind, x.source, x.status, x.confidence, x.decided_by"
@@ -477,24 +478,26 @@ def _cache(edit_version: int | None) -> dict[str, str]:
     return {"Cache-Control": value}
 
 
-async def _present_paths(conn: AsyncConnection, asset_id: int) -> list[str]:
+async def _present_paths(conn: AsyncConnection, asset_id: int) -> list:
+    """The present copies: path, root and the source they are in (path and output folder)."""
     rows = await conn.execute(
         text(
-            "SELECT relative_path FROM asset_files WHERE asset_id = :id AND status = 'present'"
-            " ORDER BY id LIMIT 20"
+            "SELECT f.relative_path, f.root, s.path AS source_path, s.output_dir FROM asset_files f"
+            " JOIN sources s ON s.id = f.source_id WHERE f.asset_id = :id AND f.status = 'present'"
+            " ORDER BY f.id LIMIT 20"
         ),
         {"id": asset_id},
     )
-    return list(rows.scalars())
+    return list(rows)
 
 
-def _open_first(settings, paths: list[str]):
+def _open_first(settings, paths: list):
     """Open the first copy that can be read; None if there is none."""
-    from backend.sync.library import open_readonly
+    from backend.core.sources import open_original
 
-    for path in paths:
+    for loc in paths:
         try:
-            return open_readonly(settings, path)
+            return open_original(settings, loc.source_path, loc.output_dir, loc.root, loc.relative_path)
         except (OSError, ValueError):
             continue
     return None

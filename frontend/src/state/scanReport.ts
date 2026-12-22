@@ -8,6 +8,7 @@ import { DEFAULT_FILTER } from '../lib/filter';
 import { loadScanSeen, saveScanSeen } from '../platform/scanSeen';
 import { useBrowse } from './browse';
 import { useLive } from './events';
+import { sourceName, useNames } from './names';
 import { toast, toastError } from './toast';
 
 /** New or changed photos that a scan found and the person has not seen yet. */
@@ -17,6 +18,8 @@ export interface ScanNotice {
   added: number;
   changed: number;
   processing: number;
+  /** What each source found, only sources with something; used when there is more than one. */
+  bySource: { source_id: number; photos_added: number; photos_changed: number }[];
 }
 
 interface NoticeState {
@@ -44,8 +47,8 @@ export function stopScanReports(): void {
 }
 
 /** The filter that lists the photos of scans `after` < ID <= `through`. */
-export function scanFilter(after: number, through: number): AssetFilter {
-  return { ...DEFAULT_FILTER, found_by_scans: { after, through } };
+export function scanFilter(after: number, through: number, sourceId?: number): AssetFilter {
+  return { ...DEFAULT_FILTER, found_by_scans: { after, through, ...(sourceId !== undefined ? { source_id: sourceId } : {}) } };
 }
 
 /** Ask the server what scans found since the one remembered, and show or update the notice. */
@@ -75,7 +78,7 @@ export async function checkScanReport(): Promise<ScanReport | null> {
   if (through === null || through <= remembered) return report;
   if (report.photos_added + report.photos_changed > 0) {
     useScanNotice.setState({
-      notice: { after: report.after_scan_id, through, added: report.photos_added, changed: report.photos_changed, processing: report.photos_processing },
+      notice: { after: report.after_scan_id, through, added: report.photos_added, changed: report.photos_changed, processing: report.photos_processing, bySource: report.by_source ?? [] },
     });
   } else {
     saveScanSeen(key, through);
@@ -84,11 +87,18 @@ export async function checkScanReport(): Promise<ScanReport | null> {
   return report;
 }
 
+/** "The photo library cannot be reached", naming the source when there are several. */
+function unavailableText(sourceId: number): string {
+  const names = useNames.getState();
+  const name = names.sourceCount > 1 ? sourceName(names.folders, sourceId) : undefined;
+  return name ? t('scanSourceUnavailable', { name }) : t('scanLibraryUnavailable');
+}
+
 /** A scan.changed that is not `running`: ask for the report, and say so if a check this person started failed. */
 export function onScanEnded(scan?: Scan): void {
   if (scan && scan.id === myScanId && scan.status !== 'running') {
     myScanId = null;
-    if (scan.status === 'failed') toastError(scan.error === 'library_unavailable' ? t('scanLibraryUnavailable') : t('scanFailed', { error: scan.error ?? '' }));
+    if (scan.status === 'failed') toastError(scan.error === 'library_unavailable' ? unavailableText(scan.source_id) : t('scanFailed', { error: scan.error ?? '' }));
   }
   void checkScanReport();
 }
@@ -100,13 +110,13 @@ export function markScansSeen(through: number): void {
 }
 
 /** Open the photos of scans `after` < ID <= `through` as a normal list. */
-export function showScanPhotos(after: number, through: number): void {
-  useBrowse.getState().applyView(scanFilter(after, through), 'taken_desc');
+export function showScanPhotos(after: number, through: number, sourceId?: number): void {
+  useBrowse.getState().applyView(scanFilter(after, through, sourceId), 'taken_desc');
 }
 
 /** The notice's "Show": open the list and remember the scans as reported. */
-export function showNotice(n: ScanNotice): void {
-  showScanPhotos(n.after, n.through);
+export function showNotice(n: ScanNotice, sourceId?: number): void {
+  showScanPhotos(n.after, n.through, sourceId);
   markScansSeen(n.through);
 }
 

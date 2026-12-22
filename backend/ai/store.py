@@ -34,10 +34,12 @@ MAX_QUERY_KEY = 500
 _CLUSTER_LOCK = "face_clusters"
 _CHUNK = 20_000
 
-# A photo is hidden when it has files and every one is in an [Originals] folder.
+# A file is visible when it is not an [Originals] copy and its source is in use (architecture.md,
+# "Sources", Visibility). A photo is hidden when it has files and none of them is visible.
 HIDDEN_SQL = (
     "(EXISTS (SELECT 1 FROM asset_files x WHERE x.asset_id = {a})"
-    " AND NOT EXISTS (SELECT 1 FROM asset_files x WHERE x.asset_id = {a} AND NOT x.in_originals))"
+    " AND NOT EXISTS (SELECT 1 FROM asset_files x WHERE x.asset_id = {a} AND NOT x.in_originals"
+    " AND x.source_id IN (SELECT id FROM sources WHERE removed_at IS NULL)))"
 )
 
 

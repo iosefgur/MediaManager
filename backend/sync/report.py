@@ -43,13 +43,34 @@ async def build(engine: AsyncEngine, settings: Any = None) -> dict[str, Any]:
         )
         out["replaced_assets"] = await one(c, "SELECT count(*) FROM assets WHERE replaces_id IS NOT NULL")
         out["folders"] = await one(c, "SELECT count(*) FROM folders")
+        # Counts per source (never a name or a path): the sources are numbered in the order they were made.
+        out["sources"] = {
+            str(r.id): {
+                "scope": r.scope,
+                "in_use": r.removed_at is None,
+                "has_path": r.path is not None,
+                "files_present": r.present,
+                "files_missing": r.missing,
+            }
+            for r in (
+                await c.execute(
+                    text(
+                        """SELECT s.id, s.scope, s.removed_at, s.path,
+                                  count(f.id) FILTER (WHERE f.status = 'present') AS present,
+                                  count(f.id) FILTER (WHERE f.status = 'missing') AS missing
+                           FROM sources s LEFT JOIN asset_files f ON f.source_id = s.id
+                           GROUP BY s.id ORDER BY s.id"""
+                    )
+                )
+            ).all()
+        }
 
         scans = (
             (
                 await c.execute(
                     text(
-                        """SELECT id, status, error, files_seen, files_added, files_changed, files_moved,
-                              files_missing, files_failed,
+                        """SELECT id, source_id, status, error, files_seen, files_added, files_changed,
+                              files_moved, files_missing, files_failed,
                               extract(epoch FROM (coalesce(finished_at, now()) - started_at)) AS seconds
                        FROM scan_runs ORDER BY id DESC LIMIT 5"""
                     )
@@ -60,6 +81,7 @@ async def build(engine: AsyncEngine, settings: Any = None) -> dict[str, Any]:
         )
         out["scans_last5"] = [
             {
+                "source_id": s["source_id"],
                 "status": s["status"],
                 "error": s["error"],
                 "files_seen": s["files_seen"],

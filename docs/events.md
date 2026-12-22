@@ -31,7 +31,7 @@ Envelope: `Event` (`type`, `at`, `data`).
 | `type` | `data` schema | Sent when | Sent to |
 |---|---|---|---|
 | `ready` | `Status` | Sign-in on the socket succeeded | That client |
-| `resync` | `ResyncEvent` | Too much changed to list: bulk change, scan, merge, or lost events | Everyone (`events_lost`: that client) |
+| `resync` | `ResyncEvent` | Too much changed to list: bulk change, scan, merge, a source removed or brought back (`source`), or lost events | Everyone (`events_lost`: that client) |
 | `asset.changed` | `AssetChangedEvent` | Dates, locations, tags, faces, descriptions, edits, files, previews or metadata changed | Everyone |
 | `set.changed` | `SetChangedEvent` | A set's details or photos changed, or it was deleted or restored (undo) | Everyone (every set is shared) |
 | `person.changed` | `PersonChangedEvent` | A person was added, renamed, merged or deleted (`deleted`), or their confirmed or suggested faces changed (also from `suggest_people`) | Everyone |
@@ -40,11 +40,14 @@ Envelope: `Event` (`type`, `at`, `data`).
 | `question.changed` | `Question` | A question was asked, answered or dismissed | Everyone |
 | `job.changed` | `Job` | A `move_files` or `undo_file_batch` job progressed (at most once a second) or ended | The user who started it, and the admin |
 | `scan.changed` | `Scan` | A scan was started, progressed (at most once a second) or ended | Everyone (members may start a scan and are told what it found) |
-| `status.changed` | `Status` | The worker came online or went offline, the library became available, unavailable or writable, Gemini was switched, or the number of open questions changed | Everyone |
+| `status.changed` | `Status` | The worker came online or went offline, a source became available or unavailable (`library_available`, `unavailable_source_ids`), the library became writable, Gemini was switched, or the number of open questions changed | Everyone |
+| `source.changed` | `SourceChangedEvent` | The admin added, renamed, re-pointed, rescoped, removed or brought back a source folder | Everyone (no path is sent) |
 
 AI results: `detect_faces` sends `asset.changed` with `faces` for its photo; `suggest_people` sends `person.changed` for each person whose suggestions changed, and `asset.changed` with `faces` only when it ran for one photo; `embed_image` and `embed_text` send nothing.
 
 A `scan.changed` whose status is not `running` is the client's cue to call `getScanReport` with the highest scan ID it has reported, and to show "12 new photos, 3 changed - Show" if anything was found (docs/architecture.md, "New and changed photos from a scan"). The `resync` with reason `scan` that follows still asks every client to fetch again what is on screen. A client that was offline calls `getScanReport` at its next start; nothing is replayed.
+
+Every scan reads one source. A scan of every source is a row of scans, one per source in ID order, each with its own `scan.changed`; the report after each one may grow the notice ("12 new photos" becomes "15 new photos"), which is intended. A new source (`createSource`) gets `source.changed` (`added`) at once and its photos arrive through its scan. Removing a source (`deleteSource`) or bringing it back sends `source.changed` and then `resync` with reason `source`, because the photos of the whole source were hidden or shown; clients fetch the top level of `listFolders` and whatever is on screen again.
 
 Ratings and favourites are personal, so they send no event. A second device sees them at its next fetch.
 

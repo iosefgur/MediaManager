@@ -30,6 +30,7 @@ from backend.api.errors import ApiError
 from backend.api.guard import Engine, User, new_router, role
 from backend.api.selection import Selection, resolve_selection
 from backend.core.events import publish_asset_changes
+from backend.core.visibility import visible_file
 
 router = new_router()
 
@@ -38,7 +39,7 @@ TagName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, 
 
 _COUNT = (  # photos hidden as originals are not counted
     "(SELECT count(*) FROM asset_tags x WHERE x.tag_id = t.id AND x.status <> 'rejected'"
-    " AND EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = x.asset_id AND NOT vf.in_originals))"
+    f" AND EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = x.asset_id AND {visible_file('vf')}))"
 )
 _TAG_COLUMNS = f"t.id, t.name, t.kind, t.revision, {_COUNT} AS asset_count"
 

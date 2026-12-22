@@ -5,6 +5,7 @@ import { api, call, getToken } from '../api/client';
 import type { ApiEvent, Job, Scan, Status } from '../api/types';
 import { getOrigin, isTauri } from '../api/transport';
 import { onScanEnded } from './scanReport';
+import { onSourceChanged } from './sources';
 
 export type Connection = 'idle' | 'connecting' | 'live' | 'waiting';
 
@@ -20,6 +21,8 @@ interface LiveState {
   /** Last time each photo was reported changed, with the aspects. */
   changed: Record<number, { at: number; aspects: string[] }>;
   setsEpoch: number;
+  /** Bumped when a source was added, changed, removed or came back (the admin's list is fetched again). */
+  sourcesEpoch: number;
   /** Bumped when a person or their faces changed (also when suggestions arrive). */
   peopleEpoch: number;
   /** Bumped when every group of unnamed faces was replaced. */
@@ -40,6 +43,7 @@ export const useLive = create<LiveState>(() => ({
   epoch: 0,
   changed: {},
   setsEpoch: 0,
+  sourcesEpoch: 0,
   peopleEpoch: 0,
   clustersEpoch: 0,
   suggestionsEpoch: 0,
@@ -68,9 +72,16 @@ export function handleEvent(event: ApiEvent): void {
       useLive.setState({ status: data as Status });
       break;
     case 'resync':
-      useLive.setState((s) => ({ epoch: s.epoch + 1, setsEpoch: s.setsEpoch + 1, peopleEpoch: s.peopleEpoch + 1, clustersEpoch: s.clustersEpoch + 1 }));
+      // reason `source`: photos of a source were hidden or shown; the epoch refetches lists, counts and the folder tree.
+      useLive.setState((s) => ({ epoch: s.epoch + 1, sourcesEpoch: s.sourcesEpoch + 1, setsEpoch: s.setsEpoch + 1, peopleEpoch: s.peopleEpoch + 1, clustersEpoch: s.clustersEpoch + 1 }));
       void refreshJobs();
       break;
+    case 'source.changed': {
+      const d = data as { source_id: number; change: string };
+      useLive.setState((s) => ({ epoch: s.epoch + 1, sourcesEpoch: s.sourcesEpoch + 1 }));
+      onSourceChanged(d.source_id, d.change);
+      break;
+    }
     case 'asset.changed': {
       const d = data as { asset_ids: number[]; aspects: string[] };
       const now = Date.now();

@@ -1,6 +1,7 @@
 import { t } from '../i18n/strings';
 import { formatNumber } from '../lib/format';
 import { useLive } from '../state/events';
+import { sourceName, useNames } from '../state/names';
 import { useSession } from '../state/session';
 
 /**
@@ -10,6 +11,8 @@ import { useSession } from '../state/session';
 export function StatusBar() {
   const { connection, retryInSeconds, status, scan, jobs } = useLive();
   const isAdmin = useSession((s) => s.user?.role === 'admin');
+  const folders = useNames((s) => s.folders);
+  const sourceCount = useNames((s) => s.sourceCount);
 
   const connectionText =
     connection === 'live'
@@ -37,7 +40,13 @@ export function StatusBar() {
           <span className="sr-only">{status.worker_online ? t('workerOnline') : t('workerOffline')}</span>
         </span>
       )}
-      {status && !status.library_available && <span className="pill warn">{t('libraryUnavailable')}</span>}
+      {status && !status.library_available && (
+        <span className="pill warn" data-testid="library-unavailable">
+          {sourceCount > 1 && status.unavailable_source_ids.length > 0
+            ? t('sourcesUnavailable', { names: status.unavailable_source_ids.map((id) => sourceName(folders, id) ?? `#${id}`).join(', ') })
+            : t('libraryUnavailable')}
+        </span>
+      )}
       {status && status.library_available && !status.library_writable && (
         <span className="pill" title={t('libraryReadOnlyHelp')} data-testid="library-readonly">
           {t('libraryReadOnly')}

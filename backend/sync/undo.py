@@ -112,7 +112,8 @@ async def undo_batch(
             (
                 await conn.execute(
                     text(
-                        """SELECT t.id, t.operation, t.source_path, t.dest_path, t.content_hash, t.asset_file_id
+                        """SELECT t.id, t.operation, t.source_path, t.dest_path, t.content_hash, t.asset_file_id,
+                                  t.source_id
                            FROM fs_operations t
                            WHERE t.batch_id = :target AND t.status = 'done'
                              AND NOT EXISTS (SELECT 1 FROM fs_operations r
@@ -144,6 +145,7 @@ async def _undo_one(engine: AsyncEngine, settings: Any, t: dict, batch: Any) -> 
         "batch_id": batch["id"],
         "undoes_id": t["id"],
         "job_id": batch["job_id"],
+        "source_id": t["source_id"],  # a reversal stays in the source of the operation it undoes
     }
     if t["operation"] == "move_file":
         return await _undo_move(engine, settings, t, batch)
@@ -209,6 +211,7 @@ async def _undo_move_a(engine: AsyncEngine, settings: Any, t: dict, batch: Any) 
     or (None, 'skipped') if the operation has been reversed meanwhile."""
     here, back = t["dest_path"], t["source_path"]  # the file is at `here` and goes back to `back`
     back_folder = split(back)[0]
+    sid = t["source_id"]
     async with engine.begin() as conn:
         # Locks first, then every check, so the checks cannot be outrun (as in a move).
         await moves._lock_move(conn, here, back)
@@ -226,14 +229,15 @@ async def _undo_move_a(engine: AsyncEngine, settings: Any, t: dict, batch: Any) 
                 await conn.execute(
                     text(
                         """SELECT af.id, af.status, a.content_hash,
-                                  (af.path_key = mm_path_key(CAST(:here AS text)) AND af.root = 'library') AS at_here
+                                  (af.path_key = mm_path_key(CAST(:here AS text)) AND af.root = 'library'
+                                   AND af.source_id = :s) AS at_here
                            FROM asset_files af JOIN assets a ON a.id = af.asset_id
                            WHERE (af.id = CAST(:f AS bigint)
-                                  OR (CAST(:f AS bigint) IS NULL AND af.root = 'library'
+                                  OR (CAST(:f AS bigint) IS NULL AND af.root = 'library' AND af.source_id = :s
                                       AND af.path_key = mm_path_key(CAST(:here AS text))))
                            FOR UPDATE OF af"""
                     ),
-                    {"f": t["asset_file_id"], "here": here},
+                    {"f": t["asset_file_id"], "here": here, "s": sid},
                 )
             )
             .mappings()
@@ -247,12 +251,13 @@ async def _undo_move_a(engine: AsyncEngine, settings: Any, t: dict, batch: Any) 
         else:
             folder_row = (
                 await conn.execute(
-                    text("SELECT id FROM folders WHERE path_key = mm_path_key(CAST(:p AS text))"),
-                    {"p": back_folder},
+                    text("SELECT id FROM folders WHERE source_id = :s AND path_key = mm_path_key(CAST(:p AS text))"),
+                    {"p": back_folder, "s": sid},
                 )
             ).first()
             try:
-                folder_on_disk = await asyncio.to_thread(moves._dir_exists, settings, back_folder)
+                view = await moves._view(conn, settings, sid)
+                folder_on_disk = await asyncio.to_thread(moves._dir_exists, view, back_folder)
             except (OSError, PathOutsideLibrary):
                 folder_on_disk = False
             if folder_row is None or not folder_on_disk:
@@ -260,16 +265,19 @@ async def _undo_move_a(engine: AsyncEngine, settings: Any, t: dict, batch: Any) 
             elif (
                 await conn.execute(
                     text(
-                        "SELECT EXISTS (SELECT 1 FROM asset_files WHERE path_key = mm_path_key(CAST(:d AS text)) AND id <> :i AND status = 'present' AND root = 'library')"
+                        "SELECT EXISTS (SELECT 1 FROM asset_files WHERE path_key = mm_path_key(CAST(:d AS text)) AND id <> :i AND status = 'present' AND root = 'library' AND source_id = :s)"
                     ),
-                    {"d": back, "i": row["id"]},
+                    {"d": back, "i": row["id"], "s": sid},
                 )
             ).scalar_one():
                 failure = "destination_exists"
         file_id = row["id"] if row is not None else None
         if failure is not None:
             return await _insert_failed_move(conn, t, batch, file_id, failure), failure
-        has_sidecar = await asyncio.to_thread(moves._sidecar_exists, settings, here)
+        try:
+            has_sidecar = await asyncio.to_thread(moves._sidecar_exists, await moves._view(conn, settings, sid), here)
+        except OSError:
+            has_sidecar = False
         try:
             async with conn.begin_nested():
                 op_id = (
