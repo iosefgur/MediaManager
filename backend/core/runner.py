@@ -21,6 +21,7 @@ from backend.core.jobs import (
     LeaseLost,
     claim_jobs,
     fail_job,
+    limit_claim,
 )
 
 log = logging.getLogger(__name__)
@@ -97,7 +98,7 @@ class JobRunner:
         types = [t for t in LANE_JOB_TYPES if t in self.handlers]
         if not types or self._lane_running:
             return False
-        rows = await claim_jobs(self.engine, types, 1)
+        rows = await limit_claim(self.engine, await claim_jobs(self.engine, types, 1), 1)
         for row in rows:
             task = asyncio.create_task(self._execute(row, leases.get(row["job_type"], 300)))
             self._lane_running.add(task)
@@ -140,7 +141,7 @@ class JobRunner:
         types = self.claimable_types()
         if free <= 0 or not types:
             return False
-        rows = await claim_jobs(self.engine, types, free)
+        rows = await limit_claim(self.engine, await claim_jobs(self.engine, types, free), free)
         for row in rows:
             task = asyncio.create_task(self._execute(row, leases.get(row["job_type"], 60)))
             self._running.add(task)

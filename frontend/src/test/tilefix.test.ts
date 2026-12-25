@@ -27,6 +27,13 @@ describe('tile corners', () => {
     expect(hide).toContain('display: none');
     expect(grid).toContain("width < 80 ? ' narrow'");
   });
+  it('the copies badge steps aside for the select circle when the tile is small', () => {
+    const hide = css.split('\n').find((l) => l.startsWith('.cell.crowded:hover .badge.copies')) ?? '';
+    expect(hide).toContain('.cell.crowded.selected .badge.copies');
+    expect(hide).toContain('.cell.crowded.active .badge.copies');
+    expect(hide).toContain('display: none');
+    expect(grid).toContain("width < 110 && height < 60 ? ' crowded'");
+  });
 });
 
 describe('identical toasts collapse', () => {

@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from backend.api.common import Body, Id, PathId, audit, visible_asset
 from backend.api.errors import ApiError
 from backend.api.guard import Config, Engine, User, Worker, new_router, role
-from backend.core.jobs import fail_job
+from backend.core.jobs import fail_job, keep_first
 from backend.core.security import new_token
 from backend.core.serialize import iso
 
@@ -271,6 +271,7 @@ async def claim_jobs_route(
                         {"t": claimable, "n": body.limit, "w": worker.id},
                     )
                 ).mappings().all()
+                rows = await keep_first(conn, rows, body.limit)  # SQL may lease too many
                 if rows:
                     face = await _active_model(conn, "face")
                     jobs = [

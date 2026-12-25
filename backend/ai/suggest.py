@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_MATCH_MIN = 0.50
 ASSET_NEIGHBOURS = 20
-PERSON_SOURCE_FACES = 200
+PERSON_SOURCE_BATCH = 500  # confirmed faces of a person read per round; all of them are used
 PERSON_NEIGHBOURS = 50
 _SCORE_EPS = 1e-5
 
@@ -206,27 +206,33 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
     await _prepare(conn)
     threshold = match_min()
 
-    # Lock order: this job locks no face while it reads (up to 200 vector queries). Decisions lock
-    # faces `ORDER BY id`, so all faces that may change are locked here in one statement in that
-    # order, then everything is read again from the current state (READ COMMITTED) and only locked
-    # faces are changed: a person's decision made meanwhile always wins and nothing can deadlock.
-    sources = (
-        await conn.execute(
-            text(
-                "SELECT embedding::text FROM faces WHERE person_id = :p AND person_status = 'confirmed'"
-                " AND model_id = :m ORDER BY decided_at DESC, id DESC LIMIT :n"
-            ),
-            {"p": pid, "m": model, "n": PERSON_SOURCE_FACES},
-        )
-    ).scalars().all()
-
+    # Lock order: this job locks no face while it reads (one vector query per confirmed face of the
+    # person, in batches). Decisions lock faces `ORDER BY id`, so all faces that may change are locked
+    # here in one statement in that order, then everything is read again from the current state (READ
+    # COMMITTED) and only locked faces are changed: a person's decision made meanwhile always wins and
+    # nothing can deadlock. Every confirmed face of the person is a source, not only the newest ones:
+    # an unnamed face may be close only to an old one.
     best: dict[int, tuple[float, int]] = {}  # face id -> (similarity, asset id)
-    for emb in sources:
-        for face_id, asset_id, sim in await conn.execute(
-            _NEAREST_UNDECIDED, {"q": emb, "m": model, "n": PERSON_NEIGHBOURS}
-        ):
-            if sim >= threshold and (face_id not in best or sim > best[face_id][0]):
-                best[face_id] = (float(sim), asset_id)
+    last_id = 0
+    while True:
+        sources = (
+            await conn.execute(
+                text(
+                    "SELECT id, embedding::text AS emb FROM faces WHERE person_id = :p"
+                    " AND person_status = 'confirmed' AND model_id = :m AND id > :after ORDER BY id LIMIT :n"
+                ),
+                {"p": pid, "m": model, "after": last_id, "n": PERSON_SOURCE_BATCH},
+            )
+        ).all()
+        if not sources:
+            break
+        last_id = sources[-1][0]
+        for _sid, emb in sources:
+            for face_id, asset_id, sim in await conn.execute(
+                _NEAREST_UNDECIDED, {"q": emb, "m": model, "n": PERSON_NEIGHBOURS}
+            ):
+                if sim >= threshold and (face_id not in best or sim > best[face_id][0]):
+                    best[face_id] = (float(sim), asset_id)
     assets_of_best = list({a for _s, a in best.values()})
     # Every face this run may change, locked in one statement in ID order (as decisions do): the
     # suggestions a confirmation has made pointless, the candidates, and this person's suggestions on

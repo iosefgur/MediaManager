@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -13,6 +14,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from backend.core.config import Settings
+
+log = logging.getLogger(__name__)
 
 # Job types that change files on the NAS. Not claimed while library_writable is false.
 WRITE_JOB_TYPES = frozenset({"write_xmp", "move_files", "undo_file_batch"})
@@ -118,6 +121,28 @@ async def claim_jobs(engine: AsyncEngine, job_types: list[str], limit: int) -> l
             {"types": job_types, "limit": limit},
         )
         return [dict(r) for r in rows.mappings()]
+
+
+async def keep_first(conn: AsyncConnection, rows: list, limit: int) -> list:
+    """Guard for claim_jobs: it can lease more jobs than asked for (the SQL subquery may run more
+    than once). Keeps the first `limit` rows and gives the others back at once. A release does not
+    use up an attempt (fail_job with p_release subtracts the one claim_jobs added)."""
+    if len(rows) <= limit:
+        return rows
+    log.warning("claim_jobs returned %d jobs for a limit of %d; giving %d back", len(rows), limit, len(rows) - limit)
+    for extra in rows[limit:]:
+        await conn.execute(
+            text("SELECT fail_job(:id, :tok, 'released', '', true, true)"),
+            {"id": extra["id"], "tok": extra["lease_token"]},
+        )
+    return rows[:limit]
+
+
+async def limit_claim(engine: AsyncEngine, rows: list[dict], limit: int) -> list[dict]:
+    if len(rows) <= limit:
+        return rows
+    async with engine.begin() as conn:
+        return await keep_first(conn, rows, limit)
 
 
 async def fail_job(

@@ -179,6 +179,20 @@ async def test_person_job(engine, world):
         assert w["person"] in out.persons and good_a in out.assets
 
 
+async def test_person_job_uses_every_confirmed_face(engine, world):
+    """An unnamed face close only to the oldest of many confirmed faces is still suggested."""
+    async with engine.begin() as conn:
+        w = world  # the fixture's confirmed face (vector `base`) is the oldest
+        for _ in range(230):  # more than the 200 the job once read, all far from `base`
+            await sample_faces(conn, w["user"], w["person"], rand_vec(new_seed()), w["model"])
+        close = await make_face(conn, await make_asset(conn), w["model"], near(w["base"], 0.8, new_seed()))
+        out = await suggest_for_person(conn, w["person"])
+        r = await face_row(conn, close)
+        assert (r["person_id"], r["person_status"]) == (w["person"], "suggested")
+        assert r["match_score"] == pytest.approx(0.8, abs=0.01)
+        assert w["person"] in out.persons
+
+
 async def test_person_job_follows_a_merge(engine, world):
     async with engine.begin() as conn:
         w = world

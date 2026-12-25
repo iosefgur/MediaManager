@@ -204,6 +204,43 @@ async def test_clean_shutdown_releases_job_without_using_an_attempt(settings, en
     assert (r["status"], r["attempts"]) == ("queued", 0)
 
 
+@pytest.mark.parametrize("lane", [False, True])
+async def test_extra_claimed_jobs_are_given_back_without_using_an_attempt(settings, engine, monkeypatch, lane):
+    import backend.core.runner as runner_mod
+    from backend.core.jobs import claim_jobs as real_claim
+
+    job_type = "make_previews"
+    if lane:  # any job type will do as the lane's
+        monkeypatch.setattr(runner_mod, "LANE_JOB_TYPES", (job_type,))
+    started = []
+
+    async def handler(ctx):
+        started.append(ctx.job_id)
+        await asyncio.sleep(60)
+
+    ids = [await put(engine, job_type, key=f"k{i}") for i in range(3)]
+
+    async def greedy(eng, types, limit):  # the SQL bug: leases 3 whatever the limit
+        return await real_claim(eng, types, 3)
+
+    monkeypatch.setattr(runner_mod, "claim_jobs", greedy)
+    runner = JobRunner(settings.model_copy(update={"job_concurrency": 1}), engine, {job_type: handler})
+    assert await (runner._claim_lane({}) if lane else runner._claim_more({}))
+    await until(lambda: _started(started))
+    assert len(started) == 1
+    rows = [await row(engine, i) for i in ids]
+    by = {r["id"]: r for r in rows}
+    assert (by[started[0]]["status"], by[started[0]]["attempts"]) == ("running", 1)
+    others = [r for r in rows if r["id"] != started[0]]
+    assert [(r["status"], r["attempts"], r["lease_token"]) for r in others] == [("queued", 0, None)] * 2
+    runner.stop()
+    await runner._drain()
+
+
+async def _started(started):
+    return bool(started)
+
+
 async def test_notify_wakes_runner_faster_than_polling(settings, engine):
     from backend.core.db import listen
 

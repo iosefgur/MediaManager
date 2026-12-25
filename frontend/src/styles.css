@@ -296,6 +296,7 @@ main:focus { outline: none; }
 .badge.rate { color: #ffd166; }
 .cell.has-copies .cell-info { padding-block-end: 26px; } /* the date stays clear of the copies badge */
 .cell.narrow:hover .video-length, .cell.narrow.selected .video-length, .cell.narrow.active .video-length { display: none; } /* the select circle takes the corner */
+.cell.crowded:hover .badge.copies, .cell.crowded.selected .badge.copies, .cell.crowded.active .badge.copies { display: none; } /* small tile: the select circle takes the room */
 .badge.copies { position: absolute; z-index: 3; inset-block-end: 4px; inset-inline-end: 4px; background: rgba(0, 0, 0, 0.62); color: #fff; padding: 0 5px; border-radius: 3px; font-size: 0.8em; }
 .loading-more { text-align: center; color: var(--muted); }
 
