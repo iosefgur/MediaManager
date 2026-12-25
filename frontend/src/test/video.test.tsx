@@ -8,9 +8,9 @@
  * The invented list: ids 1..10, newest first. Videos are 3 (0:42) and 7 (1:02:05). Tag "beach" is on
  * 2, 3 and 5; file names clip_<id>.mp4 for videos and img_<id>.jpg for photos.
  */
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const post = vi.hoisted(() => vi.fn());
 const get = vi.hoisted(() => vi.fn());
@@ -53,8 +53,8 @@ import { DEFAULT_FILTER, isNarrowed, normalizeFilter } from '../lib/filter';
 import { formatDuration, isStreamPath, isVideo, mediaKindOf, withMediaKind } from '../lib/video';
 import { defaultSlideshow } from '../lib/slideshow';
 import { loadSetPhotos } from '../saver/connect';
-import { useBrowse } from '../state/browse';
-import { useLive } from '../state/events';
+import { resetBrowse, useBrowse } from '../state/browse';
+import { handleEvent, useLive } from '../state/events';
 import { useNames } from '../state/names';
 import { playVideo } from '../state/play';
 import { useScanNotice } from '../state/scanReport';
@@ -82,6 +82,7 @@ const asset = (id: number, over: Partial<AssetSummary> = {}): AssetSummary => ({
   id,
   asset_type: 'image',
   duration_ms: null,
+  playback: null,
   width: 10,
   height: 10,
   taken_at: `2024-06-${String(30 - (id - 1)).padStart(2, '0')}T10:00:00`,
@@ -123,7 +124,10 @@ describe('video helpers', () => {
     expect(normalizeFilter({ versions: 'latest', media_kind: 'all' })).toEqual({ versions: 'latest' });
     expect(normalizeFilter({ versions: 'latest', media_kind: 'video' })).toEqual({ versions: 'latest', media_kind: 'video' });
     expect(isNarrowed({ versions: 'latest', media_kind: 'all' })).toBe(false);
-    expect(isNarrowed({ versions: 'latest', media_kind: 'image' })).toBe(true);
+    // Photos only is the starting point, not a narrowing; only Videos is.
+    expect(isNarrowed({ versions: 'latest', media_kind: 'image' })).toBe(false);
+    expect(isNarrowed({ versions: 'latest', media_kind: 'video' })).toBe(true);
+    expect(DEFAULT_FILTER).toEqual({ versions: 'latest', media_kind: 'image' });
     expect(mediaKindOf({})).toBe('all');
     expect(withMediaKind({ versions: 'latest', media_kind: 'image' }, 'all')).toEqual({ versions: 'latest' });
     expect(withMediaKind({ versions: 'latest' }, 'video')).toEqual({ versions: 'latest', media_kind: 'video' });
@@ -200,28 +204,206 @@ describe('tiles', () => {
 describe('the viewer with a video', () => {
   const noop = () => undefined;
   const props = { hasMore: false, loadMore: noop, onPatch: noop, onClose: noop };
+  let pausedNow = true;
+  const playSpy = vi.fn(() => Promise.resolve());
+  const pauseSpy = vi.fn();
+  let detailPlayback: 'ready' | 'pending' | 'failed' = 'ready';
   beforeEach(() => {
+    pausedNow = true;
+    playSpy.mockClear();
+    pauseSpy.mockClear();
+    detailPlayback = 'ready';
+    Object.defineProperty(HTMLMediaElement.prototype, 'paused', { configurable: true, get: () => pausedNow });
+    HTMLMediaElement.prototype.play = playSpy as unknown as () => Promise<void>;
+    HTMLMediaElement.prototype.pause = pauseSpy;
+    HTMLMediaElement.prototype.load = vi.fn();
     useSession.setState({ server: 'http://srv.invalid', user: { id: 1, username: 'a', display_name: 'A', role: 'admin', is_active: true } });
-    get.mockImplementation(() => ok({ id: 3, files: [], descriptions: [], faces: [], tags: [], camera: {}, location: null, read_error: null }));
+    get.mockImplementation(() => ok({ id: 3, playback: detailPlayback, files: [], descriptions: [], faces: [], tags: [], camera: {}, location: null, read_error: null }));
     post.mockImplementation((path: string) => (path === '/assets/{id}/stream-link' ? ok({ url_path: LINK, expires_at: '2030-01-01T00:00:00Z' }, 201) : ok({})));
     start.mockResolvedValue('started');
   });
+  const linkBodies = () => post.mock.calls.filter((c) => c[0] === '/assets/{id}/stream-link').map((c) => (c[1] as { body?: unknown }).body);
+  const ready = (over: Partial<AssetSummary> = {}) => video(3, 42_000, { playback: 'ready', ...over });
 
-  it('offers Play, hides editing and similar photos, and plays on Enter', async () => {
-    render(<Viewer items={[video(3), asset(2)]} startId={3} {...props} />);
-    expect(screen.getByTestId('viewer-play')).toBeInTheDocument();
+  it('a video offers Play (in the app) and Open in video player, hides editing and similar photos', () => {
+    render(<Viewer items={[ready(), asset(2)]} startId={3} {...props} />);
+    expect(screen.getByTestId('viewer-play').textContent).toContain('Play');
+    expect(screen.getByTestId('viewer-open-external').textContent).toBe('Open in video player');
     expect(screen.getByTestId('viewer-video-note').textContent).toBe('Video, 0:42');
     expect(screen.queryByTestId('viewer-edit')).toBeNull();
     expect(screen.queryByTestId('viewer-similar')).toBeNull();
-    fireEvent.keyDown(window, { key: 'Enter' });
-    await waitFor(() => expect(start).toHaveBeenCalledWith(LINK));
-    expect(post).toHaveBeenCalledWith('/assets/{id}/stream-link', { params: { path: { id: 3 } } });
+    expect(screen.queryByTestId('viewer-video-player')).toBeNull();
   });
 
-  it('the Play button does the same', async () => {
-    render(<Viewer items={[video(3)]} startId={3} {...props} />);
+  it('the Play button plays inside the app: a playback link, a video with controls, nothing to the outside player', async () => {
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
     await userEvent.click(screen.getByTestId('viewer-play'));
-    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    const el = (await screen.findByTestId('viewer-video-player')) as HTMLVideoElement;
+    await waitFor(() => expect(el.getAttribute('src')).toContain(`/api/v1/stream/${TOKEN}/clip%20one.mp4`));
+    expect(el.controls).toBe(true);
+    expect(linkBodies()).toEqual([{ kind: 'playback' }]);
+    expect(start).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('viewer-play')).toBeNull();
+  });
+
+  it('Enter plays in the app too', async () => {
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(await screen.findByTestId('viewer-video-player')).toBeInTheDocument();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('Space starts the video, then pauses and resumes it; it does not step on', async () => {
+    const onNavigate = vi.fn();
+    render(<Viewer items={[ready(), asset(2)]} startId={3} {...props} onNavigate={onNavigate} />);
+    fireEvent.keyDown(window, { key: ' ' });
+    await screen.findByTestId('viewer-video-player');
+    pausedNow = false;
+    fireEvent.keyDown(window, { key: ' ' });
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    pausedNow = true;
+    fireEvent.keyDown(window, { key: ' ' });
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('viewer-video-player')).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalledWith(2);
+  });
+
+  it('on a photo Space still steps to the next one', () => {
+    const onNavigate = vi.fn();
+    render(<Viewer items={[asset(2), asset(1)]} startId={2} {...props} onNavigate={onNavigate} />);
+    fireEvent.keyDown(window, { key: ' ' });
+    expect(onNavigate).toHaveBeenLastCalledWith(1);
+  });
+
+  it('an arrow key leaves the video: playing stops and the next item shows', async () => {
+    render(<Viewer items={[ready(), asset(2)]} startId={3} {...props} />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    const el = await screen.findByTestId('viewer-video-player');
+    await waitFor(() => expect(el.getAttribute('src')).not.toBeNull());
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => expect(screen.queryByTestId('viewer-video-player')).toBeNull());
+    expect(pauseSpy).toHaveBeenCalled();
+  });
+
+  it('opened from the play mark of a tile it starts playing at once', async () => {
+    render(<Viewer items={[ready()]} startId={3} autoPlay {...props} />);
+    expect(await screen.findByTestId('viewer-video-player')).toBeInTheDocument();
+    expect(linkBodies()).toEqual([{ kind: 'playback' }]);
+  });
+
+  it('a double-click on the video plays it in the outside player and stops the one in the app', async () => {
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await screen.findByTestId('viewer-video-player');
+    post.mockClear();
+    fireEvent.doubleClick(screen.getByTestId('viewer-video-player'), { clientY: 10 });
+    await waitFor(() => expect(start).toHaveBeenCalledWith(LINK));
+    expect(post).toHaveBeenCalledWith('/assets/{id}/stream-link', { params: { path: { id: 3 } } });
+    await waitFor(() => expect(screen.queryByTestId('viewer-video-player')).toBeNull());
+  });
+
+  it('Open in video player is the outside player', async () => {
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
+    await userEvent.click(screen.getByTestId('viewer-open-external'));
+    await waitFor(() => expect(start).toHaveBeenCalledWith(LINK));
+  });
+
+  it('pending: the poster says it is getting ready, offers the outside player, and Enter does not play', async () => {
+    detailPlayback = 'pending';
+    render(<Viewer items={[ready({ playback: 'pending' })]} startId={3} {...props} />);
+    expect(screen.getByTestId('playback-notice-text').textContent).toBe('Getting this video ready…');
+    expect(screen.queryByTestId('viewer-play')).toBeNull();
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(screen.queryByTestId('viewer-video-player')).toBeNull();
+    expect(linkBodies()).toEqual([]);
+    await userEvent.click(screen.getByTestId('viewer-open-external'));
+    await waitFor(() => expect(start).toHaveBeenCalledWith(LINK));
+  });
+
+  it('failed: says it cannot be played in the app and offers the outside player', () => {
+    detailPlayback = 'failed';
+    render(<Viewer items={[ready({ playback: 'failed' })]} startId={3} {...props} />);
+    expect(screen.getByTestId('playback-notice-text').textContent).toBe('This video cannot be played in the app');
+    expect(screen.getByTestId('viewer-open-external')).toBeInTheDocument();
+    expect(screen.queryByTestId('viewer-play')).toBeNull();
+  });
+
+  it('pending becomes ready when the server says the playback copy was made', async () => {
+    detailPlayback = 'pending';
+    render(<Viewer items={[ready({ playback: 'pending' })]} startId={3} {...props} />);
+    await waitFor(() => expect(screen.getByTestId('playback-notice-text')).toBeInTheDocument());
+    detailPlayback = 'ready';
+    act(() => handleEvent({ type: 'asset.changed', data: { asset_ids: [3], aspects: ['playback'] } } as never));
+    await waitFor(() => expect(screen.getByTestId('viewer-play')).toBeInTheDocument());
+    expect(screen.queryByTestId('playback-notice')).toBeNull();
+  });
+
+  it('a link refused as not ready shows the failed state instead of an empty player', async () => {
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
+    post.mockImplementation(() => fail(404, 'playback_not_ready'));
+    await userEvent.click(screen.getByTestId('viewer-play'));
+    await waitFor(() => expect(screen.getByTestId('playback-notice-text').textContent).toBe('This video cannot be played in the app'));
+    expect(screen.queryByTestId('viewer-video-player')).toBeNull();
+  });
+
+  it('an unreachable server is not a failed copy: the usual message shows and Play stays for a retry', async () => {
+    const { ApiError } = await import('../api/errors');
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
+    post.mockImplementation(() => Promise.reject(new ApiError('network', 0, 'x')));
+    await userEvent.click(screen.getByTestId('viewer-play'));
+    await waitFor(() => expect(useToasts.getState().toasts.some((x) => x.text === 'Cannot reach the server. Check the address and your network.')).toBe(true));
+    expect(screen.queryByTestId('playback-notice')).toBeNull();
+    expect(screen.queryByTestId('viewer-video-player')).toBeNull();
+    // Retry once the server is back.
+    post.mockImplementation(() => ok({ url_path: LINK, expires_at: '2030-01-01T00:00:00Z' }, 201));
+    await userEvent.click(screen.getByTestId('viewer-play'));
+    expect(await screen.findByTestId('viewer-video-player')).toBeInTheDocument();
+  });
+
+  it('returning to a video that was played shows the poster with Play; it does not start by itself', async () => {
+    render(<Viewer items={[ready(), asset(2)]} startId={3} {...props} />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await screen.findByTestId('viewer-video-player');
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => expect(screen.queryByTestId('viewer-video-player')).toBeNull());
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(await screen.findByTestId('viewer-play')).toBeInTheDocument();
+    expect(screen.queryByTestId('viewer-video-player')).toBeNull();
+  });
+
+  it('the photo-only controls and their keys are not offered on a video, and are on a photo', () => {
+    const { unmount } = render(<Viewer items={[ready(), asset(2)]} startId={3} {...props} />);
+    for (const id of ['viewer-fit-group', 'viewer-fit-window', 'viewer-fit-width', 'viewer-fit-height', 'viewer-fit-fill', 'viewer-fit-actual', 'viewer-fit-upscale', 'viewer-refit', 'viewer-zoom-in', 'viewer-zoom-out', 'viewer-zoom-percent', 'viewer-rotate']) {
+      expect(screen.queryByTestId(id), id).toBeNull();
+    }
+    expect(screen.getByTestId('viewer-slideshow')).toBeInTheDocument();
+    const prevented = [] as boolean[];
+    for (const key of ['w', 'd', 'h', 'c', 'a', 'l', 'u', 'r', '+', '-']) prevented.push(fireEvent.keyDown(window, { key }));
+    expect(screen.queryByTestId('viewer-video-player')).toBeNull();
+    unmount();
+    render(<Viewer items={[asset(2)]} startId={2} {...props} />);
+    expect(screen.getByTestId('viewer-fit-group')).toBeInTheDocument();
+    expect(screen.getByTestId('viewer-rotate')).toBeInTheDocument();
+    expect(screen.getByTestId('viewer-zoom-in')).toBeInTheDocument();
+  });
+
+  it('on a video the photo-only keys do not change the fit or the turn', () => {
+    render(<Viewer items={[ready(), asset(2)]} startId={3} {...props} />);
+    const before = document.body.innerHTML;
+    for (const key of ['w', 'd', 'h', 'c', 'a', 'l', 'u', 'r', 'R', '+', '-']) fireEvent.keyDown(window, { key });
+    expect(document.body.innerHTML).toBe(before);
+  });
+
+  it('an error while playing makes one new link; a second error shows the failed state', async () => {
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
+    fireEvent.keyDown(window, { key: 'Enter' });
+    const el = await screen.findByTestId('viewer-video-player');
+    await waitFor(() => expect(el.getAttribute('src')).not.toBeNull());
+    fireEvent.error(el);
+    await waitFor(() => expect(linkBodies()).toHaveLength(2));
+    await waitFor(() => expect(el.getAttribute('src')).not.toBeNull());
+    fireEvent.error(el);
+    await waitFor(() => expect(screen.getByTestId('playback-notice')).toBeInTheDocument());
   });
 
   it('a photo has no Play button, and Enter does not ask for a link', () => {
@@ -233,13 +415,13 @@ describe('the viewer with a video', () => {
   });
 
   it('E on a video says it cannot be edited', () => {
-    render(<Viewer items={[video(3)]} startId={3} {...props} />);
+    render(<Viewer items={[ready()]} startId={3} {...props} />);
     fireEvent.keyDown(window, { key: 'e' });
     expect(useToasts.getState().toasts.map((x) => x.text)).toContain('Videos cannot be edited.');
   });
 
   it('a video whose picture cannot be made says so and still offers Play', async () => {
-    render(<Viewer items={[video(3, 42_000, { read_error: 'corrupt_video' })]} startId={3} {...props} />);
+    render(<Viewer items={[ready({ read_error: 'corrupt_video' })]} startId={3} {...props} />);
     await waitFor(() => expect(screen.getByTestId('viewer-video-note').textContent).toBe("Video, 0:42 · This video's picture cannot be made"));
     expect(screen.getByTestId('viewer-play')).toBeInTheDocument();
     // The note says it once; no second placeholder text under it.
@@ -379,7 +561,8 @@ describe('video scenarios in the Library', () => {
     sent = [];
     post.mockImplementation(fakeServer);
     get.mockImplementation(() => ok({ items: [] }));
-    useBrowse.setState({ filter: { ...DEFAULT_FILTER }, sort: 'taken_desc', search: '', searchSort: 'taken_desc', includeWeak: false, before: null, picked: [], mode: 'browse', similarTo: null });
+    // These scenarios start from Photos + videos (no media kind); the next block starts from the default.
+    useBrowse.setState({ filter: { versions: 'latest' }, sort: 'taken_desc', search: '', searchSort: 'taken_desc', includeWeak: false, before: null, picked: [], mode: 'browse', similarTo: null });
     useSelection.setState({ ids: new Set(), cursor: 0, anchor: null });
     useNav.setState({ viewerId: null, pendingScroll: null });
     useSession.setState({ server: 'http://srv.invalid', user: { id: 1, username: 'a', display_name: 'A', role: 'member', is_active: true } });
@@ -445,5 +628,145 @@ describe('video scenarios in the Library', () => {
     await waitFor(() => expect(countOf()).toBe('1 video'));
     const last = sent.filter((r) => r.path === '/search' && (r.body.limit ?? 0) > 1).at(-1)!.body;
     expect(last.filter).toEqual({ ...LATEST, media_kind: 'video' });
+  });
+});
+
+// ---------------------------------------------------------------- the default and the tiles
+const IMAGES = [1, 2, 4, 5, 6, 8, 9, 10];
+describe('photos only by default, videos as tiles', () => {
+  beforeEach(() => {
+    sent = [];
+    post.mockImplementation((path: string, opts: { body: Body }) => (path === '/assets/{id}/stream-link' ? ok({ url_path: LINK, expires_at: '2030-01-01T00:00:00Z' }, 201) : fakeServer(path, opts)));
+    get.mockImplementation(() => ok({ items: [] }));
+    start.mockResolvedValue('started');
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER }, sort: 'taken_desc', search: '', searchSort: 'taken_desc', includeWeak: false, before: null, picked: [], mode: 'browse', similarTo: null });
+    useSelection.setState({ ids: new Set(), cursor: 0, anchor: null });
+    useNav.setState({ viewerId: null, pendingScroll: null });
+    useSession.setState({ server: 'http://srv.invalid', user: { id: 1, username: 'a', display_name: 'A', role: 'member', is_active: true } });
+    useNames.setState({ folders: {}, sets: {} });
+  });
+  const app = () =>
+    render(
+      <>
+        <Header />
+        <FilterBar />
+        <Library />
+      </>,
+    );
+  const cell = (id: number) => document.getElementById(`cell-${id}`) as HTMLElement;
+  const IMG = { versions: 'latest', media_kind: 'image' };
+
+  it('starts with photos only: media_kind image is sent to the list and the counts, no video shown', async () => {
+    app();
+    await waitFor(() => expect(shown()).toEqual(IMAGES));
+    await waitFor(() => expect(countOf()).toBe('8 photos'));
+    expect(lists()).toEqual([IMG]);
+    expect(timelines()).toEqual([IMG]);
+    expect(screen.getByTestId('media-kind-image').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('filter-chip-media')).toBeNull();
+    expect(screen.queryAllByTestId('video-mark')).toHaveLength(0);
+    expect([...screen.getByTestId('media-kind').querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Photos', 'Photos + videos', 'Videos']);
+  });
+
+  it('Photos + videos shows the videos among the photos in the same order, as distinct tiles with a play mark and length', async () => {
+    app();
+    await waitFor(() => expect(shown()).toEqual(IMAGES));
+    await userEvent.click(screen.getByTestId('media-kind-all'));
+    await waitFor(() => expect(shown()).toEqual(LIST));
+    expect(lists().at(-1)).toEqual({ versions: 'latest' });
+    expect(cell(3).classList.contains('video')).toBe(true);
+    expect(cell(7).classList.contains('video')).toBe(true);
+    expect(cell(2).classList.contains('video')).toBe(false);
+    expect(cell(3).querySelector('[data-testid="video-play-button"]')).not.toBeNull();
+    expect(cell(3).querySelector('[data-testid="video-length"]')?.textContent).toBe('0:42');
+    expect(cell(2).querySelector('[data-testid="video-play-button"]')).toBeNull();
+  });
+
+  it('a single click selects a video like a photo; Ctrl and Shift select several', async () => {
+    useBrowse.setState({ filter: { versions: 'latest' } });
+    app();
+    await waitFor(() => expect(shown()).toEqual(LIST));
+    await userEvent.click(cell(3));
+    expect([...useSelection.getState().ids]).toEqual([3]);
+    expect(screen.queryByTestId('viewer')).toBeNull();
+    fireEvent.click(cell(5), { ctrlKey: true });
+    expect([...useSelection.getState().ids].sort()).toEqual([3, 5]);
+    fireEvent.click(cell(7), { shiftKey: true });
+    expect([...useSelection.getState().ids].sort((a, b) => a - b)).toEqual([3, 5, 6, 7]);
+  });
+
+  it('the play mark of a tile opens the viewer and plays in the app (a playback link, not the outside player)', async () => {
+    useBrowse.setState({ filter: { versions: 'latest' } });
+    app();
+    await waitFor(() => expect(shown()).toEqual(LIST));
+    await userEvent.click(within(cell(3)).getByTestId('video-play-button'));
+    expect(await screen.findByTestId('viewer')).toBeInTheDocument();
+    expect(await screen.findByTestId('viewer-video-player')).toBeInTheDocument();
+    expect(post).toHaveBeenCalledWith('/assets/{id}/stream-link', { params: { path: { id: 3 } }, body: { kind: 'playback' } });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('a double-click on a video tile plays it in the outside player and does not open the viewer; a photo opens the viewer', async () => {
+    useBrowse.setState({ filter: { versions: 'latest' } });
+    app();
+    await waitFor(() => expect(shown()).toEqual(LIST));
+    await userEvent.dblClick(cell(3));
+    await waitFor(() => expect(start).toHaveBeenCalledWith(LINK));
+    expect(post).toHaveBeenCalledWith('/assets/{id}/stream-link', { params: { path: { id: 3 } } });
+    expect(screen.queryByTestId('viewer')).toBeNull();
+    await userEvent.dblClick(cell(2));
+    expect(await screen.findByTestId('viewer')).toBeInTheDocument();
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it('a saved view keeps its own media kind: Videos, Photos, and none (which means both)', async () => {
+    app();
+    await waitFor(() => expect(shown()).toEqual(IMAGES));
+    act(() => useBrowse.getState().applyView({ versions: 'latest', media_kind: 'video' }, 'taken_desc'));
+    await waitFor(() => expect(shown()).toEqual(VIDEOS));
+    expect(lists().at(-1)).toEqual({ versions: 'latest', media_kind: 'video' });
+    act(() => useBrowse.getState().applyView({ versions: 'latest' }, 'taken_desc'));
+    await waitFor(() => expect(shown()).toEqual(LIST));
+    expect(lists().at(-1)).toEqual({ versions: 'latest' });
+    act(() => useBrowse.getState().applyView({ versions: 'latest', media_kind: 'image' }, 'taken_desc'));
+    await waitFor(() => expect(shown()).toEqual(IMAGES));
+    expect(lists().at(-1)).toEqual(IMG);
+  });
+
+  it('the chosen kind stays when a folder is chosen; a new app start is Photos again', async () => {
+    useBrowse.setState({ filter: { versions: 'latest' } });
+    act(() => useBrowse.getState().chooseFolder(4));
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', folder_id: 4, include_subfolders: true });
+    act(() => useBrowse.getState().patchFilter({ media_kind: 'video' }));
+    act(() => useBrowse.getState().chooseFolder(5));
+    expect(useBrowse.getState().filter.media_kind).toBe('video');
+    resetBrowse();
+    expect(useBrowse.getState().filter).toEqual(IMG);
+  });
+});
+
+describe('layout rules that jsdom cannot measure', () => {
+  // The test setup turns CSS imports off, so the style sheet is read as a plain file.
+  let css = '';
+  beforeAll(async () => {
+    const fs = (await import(/* @vite-ignore */ 'node:fs' as string)) as { readFileSync: (u: string, enc: string) => string };
+    css = fs.readFileSync('src/styles.css', 'utf8');
+  });
+  const rule = (sel: string) => css.split('\n').filter((l: string) => l.startsWith(`${sel} {`)).join(' ');
+  it('the media kind group keeps its content size or wraps, and never clips a button', () => {
+    const g = rule('.kind-group');
+    expect(g).toContain('flex: 0 0 auto');
+    expect(g).toContain('flex-wrap: wrap');
+    expect(g).toContain('max-inline-size: 100%');
+    expect(rule('.kind-group button')).toContain('white-space: nowrap');
+  });
+  it('a tile keeps the date on one line with an ellipsis, and the length on a dark backdrop at the top', () => {
+    const d = rule('.cell-date');
+    expect(d).toContain('text-overflow: ellipsis');
+    expect(d).toContain('white-space: nowrap');
+    expect(rule('.cell-info')).toContain('flex-wrap: nowrap');
+    const l = rule('.video-length');
+    expect(l).toContain('inset-block-start');
+    expect(l).toMatch(/rgba\(0, 0, 0, 0\.[89]/);
   });
 });

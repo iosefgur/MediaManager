@@ -20,14 +20,14 @@ describe('a new search covers all photos', () => {
       pick();
       const sortBefore = b().sort;
       b().setSearch('fossils');
-      expect(b().filter).toEqual({ versions: 'latest' });
+      expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image' });
       expect(b().sort).toBe('taken_desc');
       expect(limitOf(b().before!.filter, [])).toEqual(offered);
       expect(b().before!.sort).toBe(sortBefore);
       b().searchInScope();
       expect(limitOf(b().filter, b().picked)).toEqual(offered);
       b().searchAll();
-      expect(b().filter).toEqual({ versions: 'latest' });
+      expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image' });
       expect(b().before).not.toBeNull();
       expect(b().search).toBe('fossils');
     });
@@ -40,7 +40,7 @@ describe('a new search covers all photos', () => {
     b().setSearch('a');
     expect(b().filter.folder_id).toBe(2);
     b().setSearch('b');
-    expect(b().filter).toEqual({ versions: 'latest' });
+    expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image' });
     expect(b().before!.filter.folder_id).toBe(2);
   });
 
@@ -49,7 +49,7 @@ describe('a new search covers all photos', () => {
     b().patchFilter({ min_rating: 3 });
     expect(b().filter.min_rating).toBe(3);
     b().setSearch('b');
-    expect(b().filter).toEqual({ versions: 'latest' });
+    expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image' });
     expect(b().before!.filter.min_rating).toBe(3);
   });
 
@@ -71,14 +71,14 @@ describe('a new search covers all photos', () => {
     b().setSearch('x, y, z');
     b().pickPerson(1, 'y, z');
     b().pickPerson(2, 'z');
-    expect(b().filter).toEqual({ versions: 'latest', person_ids: [1, 2] });
+    expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image', person_ids: [1, 2] });
     expect(b().picked).toEqual([1, 2]);
     expect(limitOf(b().filter, b().picked)).toBeNull();
     expect(b().before!.filter.face_cluster_id).toBe(7);
     b().searchInScope();
-    expect(b().filter).toEqual({ versions: 'latest', face_cluster_id: 7, person_ids: [1, 2] });
+    expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image', face_cluster_id: 7, person_ids: [1, 2] });
     b().searchAll();
-    expect(b().filter).toEqual({ versions: 'latest', person_ids: [1, 2] });
+    expect(b().filter).toEqual({ versions: 'latest', media_kind: 'image', person_ids: [1, 2] });
     b().setSearch('new');
     expect(b().picked).toEqual([]);
   });
@@ -90,6 +90,6 @@ describe('a new search covers all photos', () => {
     expect([b().search, b().before]).toEqual(['a', null]);
     b().showGroup(8);
     b().dropGroup(false);
-    expect([b().search, b().filter]).toEqual(['', { versions: 'latest' }]);
+    expect([b().search, b().filter]).toEqual(['', { versions: 'latest', media_kind: 'image' }]);
   });
 });

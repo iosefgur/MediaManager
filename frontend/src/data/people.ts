@@ -112,3 +112,17 @@ export async function decideFaces(faces: Pick<Face, 'id' | 'revision'>[], action
   }
   return out;
 }
+
+/** One request of decisions for faces that are only identified by id and revision (at most 500). One answer per face. */
+export async function decideFacePicks(
+  picks: readonly { faceId: number; revision: number }[],
+  action: 'clear' | 'confirm' | 'ignore',
+  personId?: number,
+): Promise<{ face_id: number; result: 'applied' | 'revision_conflict' | 'not_found' | 'person_merged' }[]> {
+  const { results } = await call(
+    api.POST('/faces/decisions', {
+      body: { decisions: picks.map((p) => ({ face_id: p.faceId, revision: p.revision, action, ...(personId !== undefined ? { person_id: personId } : {}) })) },
+    }),
+  );
+  return results;
+}

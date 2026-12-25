@@ -213,7 +213,8 @@ async def test_poster_frame_becomes_thumb_and_preview_and_no_ai_jobs(settings, e
     assert got.previews_at is not None and (got.width, got.height, got.read_error) == (None, None, None)
     async with engine.connect() as conn:
         types = set((await conn.execute(text("SELECT job_type FROM jobs WHERE asset_id = :i"), {"i": aid})).scalars())
-    assert types == {"make_previews"}  # a video gets no AI job, even with AI jobs switched on
+    # no AI job, even with AI jobs switched on; the playback copy is queued after the poster
+    assert types == {"make_previews", "make_playback"}
     frame_calls = [c for c in calls() if "-ss" in c]
     assert len(frame_calls) == 1 and frame_calls[0][frame_calls[0].index("-ss") + 1] == "1"
     assert frame_calls[0][frame_calls[0].index("-i") + 1].endswith("poster.mp4")
@@ -343,13 +344,14 @@ async def test_healing_queues_videos_missing_metadata_or_previews_only(settings,
     assert counts["extract_metadata"] >= 1 and counts["make_previews"] >= 1
     assert await jobs_of(engine, new) == []  # a dry run writes nothing
     await requeue_videos(engine)
-    assert await jobs_of(engine, new) == [("extract_metadata", "queued"), ("make_previews", "queued")]
-    assert await jobs_of(engine, done) == []  # metadata and previews exist
-    assert await jobs_of(engine, damaged) == []  # marked corrupt_video: left alone
-    assert await jobs_of(engine, live) == [("make_previews", "queued")]  # a live job of that type stays alone
+    every = [("extract_metadata", "queued"), ("make_playback", "queued"), ("make_previews", "queued")]
+    assert await jobs_of(engine, new) == every
+    assert await jobs_of(engine, done) == [("make_playback", "queued")]  # only the copy is missing
+    assert await jobs_of(engine, damaged) == [("make_playback", "queued")]  # corrupt_video: no poster or metadata job
+    assert await jobs_of(engine, live) == [("make_playback", "queued"), ("make_previews", "queued")]  # live job stays alone
     assert await jobs_of(engine, gone) == []  # its file is missing
     await requeue_videos(engine)  # again: nothing is queued twice
-    assert await jobs_of(engine, new) == [("extract_metadata", "queued"), ("make_previews", "queued")]
+    assert await jobs_of(engine, new) == every
     await clear_jobs(engine, new, done, damaged, live, gone)
 
 
@@ -362,7 +364,7 @@ async def test_requeue_missing_leaves_videos_alone_without_tools_and_never_gives
     assert await jobs_of(engine, v) == []  # no AI job, and no video job without tools
     assert {"detect_faces", "embed_image", "describe_image"} <= set(counts)
     await requeue_missing(engine)  # tools work: still no AI job (the database would refuse one)
-    assert await jobs_of(engine, v) == []
+    assert await jobs_of(engine, v) == [("make_playback", "queued")]  # only the copy is missing
 
 
 async def test_the_start_queue_runs_once_the_tools_work(settings, engine, fake):

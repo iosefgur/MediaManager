@@ -22,6 +22,7 @@ import { t } from '../i18n/strings';
 import { bulkResultText, facesText, groupsText, leadingSuggested, pickOf, strongMatches, pickRange, reconcile, runBulk, summarize, type BulkItem, type BulkResult, type GroupPick } from '../lib/groupBulk';
 import { focusIndexAfter, pickAnchor, rowInView, scrollTargetAfterChange } from '../lib/listAnchor';
 import { iso } from '../lib/peopleText';
+import { byAppearances } from '../lib/peopleSort';
 import { canMergePeople } from '../lib/permissions';
 import { useBrowse } from '../state/browse';
 import { useLive } from '../state/events';
@@ -29,12 +30,14 @@ import { showMenu, type MenuItem, menuKey } from '../state/contextMenu';
 import { beginDecision, endDecision } from '../state/faceGroups';
 import { useFaceFocus, useReveal, type RevealScope } from '../state/listNav';
 import { useNav } from '../state/nav';
+import { useUi } from '../state/ui';
 import { useSelection } from '../state/selection';
 import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
 import { FaceThumb, LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
 import { SuggestBar, SuggestBulkCtx, SuggestTick, useSuggestBulk } from './SuggestBulk';
+import { UnknownBar, UnknownBulkCtx, UnknownTick, useUnknownBulk } from './UnknownBulk';
 
 /** The filter `person_ids` takes at most this many people. */
 const MAX_TOGETHER = 20;
@@ -53,7 +56,7 @@ interface FaceQuery {
 }
 
 /** Faces matching a query, a page at a time. Cancels stale requests. */
-function useFaces(query: FaceQuery, epoch: number) {
+function useFaces(query: FaceQuery, epoch: number, keepPlace = false) {
   const [items, setItems] = useState<Face[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -63,6 +66,10 @@ function useFaces(query: FaceQuery, epoch: number) {
   const qKey = JSON.stringify(query);
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  // Faces taken out locally (decided here). An answer to a request that started before that must not bring them back.
+  const changeSeq = useRef(0);
+  const removedAt = useRef(new Map<number, number>());
+  const notRemovedSince = (started: number) => (f: Face) => (removedAt.current.get(f.id) ?? 0) <= started;
 
   const fetchPage = useCallback(
     (from: string | null, append: boolean) => {
@@ -70,9 +77,11 @@ function useFaces(query: FaceQuery, epoch: number) {
       const c = new AbortController();
       controller.current = c;
       setLoading(true);
+      const started = changeSeq.current;
       call(api.GET('/faces', { params: { query: { ...(JSON.parse(qKey) as FaceQuery), cursor: from ?? undefined, limit: 60 } }, signal: c.signal }))
         .then((page) => {
-          setItems((old) => (append ? [...old, ...page.items] : page.items));
+          const fresh = page.items.filter(notRemovedSince(started));
+          setItems((old) => (append ? [...old, ...fresh] : fresh));
           setCursor(page.next_cursor);
           setError(null);
         })
@@ -85,11 +94,6 @@ function useFaces(query: FaceQuery, epoch: number) {
     },
     [qKey],
   );
-
-  useEffect(() => {
-    fetchPage(null, false);
-    return () => controller.current?.abort();
-  }, [fetchPage, epoch, n]);
 
   const reload = useCallback(() => setN((x) => x + 1), []);
   useAutoRetry(error, loading, reload);
@@ -115,6 +119,7 @@ function useFaces(query: FaceQuery, epoch: number) {
     const c = new AbortController();
     controller.current = c;
     const want = itemsRef.current.length;
+    const started = changeSeq.current;
     try {
       const all = new Map<number, Face>();
       let from: string | null = null;
@@ -124,7 +129,7 @@ function useFaces(query: FaceQuery, epoch: number) {
         from = page.next_cursor;
       } while (from !== null && all.size < want);
       if (c.signal.aborted) return;
-      setItems([...all.values()]);
+      setItems([...all.values()].filter(notRemovedSince(started)));
       setCursor(from);
       setError(null);
     } catch (e) {
@@ -132,7 +137,22 @@ function useFaces(query: FaceQuery, epoch: number) {
     }
   }, [qKey]);
 
-  return { items, loading, error, hasMore: cursor !== null, loadMore: () => cursor && fetchPage(cursor, true), reload, loadAll, refresh };
+  // With `keepPlace`, a new epoch or reload reads the loaded pages again in place instead of starting over.
+  const seenKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (keepPlace && seenKey.current === qKey && itemsRef.current.length > 0) void refresh();
+    else fetchPage(null, false);
+    seenKey.current = qKey;
+    return () => controller.current?.abort();
+  }, [fetchPage, refresh, qKey, keepPlace, epoch, n]);
+  /** Take faces out of the loaded list at once (they were decided here). */
+  const remove = useCallback((ids: readonly number[]) => {
+    changeSeq.current += 1;
+    for (const id of ids) removedAt.current.set(id, changeSeq.current);
+    setItems((old) => old.filter((f) => !ids.includes(f.id)));
+  }, []);
+
+  return { items, loading, error, hasMore: cursor !== null, loadMore: () => cursor && fetchPage(cursor, true), reload, loadAll, refresh, remove };
 }
 
 function WorkerNote() {
@@ -356,6 +376,68 @@ function SuggestionsView() {
     <div data-testid="suggestions-view">
       {faces.items.length === 0 && !faces.loading && <p className="hint">{t('suggestionsNone')}</p>}
       <SuggestedFaces faces={faces} onChanged={faces.reload} />
+    </div>
+  );
+}
+
+// ---- unknown people ------------------------------------------------------------------------
+
+function UnknownCell({ face, index, onDone }: { face: Face; index: number; onDone: (applied: boolean) => void }) {
+  const selecting = useContext(UnknownBulkCtx)?.selecting ?? false;
+  async function back() {
+    let applied = false;
+    try {
+      const out = await decideFaces([face], 'clear');
+      report(out);
+      applied = out.applied > 0;
+      if (applied) toast(t('unknownResultBackOne'));
+    } catch (e) {
+      toastError(errorMessage(e));
+    }
+    onDone(applied);
+  }
+  return (
+    <>
+      <UnknownTick face={face} index={index} />
+      <FacePick face={face} index={index} />
+      <span className="face-actions" hidden={selecting}>
+        <button type="button" className="link" data-testid="unknown-face-back" aria-label={`${t('unknownBringBack')} (${t('faceCrop', { n: index + 1 })})`} onClick={() => void back()}>
+          {t('unknownBringBack')}
+        </button>
+      </span>
+    </>
+  );
+}
+
+/** Faces marked as unknown people (not the ones marked "not a face"), newest first, with "Select several". */
+function UnknownView({ onBack }: { onBack: () => void }) {
+  const epoch = useLive((s) => s.peopleEpoch);
+  const faces = useFaces({ status: 'ignored' }, epoch, true);
+  const { refresh } = faces;
+  const bulk = useUnknownBulk({
+    faces: faces.items,
+    loadAll: faces.loadAll,
+    afterRun: async (settled) => {
+      faces.remove(settled);
+      await refresh();
+    },
+  });
+  return (
+    <div data-testid="unknown-view">
+      <div className="row">
+        <button type="button" data-testid="unknown-back" onClick={onBack}>
+          ← {t('peopleBack')}
+        </button>
+      </div>
+      <h3>{t('peopleUnknown')}</h3>
+      <p className="hint">{t('unknownIntro')}</p>
+      {faces.items.length === 0 && !faces.loading && <p className="hint" data-testid="unknown-none">{t('unknownNone')}</p>}
+      <UnknownBulkCtx.Provider value={bulk}>
+        <UnknownBar bulk={bulk} />
+        <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={ALL_SCOPE}>
+          {(f, i) => <UnknownCell face={f} index={i} onDone={(applied) => (applied ? faces.remove([f.id]) : void faces.refresh())} />}
+        </FaceGrid>
+      </UnknownBulkCtx.Provider>
     </div>
   );
 }
@@ -816,6 +898,36 @@ export const GroupRow = memo(function GroupRow({ g, heading, index, total, top, 
   acts: GroupActs;
 }) {
   const shiftSpace = useRef(false);
+  const pickBox = selecting ? (
+
+              <label className="group-pick">
+                <input
+                  type="checkbox"
+                  data-testid="group-pick"
+                  data-cluster-id={g.id}
+                  checked={picked}
+                  disabled={locked}
+                  aria-label={g.suggestion ? t('groupsPickLabel', { count: g.face_count, name: iso(g.suggestion.person_name) }) : t('groupsPickLabelUnnamed', { count: g.face_count })}
+                  onChange={() => undefined}
+                  onClick={(e) => acts.togglePick(g, e.shiftKey)}
+                  onKeyDown={(e) => {
+                    if (e.key === ' ' && e.shiftKey) {
+                      e.preventDefault();
+                      shiftSpace.current = true;
+                      acts.togglePick(g, true);
+                    }
+                  }}
+                  onKeyUp={(e) => {
+                    // The key-up of Shift+Space would click the box again.
+                    if (e.key === ' ' && shiftSpace.current) {
+                      e.preventDefault();
+                      shiftSpace.current = false;
+                    }
+                  }}
+                />
+                <span aria-hidden="true">{t('groupsPick')}</span>
+              </label>
+  ) : undefined;
   return (
     <li data-index={index} ref={measure} aria-setsize={total} aria-posinset={index + 1} style={{ transform: `translateY(${top}px)` }}>
       {heading && (
@@ -865,39 +977,10 @@ export const GroupRow = memo(function GroupRow({ g, heading, index, total, top, 
           busy={busy || locked}
           onYes={() => void acts.answer(g, 'confirm')}
           onNo={() => void acts.answer(g, 'reject')}
-          pick={
-            selecting ? (
-              <label className="group-pick">
-                <input
-                  type="checkbox"
-                  data-testid="group-pick"
-                  data-cluster-id={g.id}
-                  checked={picked}
-                  disabled={locked}
-                  aria-label={t('groupsPickLabel', { count: g.face_count, name: iso(g.suggestion.person_name) })}
-                  onChange={() => undefined}
-                  onClick={(e) => acts.togglePick(g, e.shiftKey)}
-                  onKeyDown={(e) => {
-                    if (e.key === ' ' && e.shiftKey) {
-                      e.preventDefault();
-                      shiftSpace.current = true;
-                      acts.togglePick(g, true);
-                    }
-                  }}
-                  onKeyUp={(e) => {
-                    // The key-up of Shift+Space would click the box again.
-                    if (e.key === ' ' && shiftSpace.current) {
-                      e.preventDefault();
-                      shiftSpace.current = false;
-                    }
-                  }}
-                />
-                <span aria-hidden="true">{t('groupsPick')}</span>
-              </label>
-            ) : undefined
-          }
+          pick={pickBox}
         />
       )}
+      {!g.suggestion && pickBox && <div className="group-suggest">{pickBox}</div>}
     </li>
   );
 });
@@ -959,8 +1042,8 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
   // Answering several groups at once. The selection keeps the person seen at the time of ticking.
   const [selecting, setSelecting] = useState(false);
   const [selection, setSelection] = useState<ReadonlyMap<number, GroupPick>>(() => new Map());
-  const [run, setRun] = useState<{ action: 'confirm' | 'reject'; done: number; total: number; stopping: boolean } | null>(null);
-  const [confirm, setConfirm] = useState<{ action: 'confirm' | 'reject'; items: BulkItem[] } | null>(null);
+  const [run, setRun] = useState<{ action: 'confirm' | 'reject' | 'ignore'; done: number; total: number; stopping: boolean } | null>(null);
+  const [confirm, setConfirm] = useState<{ action: 'confirm' | 'reject' | 'ignore'; items: BulkItem[] } | null>(null);
   const [message, setMessage] = useState('');
   const [loadingSelection, setLoadingSelection] = useState(false);
   const anchor = useRef<number | null>(null);
@@ -1079,12 +1162,19 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     setSelection((prev) => {
       const next = new Map(prev);
       if (range && from !== null) {
-        for (const x of pickRange(itemsRef.current, from, g.id)) next.set(x.id, pickOf(x)!);
+        for (const x of pickRange(itemsRef.current, from, g.id)) next.set(x.id, pickOf(x));
       } else if (next.has(g.id)) next.delete(g.id);
-      else {
-        const p = pickOf(g);
-        if (p) next.set(g.id, p);
-      }
+      else next.set(g.id, pickOf(g));
+      return next;
+    });
+    setMessage('');
+  }
+  /** Tick every group that is loaded, with or without a suggested name. */
+  function selectAllShown() {
+    if (running.current) return;
+    setSelection((prev) => {
+      const next = new Map(prev);
+      for (const g of itemsRef.current) next.set(g.id, pickOf(g));
       return next;
     });
     setMessage('');
@@ -1097,7 +1187,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       if (!all || unmounted.current) return;
       setSelection((prev) => {
         const next = new Map(prev);
-        for (const g of leadingSuggested(all)) next.set(g.id, pickOf(g)!);
+        for (const g of leadingSuggested(all)) next.set(g.id, pickOf(g));
         return next;
       });
       setMessage('');
@@ -1118,7 +1208,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         setMessage(t('groupsNoStrong'));
         return;
       }
-      const picks = new Map(strong.map((g) => [g.id, pickOf(g)!] as const));
+      const picks = new Map(strong.map((g) => [g.id, pickOf(g)] as const));
       setSelecting(true);
       setSelection(picks);
       setMessage('');
@@ -1134,13 +1224,18 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     setMessage('');
     anchor.current = null;
   }
-  function askConfirm(action: 'confirm' | 'reject') {
+  function askConfirm(action: 'confirm' | 'reject' | 'ignore') {
     if (running.current || selection.size === 0) return;
     const order = new Map(itemsRef.current.map((g, i) => [g.id, i]));
-    const list = [...selection].map(([id, p]) => ({ id, ...p })).sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || a.id - b.id);
+    // Naming and saying no act on the ticked groups that have a suggested name; Unknown people on every ticked group.
+    const list = [...selection]
+      .map(([id, p]) => ({ id, ...p }))
+      .filter((i) => action === 'ignore' || i.personId !== null)
+      .sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || a.id - b.id);
+    if (list.length === 0) return;
     setConfirm({ action, items: list });
   }
-  async function startRun(action: 'confirm' | 'reject', list: BulkItem[]) {
+  async function startRun(action: 'confirm' | 'reject' | 'ignore', list: BulkItem[]) {
     if (running.current) return;
     // Only what is still selected with the same person, as of now.
     list = list.filter((i) => selectionRef.current.get(i.id)?.personId === i.personId);
@@ -1159,7 +1254,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       result = await runBulk(list, {
         action,
         send: async (item) => {
-          const r = await sendGroupDecision(item.id, action, item.personId, [], true);
+          const r = await sendGroupDecision(item.id, action, action === 'ignore' ? undefined : (item.personId ?? undefined), [], true);
           return r ? { changed: r.changed, skipped: r.skipped } : null;
         },
         suggestedNow: (id) => {
@@ -1458,6 +1553,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
   const suggestedCount = leadingSuggested(items).length;
   const summary = confirm ? summarize(new Map(liveItems.map((i) => [i.id, i]))) : null;
   const picked = selection.size;
+  const named = [...selection.values()].filter((p) => p.personId !== null).length;
   return (
     // Esc leaves selection mode; the keys of the controls inside are handled by the controls.
     // eslint-disable-next-line jsx-a11y/no-static-element-interactions
@@ -1507,6 +1603,9 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
             <strong aria-live="polite" data-testid="groups-selected-count">
               {t('groupsSelectedCount', { count: picked })}
             </strong>
+            <button type="button" data-testid="groups-select-shown" disabled={locked || items.length === 0} onClick={selectAllShown}>
+              {t('groupsSelectAllShown')}
+            </button>
             <button type="button" data-testid="groups-select-all" disabled={locked || loadingSelection} onClick={() => void selectAllSuggested()}>
               {t('groupsSelectAll')}
             </button>
@@ -1538,11 +1637,14 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
             )}
             <div className="groups-actions-buttons" style={run ? { visibility: 'hidden' } : undefined} aria-hidden={run ? true : undefined}>
           <div className="row wrap">
-            <button type="button" className="primary" data-testid="groups-accept" tabIndex={run ? -1 : undefined} disabled={locked || unverified || picked === 0} onClick={() => askConfirm('confirm')}>
-              {t('groupsAccept', { count: picked })}
+            <button type="button" className="primary" data-testid="groups-accept" tabIndex={run ? -1 : undefined} disabled={locked || unverified || named === 0} onClick={() => askConfirm('confirm')}>
+              {t('groupsAccept', { count: named })}
             </button>
-            <button type="button" data-testid="groups-reject" disabled={locked || unverified || picked === 0} onClick={() => askConfirm('reject')}>
-              {t('groupsReject', { count: picked })}
+            <button type="button" data-testid="groups-reject" disabled={locked || unverified || named === 0} onClick={() => askConfirm('reject')}>
+              {t('groupsReject', { count: named })}
+            </button>
+            <button type="button" data-testid="groups-unknown" disabled={locked || unverified || picked === 0} onClick={() => askConfirm('ignore')}>
+              {t('groupsUnknown', { count: picked })}
             </button>
           </div>
             </div>
@@ -1608,9 +1710,9 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         </button>
       )}
       {confirm && summary && liveItems.length > 0 && (
-        <Dialog title={confirm.action === 'confirm' ? t('groupsAcceptTitle') : t('groupsRejectTitle')} onClose={() => setConfirm(null)}>
+        <Dialog title={confirm.action === 'confirm' ? t('groupsAcceptTitle') : confirm.action === 'ignore' ? t('groupsUnknownTitle') : t('groupsRejectTitle')} onClose={() => setConfirm(null)}>
           <ul className="plain" data-testid="groups-confirm-lines">
-            {summary.people.map((p) => (
+            {confirm.action !== 'ignore' && summary.people.map((p) => (
               <li key={p.personId} dir="ltr">
                 {t('groupsConfirmLine', { name: iso(p.name), groups: groupsText(p.groups), faces: facesText(p.faces) })}
               </li>
@@ -1619,15 +1721,20 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
           <p>
             <strong data-testid="groups-confirm-total">{t('groupsConfirmTotal', { groups: groupsText(summary.groups), faces: facesText(summary.faces) })}</strong>
           </p>
+          {confirm.action !== 'ignore' && selection.size > liveItems.length && (
+            <p className="hint" data-testid="groups-confirm-skipped">
+              {t('groupsSkippedNoName', { groups: groupsText(selection.size - liveItems.length) })}
+            </p>
+          )}
           <p className="hint" data-testid="groups-confirm-note">
-            {confirm.action === 'confirm' ? t('groupsAcceptNote') : t('groupsRejectNote')}
+            {confirm.action === 'confirm' ? t('groupsAcceptNote') : confirm.action === 'ignore' ? t('groupsUnknownNote') : t('groupsRejectNote')}
           </p>
           <div className="row end">
             <button type="button" data-autofocus data-testid="groups-confirm-cancel" onClick={() => setConfirm(null)}>
               {t('cancel')}
             </button>
             <button type="button" className="primary" data-testid="groups-confirm-go" disabled={unverified} onClick={() => void startRun(confirm.action, liveItems)}>
-              {confirm.action === 'confirm' ? t('groupsAcceptDo') : t('groupsRejectDo')}
+              {confirm.action === 'confirm' ? t('groupsAcceptDo') : confirm.action === 'ignore' ? t('groupsUnknownDo') : t('groupsRejectDo')}
             </button>
           </div>
         </Dialog>
@@ -1771,8 +1878,17 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
   );
 }
 
-function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void; reloadKey: number; lastId: number | null }) {
-  const epoch = useLive((s) => s.peopleEpoch);
+export const PEOPLE_RELOAD_QUIET_MS = 400;
+
+function PeopleList({ onOpen, onOpenUnknown, reloadKey, lastId }: { onOpen: (p: Person) => void; onOpenUnknown: () => void; reloadKey: number; lastId: number | null }) {
+  // A burst of changes (a suggestion run sends one per person) reloads the list once, after it quiets down.
+  const liveEpoch = useLive((s) => s.peopleEpoch);
+  const [epoch, setEpoch] = useState(liveEpoch);
+  useEffect(() => {
+    if (liveEpoch === epoch) return;
+    const timer = setTimeout(() => setEpoch(liveEpoch), PEOPLE_RELOAD_QUIET_MS);
+    return () => clearTimeout(timer);
+  }, [liveEpoch, epoch]);
   const people = useRemote(async (signal) => (await call(api.GET('/people', { signal }))).items, [epoch, reloadKey]);
   const [adding, setAdding] = useState(false);
   const showPerson = useBrowse((s) => s.showPerson);
@@ -1798,6 +1914,9 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
   useEffect(() => {
     people.data?.forEach((p) => personNames.set(p.id, p.name));
   }, [people.data]);
+  const sortBy = useUi((s) => s.peopleSort);
+  const setSortBy = useUi((s) => s.setPeopleSort);
+  const sorted = useMemo(() => (sortBy === 'photos' ? byAppearances(people.data ?? []) : (people.data ?? [])), [people.data, sortBy]);
   // Coming back from a person: the row is easy to find again.
   const lastRow = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
@@ -1805,9 +1924,32 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
   }, [people.data]);
   return (
     <div data-testid="people-list">
+      {!choosing && (
+        <button type="button" className="person-row unknown-entry" data-testid="unknown-open" onClick={onOpenUnknown}>
+          <span className="face-img ph" aria-hidden="true" />
+          <span dir="auto" className="name">
+            {t('peopleUnknown')}
+          </span>
+          <span className="meta">{t('peopleUnknownEntry')}</span>
+        </button>
+      )}
+      {(people.data?.length ?? 0) > 1 && (
+        <div role="group" aria-label={t('peopleSortLabel')} className="seg" data-testid="people-sort">
+          {(['photos', 'name'] as const).map((k) => (
+            <button key={k} type="button" data-testid={`people-sort-${k}`} aria-pressed={sortBy === k} onClick={() => setSortBy(k)}>
+              {t(k === 'photos' ? 'peopleSortPhotos' : 'peopleSortName')}
+            </button>
+          ))}
+        </div>
+      )}
       <button type="button" data-testid="person-new" onClick={() => setAdding(true)}>
         + {t('peopleNew')}
       </button>
+      {people.data === null && people.loading && (
+        <p className="hint" role="status" data-testid="people-loading">
+          {t('peopleLoading')}
+        </p>
+      )}
       {people.data?.length === 0 && <p className="hint">{t('peopleNone')}</p>}
       {(people.data?.length ?? 0) > 1 && (
         <button
@@ -1848,7 +1990,7 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
         </div>
       )}
       <ul className="plain people-rows">
-        {people.data?.map((p) => (
+        {sorted.map((p) => (
           <li key={p.id}>
             <button
               type="button"
@@ -1903,6 +2045,7 @@ function PeopleList({ onOpen, reloadKey, lastId }: { onOpen: (p: Person) => void
 export function PeoplePanel() {
   const [view, setView] = useState<View>('people');
   const [openId, setOpenId] = useState<number | null>(null);
+  const [unknownOpen, setUnknownOpen] = useState(false);
   const [bump, setBump] = useState(0);
   // The person last opened stays marked in the list after going back.
   const [lastId, setLastId] = useState<number | null>(null);
@@ -1912,7 +2055,7 @@ export function PeoplePanel() {
   // No face is chosen once the list it was in is gone.
   useEffect(() => {
     useFaceFocus.getState().choose(null);
-  }, [view, openId]);
+  }, [view, openId, unknownOpen]);
   const epoch = useLive((s) => s.peopleEpoch);
   const person = useRemote(
     async (signal) => (openId === null ? null : await call(api.GET('/people/{id}', { params: { path: { id: openId } }, signal }))),
@@ -1943,6 +2086,7 @@ export function PeoplePanel() {
     e.preventDefault();
     setView(VIEWS[next]!);
     setOpenId(null);
+    setUnknownOpen(false);
     refs.current[VIEWS[next]!]?.focus();
   }
 
@@ -1962,6 +2106,7 @@ export function PeoplePanel() {
             onClick={() => {
               setView(v);
               setOpenId(null);
+              setUnknownOpen(false);
             }}
             onKeyDown={(e) => onKey(e, i)}
           >
@@ -1969,11 +2114,13 @@ export function PeoplePanel() {
           </button>
         ))}
       </div>
+      {view === 'people' && unknownOpen && <UnknownView onBack={() => setUnknownOpen(false)} />}
       {view === 'people' &&
+        !unknownOpen &&
         (openId !== null && current ? (
           <PersonDetail person={current} onBack={() => setOpenId(null)} onChanged={() => setBump((n) => n + 1)} />
         ) : (
-          <PeopleList onOpen={(p) => setOpenId(p.id)} reloadKey={bump} lastId={lastId} />
+          <PeopleList onOpen={(p) => setOpenId(p.id)} onOpenUnknown={() => setUnknownOpen(true)} reloadKey={bump} lastId={lastId} />
         ))}
       {view === 'groups' && <GroupsView onNamed={() => setBump((n) => n + 1)} />}
       {view === 'suggestions' && <SuggestionsView />}

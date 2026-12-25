@@ -27,9 +27,11 @@ export interface Prefs {
   /** Let fit modes enlarge a small photo beyond 100%. */
   fitUpscale: boolean;
   slideshow: SlideshowPrefs;
+  /** The People list: most photos first, or alphabetical (the server's order). */
+  peopleSort: 'photos' | 'name';
 }
 
-const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fitUpscale: false, slideshow: defaultSlideshow };
+const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fitUpscale: false, slideshow: defaultSlideshow, peopleSort: 'photos' };
 
 export function loadPrefs(): Prefs {
   try {
@@ -50,6 +52,7 @@ export function loadPrefs(): Prefs {
       filmstrip: parsed.filmstrip === true,
       thumbSize: clampThumb(Number(parsed.thumbSize ?? defaults.thumbSize) || defaults.thumbSize),
       slideshow: normalizeSlideshow(parsed.slideshow),
+      peopleSort: parsed.peopleSort === 'name' ? 'name' : 'photos',
     };
   } catch {
     return { ...defaults };

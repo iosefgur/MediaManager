@@ -8,6 +8,7 @@ mod net;
 mod player;
 mod saver;
 mod secrets;
+mod stream;
 mod winstate;
 
 pub fn run() {
@@ -17,6 +18,7 @@ pub fn run() {
         return;
     }
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("mmstream", stream::handle)
         .manage(net::Net::default())
         .manage(saver::LaunchMode(mode))
         .setup(move |app| {

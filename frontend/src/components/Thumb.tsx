@@ -48,7 +48,7 @@ export const Thumb = memo(function Thumb({ asset }: { asset: AssetSummary }) {
   // A play mark and the length on a video's picture; the picture itself is a poster frame.
   const mark = video ? (
     <span className="video-mark" data-testid="video-mark" aria-hidden="true">
-      {!readError && <span className="video-play">▶</span>}
+      {!readError && <span className="video-play" data-play="1" data-testid="video-play-button" role="button" aria-label={t('videoPlayTile', { duration: length ?? '' }).trim()}>▶</span>}
       {length && <span className="video-length" dir="ltr" data-testid="video-length">{length}</span>}
     </span>
   ) : null;

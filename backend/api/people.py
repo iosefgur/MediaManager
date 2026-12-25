@@ -69,26 +69,47 @@ WITH RECURSIVE grp(root, id) AS (
   WHERE (CAST(:pid AS bigint) IS NULL AND p.merged_into_id IS NULL) OR p.id = CAST(:pid AS bigint)
   UNION ALL
   SELECT g.root, c.id FROM grp g JOIN persons c ON c.merged_into_id = g.id),
+-- The faces of the people involved, read once (45,000 rows for 28 people). The first step reads them
+-- from the person index; only then is each one checked against its photo's files, so the plan
+-- does not depend on table statistics. The visible-file rule is the one of `_listed` and of the
+-- photo count (a present file outside [Originals], in a source in use).
+fr0 AS MATERIALIZED (
+  SELECT f.id, f.person_id, f.person_status, f.asset_id, f.detection_score,
+         (f.model_id = {_ACTIVE_FACE_MODEL}) AS active
+  FROM faces f
+  WHERE f.person_id IN (SELECT id FROM grp) AND f.person_status IN ('confirmed', 'suggested')),
+fr AS MATERIALIZED (
+  SELECT * FROM fr0 f
+  WHERE EXISTS (SELECT 1 FROM asset_files lf WHERE lf.asset_id = f.asset_id
+                AND lf.status = 'present' AND {visible_file('lf')})),
+counts AS (
+  SELECT person_id,
+    count(*) FILTER (WHERE person_status = 'confirmed' AND active) AS confirmed_count,
+    count(*) FILTER (WHERE person_status = 'suggested' AND active) AS suggested_count,
+    max(detection_score) FILTER (WHERE person_status = 'confirmed' AND active) AS top
+  FROM fr GROUP BY person_id),
+-- The cover: the best confirmed face, then the lowest id (aggregates, no sorting of 45,000 rows).
+covers AS (
+  SELECT c.person_id, min(c.id) AS id
+  FROM fr c JOIN counts t ON t.person_id = c.person_id AND c.detection_score = t.top
+  WHERE c.person_status = 'confirmed' AND c.active
+  GROUP BY c.person_id),
+-- Counting by grouping (hash), not by count(DISTINCT), which sorts.
 photo_counts AS (
-  SELECT g.root, count(DISTINCT f.asset_id) AS n
-  FROM grp g JOIN faces f ON f.person_id = g.id AND f.person_status = 'confirmed'
-  WHERE EXISTS (SELECT 1 FROM asset_files pf WHERE pf.asset_id = f.asset_id
-                AND pf.status = 'present' AND {visible_file('pf')})
-  GROUP BY g.root)
+  SELECT root, count(*) AS n FROM (
+    SELECT g.root, fr.asset_id
+    FROM grp g JOIN fr ON fr.person_id = g.id AND fr.person_status = 'confirmed'
+    GROUP BY g.root, fr.asset_id) d
+  GROUP BY root)
 SELECT p.id, p.name, p.revision, p.merged_into_id,
-  coalesce(p.cover_face_id, (
-    SELECT cf.id FROM faces cf JOIN assets ca ON ca.id = cf.asset_id
-    WHERE cf.person_id = p.id AND cf.person_status = 'confirmed' AND cf.model_id = {_ACTIVE_FACE_MODEL}
-      AND {_listed('ca')}
-    ORDER BY cf.detection_score DESC, cf.id LIMIT 1)) AS cover_face_id,
-  (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
-    WHERE f.person_id = p.id AND f.person_status = 'confirmed' AND f.model_id = {_ACTIVE_FACE_MODEL}
-      AND {_listed('a')}) AS confirmed_count,
-  (SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id
-    WHERE f.person_id = p.id AND f.person_status = 'suggested' AND f.model_id = {_ACTIVE_FACE_MODEL}
-      AND {_listed('a')}) AS suggested_count,
-  coalesce((SELECT n FROM photo_counts WHERE root = p.id), 0) AS photo_count
+  coalesce(p.cover_face_id, cv.id) AS cover_face_id,
+  coalesce(c.confirmed_count, 0) AS confirmed_count,
+  coalesce(c.suggested_count, 0) AS suggested_count,
+  coalesce(pc.n, 0) AS photo_count
 FROM persons p
+LEFT JOIN counts c ON c.person_id = p.id
+LEFT JOIN covers cv ON cv.person_id = p.id
+LEFT JOIN photo_counts pc ON pc.root = p.id
 """
 
 

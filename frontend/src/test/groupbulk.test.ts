@@ -27,9 +27,9 @@ function deps(over: Partial<BulkDeps> = {}): BulkDeps {
 describe('selecting groups', () => {
   const list = [g(1, dana), g(2), g(3, omer), g(4, dana), g(5)];
 
-  it('a range holds only the groups that have a suggestion, whichever way it is drawn', () => {
-    expect(pickRange(list, 1, 4).map((x) => x.id)).toEqual([1, 3, 4]);
-    expect(pickRange(list, 4, 1).map((x) => x.id)).toEqual([1, 3, 4]);
+  it('a range holds every group between the two, named or not, whichever way it is drawn', () => {
+    expect(pickRange(list, 1, 4).map((x) => x.id)).toEqual([1, 2, 3, 4]);
+    expect(pickRange(list, 4, 1).map((x) => x.id)).toEqual([1, 2, 3, 4]);
     expect(pickRange(list, 99, 3).map((x) => x.id)).toEqual([3]);
     expect(pickRange(list, 1, 99)).toEqual([]);
   });
@@ -42,7 +42,7 @@ describe('selecting groups', () => {
 
   it('keeps the person and the face count that were seen', () => {
     expect(pickOf(g(1, dana, 7))).toEqual({ personId: 5, personName: 'Dana', faceCount: 7 });
-    expect(pickOf(g(2))).toBeNull();
+    expect(pickOf(g(2))).toEqual({ personId: null, personName: '', faceCount: 4 });
   });
 
   it('counts groups and faces per person', () => {
@@ -84,7 +84,7 @@ describe('a bulk run', () => {
     const send = vi.fn(async (i: BulkItem) => {
       inFlight++;
       most = Math.max(most, inFlight);
-      calls.push([i.id, i.personId]);
+      calls.push([i.id, i.personId as number]);
       await Promise.resolve();
       inFlight--;
       return { changed: i.faceCount, skipped: 1 };

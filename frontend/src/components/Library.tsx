@@ -11,7 +11,7 @@ import { useTimeline } from '../data/timeline';
 import { usePersonNames } from '../data/personNames';
 import { joinNames } from '../lib/peopleText';
 import { t, type StringKey } from '../i18n/strings';
-import { DEFAULT_FILTER, filterKey } from '../lib/filter';
+import { DEFAULT_FILTER, filterKey, withoutPhotoKind } from '../lib/filter';
 import { countInfo, countText, type CountInfo } from '../lib/listCount';
 import { limitOf } from '../lib/searchScope';
 import { clampThumb } from '../lib/thumbSize';
@@ -60,6 +60,8 @@ export function Library() {
   const filterButton = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const viewerId = useNav((s) => s.viewerId);
+  // The play mark of a video tile opens the viewer with the video already playing.
+  const [autoPlay, setAutoPlay] = useState(false);
   const setViewerId = useNav((s) => s.setViewer);
   const pendingScroll = useNav((s) => s.pendingScroll);
   const [playing, setPlaying] = useState<AssetSummary[] | null>(null);
@@ -102,11 +104,13 @@ export function Library() {
     return () => useSearchPlan.setState({ kind: 'none' });
   }, [kind]);
   // Several people and nothing else asked: an empty list means they are never together.
-  const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey(filter) === filterKey({ ...DEFAULT_FILTER, person_ids: filter.person_ids });
+  const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey(withoutPhotoKind(filter)) === filterKey(withoutPhotoKind({ ...DEFAULT_FILTER, person_ids: filter.person_ids }));
   const togetherNames = usePersonNames(filter.person_ids ?? []);
   const searchLimited = !!search && mode === 'browse' && limitOf(filter, picked) !== null;
   const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : searchLimited ? t('noPhotosLimited') : t('noPhotos');
-  const foundInfo = kind === 'results' && searchInfo?.query === search ? searchInfo : null;
+  // The count of a ranked list belongs to the answer on screen: while a new answer (another limit, filter or sort) is
+  // on its way and the list is empty, the count of the old answer would sit above nothing.
+  const foundInfo = kind === 'results' && searchInfo?.query === search && (pager.ready || items.length > 0) ? searchInfo : null;
   // Videos among the found: known for "Videos only", and when the whole answer is on screen.
   const foundVideos = (total: number): { videos?: number } =>
     filter.media_kind === 'video' ? { videos: total } : pager.ready && items.length === total ? { videos: items.filter(isVideo).length } : {};
@@ -167,12 +171,13 @@ export function Library() {
   }, [patch]);
 
   const open = useCallback(
-    (index: number) => {
+    (index: number, andPlay = false) => {
       const asset = itemsRef.current[index];
       if (!asset) return;
       returnFocus.current = document.activeElement as HTMLElement | null;
       const r = document.getElementById(`cell-${asset.id}`)?.getBoundingClientRect();
       useUi.getState().setOpenFrom(r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null);
+      setAutoPlay(andPlay && isVideo(asset));
       setViewerId(asset.id);
     },
     [setViewerId],
@@ -487,7 +492,7 @@ export function Library() {
       const allFav = ids.every((id) => itemsRef.current.find((i) => i.id === id)?.is_favourite);
       menu = [
         { id: 'g-open', label: t('menuOpen'), hint: 'Enter', disabled: !one, onSelect: () => open(index) },
-        ...(one && isVideo(target) ? [{ id: 'g-play', label: t('videoPlay'), onSelect: () => void playVideo(target.id) }] : []),
+        ...(one && isVideo(target) ? [{ id: 'g-play', label: t('videoOpenExternal'), onSelect: () => void playVideo(target.id) }] : []),
         ...(canChangeFiles(user) ? [editMenuItem(one ? target.id : null, isVideo(target))!] : []),
         { id: 'g-sep1', separator: true },
         { id: 'g-similar', label: t('similarPhotos'), hint: isVideo(target) ? t('videoNoSimilar') : one ? undefined : t('reasonOnePhoto'), disabled: !one || isVideo(target), onSelect: () => useBrowse.getState().showSimilar(target.id) },
@@ -614,6 +619,11 @@ export function Library() {
         }}
         strip={dateSorted && timeline && items.length > 0 ? <DateStrip data={timeline} sort={listSort as AssetSort} onJump={(target) => void jumpToDate(target)} /> : undefined}
         onOpen={open}
+        onPlay={(i) => open(i, true)}
+        onPlayOutside={(i) => {
+          const a = itemsRef.current[i];
+          if (a) void playVideo(a.id);
+        }}
         reorderable={inSet && sort === 'set_order'}
         onMove={(ids, before) => void moveInSet(ids, before)}
         emptyText={emptyText}
@@ -622,7 +632,7 @@ export function Library() {
         apiRef={gridApi}
       />
       {viewerId !== null && (
-        <Viewer items={items} startId={viewerId} hasMore={pager.hasMore} loadMore={pager.loadMore} hasPrev={pager.hasPrev} loadPrev={pager.loadPrev} onPatch={patch} onClose={closeViewer} onNavigate={setViewerId} onSlideshow={(i) => play(i)} />
+        <Viewer autoPlay={autoPlay} items={items} startId={viewerId} hasMore={pager.hasMore} loadMore={pager.loadMore} hasPrev={pager.hasPrev} loadPrev={pager.loadPrev} onPatch={patch} onClose={closeViewer} onNavigate={setViewerId} onSlideshow={(i) => play(i)} />
       )}
       {playing && <Slideshow items={playing} onClose={() => setPlaying(null)} />}
       {dialog === 'tag' && <BulkTagDialog ids={selectedIds} onClose={() => setDialog(null)} onDone={pager.reload} />}

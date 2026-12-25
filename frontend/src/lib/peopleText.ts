@@ -8,6 +8,11 @@ export function iso(name: string): string {
   return `\u2068${name}\u2069`;
 }
 
+/** A name for comparing: trimmed, inner spaces collapsed, composed form, case folded (also for Hebrew text). */
+export function nameKey(name: string): string {
+  return name.normalize('NFC').replace(/[\u2068\u2069]/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 /** Text without the isolating marks, for comparing in tests and for copying. */
 export function plain(text: string): string {
   return text.replace(/[\u2068\u2069]/g, '');

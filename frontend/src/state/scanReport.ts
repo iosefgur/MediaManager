@@ -4,7 +4,6 @@ import { api, call } from '../api/client';
 import { ApiError, errorMessage } from '../api/errors';
 import type { AssetFilter, Scan, ScanReport } from '../api/types';
 import { t } from '../i18n/strings';
-import { DEFAULT_FILTER } from '../lib/filter';
 import { loadScanSeen, saveScanSeen } from '../platform/scanSeen';
 import { useBrowse } from './browse';
 import { useLive } from './events';
@@ -51,7 +50,8 @@ export function stopScanReports(): void {
 
 /** The filter that lists the photos of scans `after` < ID <= `through`. */
 export function scanFilter(after: number, through: number, sourceId?: number): AssetFilter {
-  return { ...DEFAULT_FILTER, found_by_scans: { after, through, ...(sourceId !== undefined ? { source_id: sourceId } : {}) } };
+  // All media: the notice counts the new videos too.
+  return { versions: 'latest', found_by_scans: { after, through, ...(sourceId !== undefined ? { source_id: sourceId } : {}) } };
 }
 
 /** Ask the server what scans found since the one remembered, and show or update the notice. */

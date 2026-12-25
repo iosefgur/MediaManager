@@ -42,6 +42,10 @@ interface Props {
   /** Home and End: return true when the real start or end of the list was asked for (not only the loaded part). */
   onEdge?: (edge: 'top' | 'end', extend: boolean) => boolean;
   onOpen: (index: number) => void;
+  /** The play mark of a video tile: open the viewer on it and play in the app. */
+  onPlay?: (index: number) => void;
+  /** A double-click on a video tile: play it in the outside player. */
+  onPlayOutside?: (index: number) => void;
   /** Set order: Alt+arrows and dragging move photos. */
   reorderable?: boolean;
   onMove?: (ids: number[], beforeId: number | null) => void;
@@ -91,7 +95,7 @@ const Cell = memo(function Cell(props: {
       role="option"
       aria-selected={selected}
       aria-label={`${t('gridLabel')} ${label}${isVideo(asset) ? `, ${videoWord(asset)}` : ''}${asset.is_favourite ? `, ${t('favourite')}` : ''}${asset.rating ? `, ${t('rateStars', { count: asset.rating })}` : ''}`}
-      className={`cell${props.square ? ' square' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
+      className={`cell${isVideo(asset) ? ' video' : ''}${props.square ? ' square' : ''}${width < 80 ? ' narrow' : ''}${copies ? ' has-copies' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
       style={{ width, height }}
       data-index={props.index}
       draggable={props.draggable}
@@ -106,13 +110,13 @@ const Cell = memo(function Cell(props: {
           {asset.rating ? <span className="badge rate">{'★'.repeat(asset.rating)}</span> : null}
         </span>
       </div>
-      {copies ? <span className="badge copies">{t('duplicateFiles', { count: copies })}</span> : null}
+      {copies ? <span className="badge copies" data-testid="copies-badge">{t('duplicateFiles', { count: copies })}</span> : null}
     </div>
   );
 });
 
 export function Grid(props: Props) {
-  const { items, cell, layout, grouped, loading, hasMore, loadMore, hasPrev = false, loadPrev, prepended, onEdge, onOpen, reorderable, onMove, emptyText, showCopies, onCellChange, apiRef, onContext, onEdit, strip } = props;
+  const { items, cell, layout, grouped, loading, hasMore, loadMore, hasPrev = false, loadPrev, prepended, onEdge, onOpen, onPlay, onPlayOutside, reorderable, onMove, emptyText, showCopies, onCellChange, apiRef, onContext, onEdit, strip } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(900);
   const square = layout === 'square';
@@ -452,6 +456,12 @@ export function Grid(props: Props) {
     const asset = items[index];
     if (!asset) return;
     const sel = useSelection.getState();
+    // The play mark of a video selects it and plays it in the app.
+    if (onPlay && isVideo(asset) && (e.target as HTMLElement).closest('[data-play]') && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      sel.only(asset.id, index);
+      onPlay(index);
+      return;
+    }
     // The little check box in the corner toggles this photo without touching the others.
     if ((e.target as HTMLElement).closest('[data-select]') || e.ctrlKey || e.metaKey) sel.toggle(asset.id, index);
     else if (e.shiftKey) sel.range(items.map((i) => i.id), index);
@@ -481,7 +491,11 @@ export function Grid(props: Props) {
 
   function onDouble(e: React.MouseEvent) {
     const el = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
-    if (el) onOpen(Number(el.dataset['index']));
+    if (!el) return;
+    const index = Number(el.dataset['index']);
+    // A video plays in the outside player; a photo opens in the viewer.
+    if (onPlayOutside && isVideo(items[index])) onPlayOutside(index);
+    else onOpen(index);
   }
 
   const dragIds = useRef<number[]>([]);

@@ -57,3 +57,16 @@ async def test_failed_file_changes_nothing(scratch_url, tmp_path):
         await migrate(scratch_url, tmp_path)
     (tmp_path / "0001_a.sql").write_text("CREATE TABLE t (x int);")
     assert await migrate(scratch_url, tmp_path) == ["0001_a"]
+
+
+async def test_analyze_after_applied_migration(scratch_url, tmp_path):
+    (tmp_path / "0001_a.sql").write_text("CREATE TABLE t (x int); INSERT INTO t SELECT g FROM generate_series(1, 50) g;")
+    conn = await asyncpg.connect(scratch_url.replace("+asyncpg", ""))
+    try:
+        assert await migrate(scratch_url, tmp_path) == ["0001_a"]
+        assert await conn.fetchval("SELECT count(*) FROM pg_stats WHERE tablename = 't'") == 1
+        await conn.execute("DELETE FROM pg_statistic WHERE starelid = 't'::regclass")
+        assert await migrate(scratch_url, tmp_path) == []  # nothing applied: no ANALYZE
+        assert await conn.fetchval("SELECT count(*) FROM pg_stats WHERE tablename = 't'") == 0
+    finally:
+        await conn.close()

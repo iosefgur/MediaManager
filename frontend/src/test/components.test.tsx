@@ -14,6 +14,7 @@ const asset = (id: number, over: Partial<AssetSummary> = {}): AssetSummary => ({
   id,
   asset_type: 'image',
   duration_ms: null,
+  playback: null,
   width: 10,
   height: 10,
   taken_at: '2024-01-01T00:00:00',

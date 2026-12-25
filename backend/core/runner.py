@@ -31,6 +31,7 @@ HANDLER_MODULES = (
     "backend.ai.handlers",
     "backend.editor.handlers",
 )
+LANE_JOB_TYPES = ("make_playback",)  # claimed by a loop of their own, one at a time
 _CLEANUP_EVERY = 3600.0
 _HISTORY_CLEANUP_EVERY = 86400.0
 _CLUSTER_CHECK_EVERY = 6 * 3600.0
@@ -70,6 +71,7 @@ class JobRunner:
         self._wake = asyncio.Event()
         self._stopping = False
         self._running: set[asyncio.Task] = set()
+        self._lane_running: set[asyncio.Task] = set()
         self._next_cleanup = 0.0
         self._next_history_cleanup = 0.0
         self._next_cluster_check = time.monotonic() + _CLUSTER_FIRST_CHECK
@@ -84,7 +86,23 @@ class JobRunner:
 
     def claimable_types(self) -> list[str]:
         writable = self.settings.library_writable
-        return [t for t in self.handlers if writable or t not in WRITE_JOB_TYPES]
+        return [
+            t for t in self.handlers
+            if (writable or t not in WRITE_JOB_TYPES) and t not in LANE_JOB_TYPES
+        ]
+
+    async def _claim_lane(self, leases: dict[str, int]) -> bool:
+        """The lane of its own: playback copies take minutes, so one runs at a time and never uses a
+        slot of the main loop (docs/architecture.md, "Playback copies", Run)."""
+        types = [t for t in LANE_JOB_TYPES if t in self.handlers]
+        if not types or self._lane_running:
+            return False
+        rows = await claim_jobs(self.engine, types, 1)
+        for row in rows:
+            task = asyncio.create_task(self._execute(row, leases.get(row["job_type"], 300)))
+            self._lane_running.add(task)
+            task.add_done_callback(self._finished)
+        return bool(rows)
 
     async def run(self) -> None:
         """Run until `stop()`; then give running jobs a moment, and hand back what is left."""
@@ -92,6 +110,7 @@ class JobRunner:
         while not self._stopping:
             try:
                 claimed = await self._claim_more(leases)
+                claimed = await self._claim_lane(leases) or claimed
             except Exception as exc:  # database down: poll again
                 log.warning("cannot claim jobs (%s)", type(exc).__name__)
                 claimed = False
@@ -130,6 +149,7 @@ class JobRunner:
 
     def _finished(self, task: asyncio.Task) -> None:
         self._running.discard(task)
+        self._lane_running.discard(task)
         self._wake.set()
 
     async def _execute(self, row: dict, lease_seconds: int) -> None:
@@ -197,7 +217,7 @@ class JobRunner:
             log.error("cannot release job %s (%s)", ctx.job_id, type(exc).__name__)
 
     async def _drain(self) -> None:
-        tasks = list(self._running)
+        tasks = list(self._running | self._lane_running)
         if not tasks:
             return
         _, pending = await asyncio.wait(tasks, timeout=self.settings.job_stop_grace_seconds)

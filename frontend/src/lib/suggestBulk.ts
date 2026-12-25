@@ -73,15 +73,15 @@ export interface FaceBulkResult {
   stopped: FaceStop | null;
 }
 
-export interface FaceBulkDeps {
+export interface FaceBulkDeps<P extends { faceId: number } = FacePick> {
   /** Sends one chunk (at most `DECISION_CHUNK`); one answer per face, in order. */
-  send: (chunk: readonly FacePick[]) => Promise<{ face_id: number; result: FaceOutcome }[]>;
+  send: (chunk: readonly P[]) => Promise<{ face_id: number; result: FaceOutcome }[]>;
   stopRequested: () => boolean;
   onProgress: (sent: number, total: number) => void;
 }
 
 /** Send the picks in chunks of 500, in the order given. A chunk that fails stops the run; its faces stay selected. */
-export async function runFaceBulk(picks: readonly FacePick[], deps: FaceBulkDeps): Promise<FaceBulkResult> {
+export async function runFaceBulk<P extends { faceId: number } = FacePick>(picks: readonly P[], deps: FaceBulkDeps<P>): Promise<FaceBulkResult> {
   const r: FaceBulkResult = { applied: 0, stale: 0, merged: 0, missing: 0, settled: [], notRun: [], stopped: null };
   deps.onProgress(0, picks.length);
   for (let i = 0; i < picks.length; i += DECISION_CHUNK) {

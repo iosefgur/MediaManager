@@ -288,12 +288,15 @@ main:focus { outline: none; }
 .cell:hover .cell-over, .cell.selected .cell-over, .cell.active .cell-over { opacity: 1; }
 .cell-check { pointer-events: auto; align-self: flex-start; margin: 6px; inline-size: 22px; block-size: 22px; border: 2px solid #fff; border-radius: 50%; display: grid; place-items: center; font-size: 14px; line-height: 1; background: rgba(0, 0, 0, 0.3); }
 .cell.selected .cell-check { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
-.cell-info { display: flex; align-items: center; gap: 6px; padding: 6px 8px; font-size: 0.82em; flex-wrap: wrap; }
-.cell-date { margin-inline-end: auto; text-shadow: 0 1px 2px #000; }
+.cell-info { display: flex; align-items: center; gap: 6px; padding: 6px 8px; font-size: 0.82em; flex-wrap: nowrap; min-inline-size: 0; }
+.cell-date { margin-inline-end: auto; text-shadow: 0 1px 2px #000; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-info .badge { flex: none; }
 .badge { font-size: 0.9em; text-shadow: 0 1px 2px #000; }
 .badge.fav { color: #ff9db1; }
 .badge.rate { color: #ffd166; }
-.badge.copies { position: absolute; inset-block-start: 4px; inset-inline-start: 4px; background: rgba(0, 0, 0, 0.62); color: #fff; padding: 0 5px; border-radius: 3px; font-size: 0.8em; }
+.cell.has-copies .cell-info { padding-block-end: 26px; } /* the date stays clear of the copies badge */
+.cell.narrow:hover .video-length, .cell.narrow.selected .video-length, .cell.narrow.active .video-length { display: none; } /* the select circle takes the corner */
+.badge.copies { position: absolute; z-index: 3; inset-block-end: 4px; inset-inline-end: 4px; background: rgba(0, 0, 0, 0.62); color: #fff; padding: 0 5px; border-radius: 3px; font-size: 0.8em; }
 .loading-more { text-align: center; color: var(--muted); }
 
 /* Tags */
@@ -674,7 +677,7 @@ html.busy-progress, html.busy-progress * { cursor: progress !important; }
 /* Videos: a play mark and the length on the poster frame (tiles and filmstrip). */
 .video-mark { position: absolute; inset: 0; pointer-events: none; display: grid; place-items: center; }
 .video-play { inline-size: 2.2em; block-size: 2.2em; border-radius: 50%; display: grid; place-items: center; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 0.85em; padding-inline-start: 0.15em; }
-.video-length { position: absolute; inset-block-end: 4px; inset-inline-end: 4px; padding: 1px 5px; border-radius: 3px; background: rgba(0, 0, 0, 0.65); color: #fff; font-size: 0.75em; font-variant-numeric: tabular-nums; }
+.video-length { position: absolute; inset-block-start: 4px; inset-inline-end: 4px; padding: 1px 6px; border-radius: 3px; background: rgba(0, 0, 0, 0.82); color: #fff; text-shadow: 0 1px 1px #000; font-size: 0.75em; font-weight: 600; font-variant-numeric: tabular-nums; }
 .film-item .video-play { font-size: 0.6em; }
 .film-item .video-length { display: none; }
 .viewer-play { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; z-index: 3; }
@@ -682,9 +685,33 @@ html.busy-progress, html.busy-progress * { cursor: progress !important; }
 .viewer-play .play-btn { font-size: 1.4em; padding: 0.6em 1.4em; border-radius: 2em; background: var(--accent); color: var(--accent-text); border: 0; cursor: pointer; }
 .viewer-play .video-note { background: rgba(0, 0, 0, 0.88); color: #fff; padding: 4px 10px; border-radius: 4px; max-inline-size: 36em; text-align: center; }
 .chips .chip.video-kind { font-weight: 600; }
-.kind-group { display: inline-flex; gap: 0; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+.kind-group { display: inline-flex; flex: 0 0 auto; flex-wrap: wrap; max-inline-size: 100%; gap: 0; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
 .kind-group button { border: 0; border-radius: 0; }
 .kind-group button[aria-pressed='true'] { background: var(--accent); color: var(--accent-text); }
 
-.kind-group button { white-space: nowrap; min-inline-size: 4.5em; }
+.kind-group button { white-space: nowrap; min-inline-size: 4.5em; flex: 0 0 auto; }
 .viewer-play { inset: 0; }
+
+/* "Unknown people": set apart from the named people. */
+.unknown-entry { position: sticky; inset-block-start: 0; z-index: 1; margin-block-end: 8px; background: var(--panel); border: 1px solid var(--border); }
+.unknown-entry .meta { margin-inline-start: auto; }
+
+/* Info panel faces: the label and each action read separately. */
+.face-row { display: flex; align-items: center; gap: 8px; }
+.face-row .face-main { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+.face-row .face-main .face-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+
+/* Videos in the grid: a film-strip frame, a play button the pointer can use, and the length. */
+.cell.video::after { content: ''; position: absolute; inset: 0; z-index: 1; pointer-events: none; box-sizing: border-box; border-block: 4px solid #101014; border-inline: 11px solid #101014;
+  background:
+    repeating-linear-gradient(to bottom, transparent 0 5px, rgba(255, 255, 255, 0.7) 5px 11px, transparent 11px 16px) left 2px top 0 / 7px 100% no-repeat,
+    repeating-linear-gradient(to bottom, transparent 0 5px, rgba(255, 255, 255, 0.7) 5px 11px, transparent 11px 16px) right 2px top 0 / 7px 100% no-repeat; }
+.cell.video .cell-over { z-index: 2; }
+.cell.video .video-mark { z-index: 2; }
+.cell .video-play { pointer-events: auto; cursor: pointer; transition: transform 0.1s, background 0.1s; }
+.cell .video-play:hover { background: var(--accent); color: var(--accent-text); transform: scale(1.1); }
+.viewer-play .play-btn.alt { font-size: 0.95em; background: rgba(0, 0, 0, 0.75); color: #fff; border: 1px solid rgba(255, 255, 255, 0.5); }
+.viewer-play .playback-notice { display: grid; gap: 10px; justify-items: center; }
+.viewer-play .playback-notice .video-note { font-size: 1.1em; }
+.viewer-video { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; object-fit: contain; background: #000; z-index: 2; }
+@media (forced-colors: active) { .cell.video::after { border-color: CanvasText; } }

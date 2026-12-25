@@ -225,7 +225,7 @@ const countText = () => screen.getByTestId('library-count').textContent ?? '';
 const resultRequests = () => sent.filter((r) => r.path === '/search' && (r.body.limit ?? 0) > 1).map((r) => r.body);
 const readRequests = () => sent.filter((r) => r.path === '/search' && r.body.limit === 1).map((r) => r.body);
 const listRequests = () => sent.filter((r) => r.path === '/assets/query').map((r) => r.body);
-const LATEST = { versions: 'latest' } as const;
+const LATEST = { versions: 'latest', media_kind: 'image' } as const;
 const heading = () => plain(screen.getByRole('heading', { level: 1 }).textContent ?? '');
 const text = (id: string) => plain(screen.getByTestId(id).textContent ?? '');
 const INITIAL = { filter: LATEST, sort: 'taken_desc', limit: 200 };

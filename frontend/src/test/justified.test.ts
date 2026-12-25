@@ -5,7 +5,7 @@ import { moveVertical } from '../lib/gridRows';
 import { anchoredTop, aspectOf, buildJustifiedRows, fillRow } from '../lib/justified';
 
 const photo = (id: number, w: number | null, h: number | null, day = '2024-05-01'): AssetSummary => ({
-  id, asset_type: 'image', duration_ms: null, width: w, height: h, taken_at: `${day}T10:00:00`, taken_precision: 'second', edit_version: 0, previews_ready: true, read_error: null, is_favourite: false, rating: null,
+  id, asset_type: 'image', duration_ms: null, playback: null, width: w, height: h, taken_at: `${day}T10:00:00`, taken_precision: 'second', edit_version: 0, previews_ready: true, read_error: null, is_favourite: false, rating: null,
 });
 
 describe('fillRow', () => {

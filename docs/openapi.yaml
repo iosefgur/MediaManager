@@ -27,9 +27,12 @@ info:
     same hidden `[Originals]` rules. They get no AI: no faces (so no people on them for now), no
     search by meaning, no AI descriptions or tags, no questions to the AI; text search finds them
     by tags, places, descriptions, file and folder names. Their tiles and viewer image are a poster
-    frame (`getAssetImage`); the app plays the file in an outside player that reads it from the
-    server (`createStreamLink`, `streamVideo`). `AssetFilter.media_kind` chooses images, videos or
-    both (the default). Image edits, external editors and similar-photo search are for images only.
+    frame (`getAssetImage`). The app plays a video in two ways (both through `createStreamLink` and
+    `streamVideo`): inside the app, from a playback copy the server makes once per video (H.264 and
+    AAC in MP4, `AssetSummary.playback`, link `kind: playback`), and in an outside player, from the
+    original file (`kind: original`). `AssetFilter.media_kind` chooses images, videos or both (the
+    server's default; the app starts with images). Image edits, external editors and similar-photo
+    search are for images only.
 
     **Errors.** Every non-2xx response is an `Error`. Framework validation errors must be converted
     to 422 `validation_failed`. Any operation may also return 500 `internal_error` or 503
@@ -410,7 +413,8 @@ paths:
         video has no larger image: `screen` and `full` answer with the `preview` as the final image
         (`X-Image-Variant: preview`, cached like any final answer), so the viewer works unchanged.
         `original` returns the video file itself, with its own MIME type, streamed and never held
-        in memory; to play a video use `createStreamLink`, which also allows seeking. A video whose
+        in memory; to play a video use `createStreamLink` (`kind: playback` in the app, `original`
+        for an outside player), which also allows seeking. A video whose
         frame cannot be made has `read_error: corrupt_video` and answers 404 `image_unreadable` as
         above.
       x-required-role: member
@@ -455,18 +459,42 @@ paths:
     post:
       operationId: createStreamLink
       tags: [Assets]
-      summary: A link that an outside player (VLC) can open to play this video, valid for 6 hours.
+      summary: A link that plays this video, in the app or in an outside player (VLC), valid for 6 hours.
       description: >-
-        The app calls this when the user plays a video and hands `url_path`, after the server's own
-        address (`http://<server>:8775`), to the player configured in the app. The player needs no
-        Authorization header: the link itself is the permission, so treat it like a password and
-        never log it. Each call makes a new link. A link belongs to this session and this video: it
-        stops working after `expires_at`, when the session ends (sign-out, password change, the user
-        is disabled), and when the video is no longer visible to users. Members and the admin may
-        play. A hidden or unknown asset is 404; an image is 409 `not_a_video`; 409 `file_missing` if
-        no visible copy of the video is present. Whether the source can be read is checked when the
-        player asks (`streamVideo`). Sends no event.
+        The link needs no Authorization header: the link itself is the permission, so treat it like
+        a password and never log it. Each call makes a new link. A link belongs to this session,
+        this video and one `kind`: it stops working after `expires_at`, when the session ends
+        (sign-out, password change, the user is disabled), and when the video is no longer visible
+        to users. Members and the admin may play. A hidden or unknown asset is 404; an image is 409
+        `not_a_video`. Sends no event.
+
+
+        `kind: original` (the default, also without a body): the video file itself, for the outside
+        player. The app hands `url_path`, after the server's own address (`http://<server>:8775`),
+        to the player configured in the app. 409 `file_missing` if no visible copy of the video is
+        present. Whether the source can be read is checked when the player asks (`streamVideo`).
+
+
+        `kind: playback`: the playback copy (H.264 and AAC in MP4, upright, made once per video by
+        the server and kept on the server's disk), for the app's own player. Only while
+        `AssetSummary.playback` is `ready`; otherwise 404 `playback_not_ready` with
+        `details.playback` = `pending` (still to be made: show the poster with "Getting this video
+        ready…" and wait for `asset.changed` with `playback`) or `failed` (it cannot be made: offer
+        the outside player). It plays even when the video's source cannot be read, and does not
+        need a present original. The desktop app's web view cannot send headers and allows no
+        network address in its content security policy, so the app loads `url_path` through its
+        own shell (docs/architecture.md, "Playing in the app"); another client may load
+        `http://<server>:8775` + `url_path` directly.
       x-required-role: member
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                kind: { type: string, enum: [original, playback], default: original }
       responses:
         '201':
           description: The link.
@@ -479,11 +507,15 @@ paths:
                   url_path:
                     type: string
                     pattern: '^/api/v1/stream/[A-Za-z0-9_-]{43}/[^/]+$'
-                    description: '`/api/v1/stream/<token>/<file name, percent-encoded>`. The name is only there so the player shows it and can guess the format.'
+                    description: >-
+                      `/api/v1/stream/<token>/<file name, percent-encoded>`. The name is only there so
+                      the player shows it and can guess the format; for `playback` it is the name of
+                      the first visible file with the extension `.mp4`.
                   expires_at: { type: string, format: date-time }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Invalid' }
   /stream/{token}/{name}:
     parameters:
       - { name: token, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }, description: 'From `createStreamLink`: 32 random bytes, base64url without padding. The server stores only its SHA-256.' }
@@ -491,24 +523,38 @@ paths:
     get:
       operationId: streamVideo
       tags: [Assets]
-      summary: The video file for a player, with HTTP Range so it can seek. HEAD gives the same headers without the body.
+      summary: The video file or its playback copy, with HTTP Range so it can seek. HEAD gives the same headers without the body.
       description: >-
-        Opened by the outside player, not by the app, so the permission is the link in the path
-        (`createStreamLink`), not an Authorization header (which is ignored here). On every request
-        the server checks that the link exists and has not expired, its session is still valid, the
-        user is active and the video is still visible; otherwise 401 `unauthenticated` (unknown,
-        expired or revoked link) or 404 `not_found` (the video is hidden now). It never writes
-        anything: the file is read through the server's path resolver, from the first present
-        visible copy whose source can be read (library copies first, lowest ID first), and a copy
-        whose size differs from what the last scan recorded is skipped. 404 `file_missing` if no
-        copy is present; 409 `library_unavailable` if the present copies' sources cannot be read now.
+        Opened by the outside player, or by the app's own player through the app's shell, so the
+        permission is the link in the path (`createStreamLink`), not an Authorization header (which
+        is ignored here). On every request the server checks that the link exists and has not
+        expired, its session is still valid, the user is active and the video is still visible;
+        otherwise 401 `unauthenticated` (unknown, expired or revoked link) or 404 `not_found` (the
+        video is hidden now). It never writes to a source.
+
+
+        A link of kind `original` sends the video file: it is read through the server's path
+        resolver, from the first present visible copy whose source can be read (library copies
+        first, lowest ID first), and a copy whose size differs from what the last scan recorded is
+        skipped. 404 `file_missing` if no copy is present; 409 `library_unavailable` if the present
+        copies' sources cannot be read now.
+
+
+        A link of kind `playback` sends the playback copy from the server's disk, with
+        `Content-Type: video/mp4` and `Content-Disposition: inline` with the name in the path; the
+        source does not need to be readable. If the copy is no longer ready (made again with
+        `reprocessAssets`, or its file is gone from the server's disk), the answer is 404
+        `playback_not_ready`; when the file is gone the server marks the copy pending, queues it
+        again and sends `asset.changed` with `playback`. The ETag names the content and the time the
+        copy was made, so a copy made again never matches an `If-Range` of the old one.
 
 
         Range: one range per request (`bytes=a-b`, `bytes=a-`, `bytes=-n`) is answered with 206 and
         `Content-Range`; a request for several ranges gets the whole file with 200; a range that
         starts after the end is 416 `range_not_satisfiable` with `Content-Range: bytes */<size>`.
-        Every answer carries `Accept-Ranges: bytes`, a strong `ETag` (the content hash), `Content-Type`
-        (the video's MIME type), `Content-Disposition: inline` with the file name and
+        Every answer carries `Accept-Ranges: bytes`, a strong `ETag` (the content hash; for
+        `playback`, the content hash and the time the copy was made), `Content-Type` (the video's
+        MIME type; `video/mp4` for `playback`), `Content-Disposition: inline` with the file name and
         `Cache-Control: private, no-store`. `If-Range` that does not match the ETag gives the whole
         file. Data is sent in chunks as it is read, never held in memory. The server's access log
         must show this path with the token replaced by `***`.
@@ -2558,8 +2604,9 @@ paths:
       description: >-
         `failed` leaves out failed jobs that were made up for since: a newer job with the same
         `job_type` and `dedupe_key` exists (a job queued again replaces its old failure), or, for
-        `make_previews`, `extract_metadata` and `embed_image`, the photo got that result (previews,
-        metadata, an embedding) after the job failed. A failure later than the last result counts.
+        `make_previews`, `extract_metadata`, `make_playback` and `embed_image`, the photo got that
+        result (previews, metadata, a playback copy, an embedding) after the job failed. A failure
+        later than the last result counts.
       x-required-role: member
       responses:
         '200':
@@ -2594,7 +2641,8 @@ paths:
           description: >-
             `status=failed` leaves out the same failed jobs as `failed` in `getJobSummary`: those with a
             newer job with the same `job_type` and `dedupe_key`, and those of `make_previews`,
-            `extract_metadata` and `embed_image` whose photo got that result after the job failed.
+            `extract_metadata`, `make_playback` and `embed_image` whose photo got that result after
+            the job failed.
           schema: { $ref: '#/components/schemas/JobStatus' }
         - { name: job_type, in: query, schema: { $ref: '#/components/schemas/JobType' } }
         - { $ref: '#/components/parameters/Cursor' }
@@ -2634,7 +2682,10 @@ paths:
       description: >-
         Decisions made by people are kept. A selection may cover the whole library. For
         `detect_faces`, `embed_image` and `describe_image` videos are left out and counted in
-        `skipped`; the other job types run for videos too. `provider: gemini`
+        `skipped`; the other job types run for videos too. `make_playback` is for videos only:
+        images are left out and counted in `skipped`; it makes the playback copy again, also after
+        a failure, and sets `playback` back to `pending` until the new copy is made (an
+        `asset.changed` with `playback`, or `resync` for more than 200 videos). `provider: gemini`
         is accepted only for describe_image; it sends those photos, without names or places, to Google,
         and fails with 409 `gemini_disabled` unless enabled in settings.
       x-required-role: admin
@@ -2647,7 +2698,7 @@ paths:
               additionalProperties: false
               required: [job_type, selection]
               properties:
-                job_type: { type: string, enum: [extract_metadata, make_previews, derive_tags, suggest_places, detect_faces, embed_image, describe_image] }
+                job_type: { type: string, enum: [extract_metadata, make_previews, make_playback, derive_tags, suggest_places, detect_faces, embed_image, describe_image] }
                 selection: { $ref: '#/components/schemas/AssetSelection' }
                 provider: { $ref: '#/components/schemas/Provider' }
       responses:
@@ -3103,6 +3154,7 @@ components:
             - file_missing
             - not_an_image
             - not_a_video
+            - playback_not_ready
             - range_not_satisfiable
             - revision_conflict
             - conflict
@@ -3202,7 +3254,9 @@ components:
           default: all
           description: >-
             `image`: only photos, `video`: only videos, `all`: both, which is no condition (an
-            `AssetSelection` needs another). A saved view may store it. The app's slideshow and
+            `AssetSelection` needs another). A saved view may store it; a view saved without it
+            means `all`. The server's default stays `all`; the app starts each session with
+            `image` and sends it explicitly (decided 2026-12-24). The app's slideshow and
             screensaver send `image`.
         taken_from: { type: string, format: date }
         taken_to: { type: string, format: date, description: Inclusive. }
@@ -3300,7 +3354,7 @@ components:
           properties: { filter: { $ref: '#/components/schemas/AssetFilter' } }
     AssetSummary:
       type: object
-      required: [id, asset_type, duration_ms, width, height, taken_at, taken_precision, edit_version, previews_ready, read_error, is_favourite, rating]
+      required: [id, asset_type, duration_ms, playback, width, height, taken_at, taken_precision, edit_version, previews_ready, read_error, is_favourite, rating]
       properties:
         id: { $ref: '#/components/schemas/Id' }
         asset_type:
@@ -3308,6 +3362,16 @@ components:
           enum: [image, video]
           description: Clients must tolerate new values, and show an unknown type like an image without opening it.
         duration_ms: { type: [integer, 'null'], minimum: 1, description: 'Length of a video, for the tile ("0:42"); null for images and before the video was read.' }
+        playback:
+          type: [string, 'null']
+          enum: [ready, pending, failed, null]
+          description: >-
+            Null for images. For a video, the state of its playback copy, which the app plays
+            (`createStreamLink` with `kind: playback`): `ready`; `pending`, still to be made (also
+            while ffmpeg is missing on the server, `Status.video_tools_available`); `failed`, it
+            cannot be made from this file, so offer the outside player. A change sends
+            `asset.changed` with `playback`. The outside player (`kind: original`) works in every
+            state.
         width: { type: [integer, 'null'], description: 'As displayed, before edits. For a video recorded on its side, already turned.' }
         height: { type: [integer, 'null'] }
         taken_at: { type: [string, 'null'], description: LocalDateTime. }
@@ -3923,8 +3987,9 @@ components:
           description: >-
             True if the server found ffmpeg and ffprobe at its last start. While false, new videos
             are listed with their file and folder dates but without poster frames, duration or the
-            dates and places stored in the file; they are processed after the next start with the
-            tools in place. Playing works either way. The admin installs the tools on the server.
+            dates and places stored in the file, and their playback copies stay `pending`; they are
+            processed after the next start with the tools in place. Playing in an outside player
+            works either way. The admin installs the tools on the server.
         gemini_enabled: { type: boolean }
         open_questions: { type: integer, description: Questions from the app waiting for an answer. }
     Settings:
@@ -4016,7 +4081,8 @@ components:
             `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for
             "still processing 5 of the new photos". AI jobs wait while the worker is offline
             (`Status.worker_online`); captions are not counted. Failed jobs do not count. Videos
-            count too, while their metadata, poster frame or rule tags are being made.
+            count too, while their metadata, poster frame or rule tags are being made; playback
+            copies (`make_playback`) are not counted.
         last_full_scan_at:
           type: [string, 'null']
           format: date-time
@@ -4027,7 +4093,7 @@ components:
         queued: { type: boolean, description: 'A scan is queued and has not started yet (also the next source of a scan of every source).' }
     JobType:
       type: string
-      enum: [move_files, undo_file_batch, extract_metadata, make_previews, derive_tags, write_xmp, suggest_people, suggest_groups, suggest_places, scan_library, embed_text, answer_question, detect_faces, embed_image, cluster_faces, describe_image]
+      enum: [move_files, undo_file_batch, extract_metadata, make_previews, make_playback, derive_tags, write_xmp, suggest_people, suggest_groups, suggest_places, scan_library, embed_text, answer_question, detect_faces, embed_image, cluster_faces, describe_image]
     JobStatus: { type: string, enum: [queued, running, done, failed, cancelled] }
     Job:
       type: object
@@ -4260,7 +4326,8 @@ components:
         aspects:
           type: array
           minItems: 1
-          items: { type: string, enum: [date, location, tags, faces, description, edits, files, previews, metadata] }
+          items: { type: string, enum: [date, location, tags, faces, description, edits, files, previews, metadata, playback] }
+          description: '`playback`: `AssetSummary.playback` of these videos changed. Clients must ignore aspects they do not know.'
     SetChangedEvent:
       type: object
       required: [set_id, change]

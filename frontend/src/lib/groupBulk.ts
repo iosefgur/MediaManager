@@ -3,7 +3,8 @@ import { t } from '../i18n/strings';
 
 /** What a person saw when they ticked a group: the run sends exactly this person, never a newer suggestion. */
 export interface GroupPick {
-  personId: number;
+  /** The suggested person seen when ticked; null for a group without a suggested name (only "Unknown people" takes it). */
+  personId: number | null;
   personName: string;
   faceCount: number;
 }
@@ -17,17 +18,22 @@ export interface PickableGroup {
 
 export type Selection = ReadonlyMap<number, GroupPick>;
 
-export function pickOf(g: PickableGroup): GroupPick | null {
-  return g.suggestion ? { personId: g.suggestion.person_id, personName: g.suggestion.person_name, faceCount: g.face_count } : null;
+export function pickOf(g: PickableGroup): GroupPick {
+  return g.suggestion ? { personId: g.suggestion.person_id, personName: g.suggestion.person_name, faceCount: g.face_count } : { personId: null, personName: '', faceCount: g.face_count };
 }
 
-/** The groups with a suggestion between two groups of the list (both ends included), in list order. */
+/** The picks that have a suggested name (the ones "Accept" and "Not these people" act on). */
+export function namedPicks<T extends GroupPick>(items: readonly T[]): (T & { personId: number })[] {
+  return items.filter((i): i is T & { personId: number } => i.personId !== null);
+}
+
+/** The groups between two groups of the list (both ends included), in list order. */
 export function pickRange(items: readonly PickableGroup[], fromId: number, toId: number): PickableGroup[] {
   const a = items.findIndex((g) => g.id === fromId);
   const b = items.findIndex((g) => g.id === toId);
   if (b < 0) return [];
   const [lo, hi] = a < 0 ? [b, b] : [Math.min(a, b), Math.max(a, b)];
-  return items.slice(lo, hi + 1).filter((g) => g.suggestion);
+  return items.slice(lo, hi + 1);
 }
 
 /** A suggested name counts as a strong match from this score on ("Accept strong matches"). */
@@ -52,10 +58,16 @@ export interface PersonSummary {
 }
 
 /** One line per person, the person with most faces first, and the totals. */
-export function summarize(selection: Selection): { people: PersonSummary[]; groups: number; faces: number } {
+export function summarize(selection: Selection): { people: PersonSummary[]; groups: number; faces: number; unnamed: number } {
   const byPerson = new Map<number, PersonSummary>();
   let faces = 0;
+  let unnamed = 0;
   for (const pick of selection.values()) {
+    if (pick.personId === null) {
+      unnamed += 1;
+      faces += pick.faceCount;
+      continue;
+    }
     const row = byPerson.get(pick.personId) ?? { personId: pick.personId, name: pick.personName, groups: 0, faces: 0 };
     row.groups += 1;
     row.faces += pick.faceCount;
@@ -63,7 +75,7 @@ export function summarize(selection: Selection): { people: PersonSummary[]; grou
     faces += pick.faceCount;
   }
   const people = [...byPerson.values()].sort((x, y) => y.faces - x.faces || x.name.localeCompare(y.name));
-  return { people, groups: selection.size, faces };
+  return { people, groups: selection.size, faces, unnamed };
 }
 
 /**
@@ -77,7 +89,8 @@ export function reconcile(selection: Selection, items: readonly PickableGroup[],
   const dropped: number[] = [];
   for (const [id, pick] of selection) {
     const g = byId.get(id);
-    const keep = g ? g.suggestion?.person_id === pick.personId : !allLoaded;
+    // A group ticked without a name stays ticked when a name arrives: only "Unknown people" takes it.
+    const keep = g ? pick.personId === null || g.suggestion?.person_id === pick.personId : !allLoaded;
     if (keep) next.set(id, pick);
     else dropped.push(id);
   }
@@ -107,7 +120,7 @@ export interface BulkResult {
 }
 
 export interface BulkDeps {
-  action: 'confirm' | 'reject';
+  action: 'confirm' | 'reject' | 'ignore';
   /** Sends one decision; resolves null when the group is gone (404). */
   send: (item: BulkItem) => Promise<{ changed: number; skipped: number } | null>;
   /** The person now suggested for a group: null for none, undefined when the group is not in the list. */
@@ -136,10 +149,12 @@ export const groupsText = (n: number): string => (n === 1 ? t('groupsOne') : t('
 export const facesText = (n: number): string => (n === 1 ? t('facesOne') : t('facesMany', { count: n }));
 
 /** The one message at the end of a run. `left`: the panel was left, so no selection is kept. */
-export function bulkResultText(action: 'confirm' | 'reject', r: BulkResult, left = false): string {
+export function bulkResultText(action: 'confirm' | 'reject' | 'ignore', r: BulkResult, left = false): string {
   const keeps = !left && r.stopped !== 'replaced';
   const parts: string[] = [];
-  parts.push(action === 'confirm' ? t('groupsResultNamed', { groups: groupsText(r.done.length), faces: facesText(r.faces) }) : t('groupsResultRejected', { groups: groupsText(r.done.length) }));
+  if (action === 'confirm') parts.push(t('groupsResultNamed', { groups: groupsText(r.done.length), faces: facesText(r.faces) }));
+  else if (action === 'ignore') parts.push(t('groupsResultUnknown', { groups: groupsText(r.done.length), faces: facesText(r.faces) }));
+  else parts.push(t('groupsResultRejected', { groups: groupsText(r.done.length) }));
   if (r.skippedFaces > 0) parts.push(t('groupsResultSkippedFaces', { faces: facesText(r.skippedFaces) }));
   if (r.failed.length > 0) parts.push(t(keeps ? 'groupsResultFailed' : 'groupsResultFailedGone', { groups: groupsText(r.failed.length) }));
   if (r.changed.length > 0) parts.push(t('groupsResultChanged', { groups: groupsText(r.changed.length) }));
@@ -178,7 +193,7 @@ export async function runBulk(items: readonly BulkItem[], deps: BulkDeps): Promi
       r.notRun.push(item.id);
       continue;
     }
-    if (deps.suggestedNow(item.id) !== item.personId) {
+    if (deps.action !== 'ignore' && deps.suggestedNow(item.id) !== item.personId) {
       r.changed.push(item.id);
       deps.onProgress(++handled, items.length);
       continue;

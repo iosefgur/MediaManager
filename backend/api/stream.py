@@ -15,22 +15,27 @@ import os
 import re
 import secrets
 from collections.abc import AsyncIterator
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import text
 
-from backend.api.common import PathId, visible_asset
+from backend.api.common import Body, PathId, visible_asset
 from backend.api.errors import ApiError
 from backend.api.guard import Config, Engine, User, new_router, role
+from backend.core.events import publish
+from backend.core.jobs import enqueue
+from backend.core.playback import playback_path
 from backend.core.serialize import iso
 from backend.core.sources import open_original
 from backend.core.visibility import visible_file
 
 router = new_router()
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 LINK_HOURS = 6
 CHUNK = 1024 * 1024
 _TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -51,12 +56,35 @@ _FILES_SQL = (
 )
 
 
+class StreamLinkBody(Body):
+    kind: Literal["original", "playback"] = "original"
+
+
+def _not_ready(state: str) -> ApiError:
+    return ApiError(
+        404, "playback_not_ready", "the playback copy of this video is not ready",
+        details={"playback": state},
+    )
+
+
+def _playback_name(file_name: str | None) -> str:
+    """The first visible file's name with the extension `.mp4`."""
+    stem = os.path.splitext(file_name or "")[0] or "video"
+    return stem + ".mp4"
+
+
 @router.post("/assets/{id}/stream-link", operation_id="createStreamLink", status_code=201, **role("member"))
-async def create_stream_link(id: PathId, user: User, engine: Engine) -> dict:
+async def create_stream_link(
+    id: PathId, user: User, engine: Engine, body: StreamLinkBody | None = None
+) -> dict:
+    kind = body.kind if body else "original"
     async with engine.begin() as conn:
         a = (
             await conn.execute(
-                text(f"SELECT a.asset_type, {visible_asset('a')} AS visible FROM assets a WHERE a.id = :id"),
+                text(
+                    "SELECT a.asset_type, a.playback_at, a.playback_error,"
+                    f" {visible_asset('a')} AS visible FROM assets a WHERE a.id = :id"
+                ),
                 {"id": id},
             )
         ).mappings().first()
@@ -65,27 +93,34 @@ async def create_stream_link(id: PathId, user: User, engine: Engine) -> dict:
         if a["asset_type"] != "video":
             raise ApiError(409, "not_a_video", "this is not a video")
         files = (await conn.execute(text(_FILES_SQL), {"id": id})).mappings().all()
-        present = [f for f in files if f["status"] == "present"]
-        if not present:
-            raise ApiError(409, "file_missing", "no copy of the video is in the library")
+        if kind == "playback":  # the copy is on the server's disk: no present original is needed
+            if a["playback_at"] is None:
+                raise _not_ready("failed" if a["playback_error"] else "pending")
+            file_name = files[0]["file_name"] if files else None
+        else:
+            present = [f for f in files if f["status"] == "present"]
+            if not present:
+                raise ApiError(409, "file_missing", "no copy of the video is in the library")
+            file_name = present[0]["file_name"]
         token = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
         expires = (
             await conn.execute(
                 text(
-                    "INSERT INTO stream_links (token_hash, session_id, asset_id, expires_at)"
-                    " VALUES (:h, :s, :a, now() + make_interval(hours => :hours)) RETURNING expires_at"
+                    "INSERT INTO stream_links (token_hash, session_id, asset_id, expires_at, kind)"
+                    " VALUES (:h, :s, :a, now() + make_interval(hours => :hours), :k)"
+                    " RETURNING expires_at"
                 ),
-                {"h": _hash(token), "s": user.session_id, "a": id, "hours": LINK_HOURS},
+                {"h": _hash(token), "s": user.session_id, "a": id, "hours": LINK_HOURS, "k": kind},
             )
         ).scalar_one()
-    name = quote(present[0]["file_name"], safe="")
+    name = quote(_playback_name(file_name) if kind == "playback" else file_name, safe="")
     return {"url_path": f"/api/v1/stream/{token}/{name}", "expires_at": iso(expires)}
 
 
 # ---- The file
 
 _LINK_SQL = (
-    "SELECT l.asset_id, a.content_hash, a.mime_type,"
+    "SELECT l.asset_id, l.kind, a.content_hash, a.mime_type, a.playback_at, a.playback_error,"
     f" {visible_asset('a')} AS visible"
     " FROM stream_links l JOIN sessions s ON s.id = l.session_id JOIN users u ON u.id = s.user_id"
     " JOIN assets a ON a.id = l.asset_id"
@@ -179,6 +214,8 @@ async def stream_video(token: str, name: str, request: Request, engine: Engine, 
         if not link["visible"]:
             raise ApiError(404, "not_found", "no such video")
         files = (await conn.execute(text(_FILES_SQL), {"id": link["asset_id"]})).mappings().all()
+    if link["kind"] == "playback":
+        return await _stream_playback(request, engine, settings, link, files)
     present = [f for f in files if f["status"] == "present"]
     if not present:
         raise ApiError(404, "file_missing", "no copy of the video is in the library")
@@ -193,10 +230,54 @@ async def stream_video(token: str, name: str, request: Request, engine: Engine, 
     f, size, loc = opened
 
     etag = f'"{bytes(link["content_hash"]).hex()}"'
+    return _file_response(request, f, size, etag, loc["file_name"], link["mime_type"])
+
+
+async def _copy_gone(engine: Any, link: Any) -> None:
+    """The copy's file is gone from the data folder: mark it pending and make it again."""
+    async with engine.begin() as conn:
+        cleared = await conn.execute(
+            text(
+                "UPDATE assets SET playback_at = NULL WHERE id = :id AND playback_at = :seen RETURNING id"
+            ),
+            {"id": link["asset_id"], "seen": link["playback_at"]},
+        )
+        if cleared.first():
+            await enqueue(conn, "make_playback", f"asset:{link['asset_id']}", link["asset_id"])
+            await publish(
+                conn, "asset.changed", {"asset_ids": [link["asset_id"]], "aspects": ["playback"]}
+            )
+
+
+async def _stream_playback(request: Request, engine: Any, settings: Any, link: Any, files: Any) -> Response:
+    """The playback copy, from the data folder (never through the path resolver); the source need
+    not be readable."""
+    if link["playback_at"] is None:
+        raise _not_ready("failed" if link["playback_error"] else "pending")
+    path = playback_path(settings.data_dir, bytes(link["content_hash"]))
+    try:
+        f = await asyncio.to_thread(open, path, "rb")
+    except FileNotFoundError:
+        await _copy_gone(engine, link)
+        raise _not_ready("pending") from None
+    except OSError:
+        raise ApiError(503, "unavailable", "the playback copy cannot be read now") from None
+    try:
+        size = os.fstat(f.fileno()).st_size
+    except OSError:
+        f.close()
+        raise ApiError(503, "unavailable", "the playback copy cannot be read now") from None
+    micros = (link["playback_at"] - _EPOCH) // timedelta(microseconds=1)
+    etag = f'"{bytes(link["content_hash"]).hex()}-{micros}"'
+    name = _playback_name(files[0]["file_name"] if files else None)
+    return _file_response(request, f, size, etag, name, "video/mp4")
+
+
+def _file_response(request: Request, f: Any, size: int, etag: str, name: str, mime_type: str) -> Response:
     headers = {
         "Accept-Ranges": "bytes",
         "ETag": etag,
-        "Content-Disposition": _disposition(loc["file_name"]),
+        "Content-Disposition": _disposition(name),
         "Cache-Control": "private, no-store",
     }
     chosen = _parse_range(request.headers.get("range"), size)
@@ -218,8 +299,8 @@ async def stream_video(token: str, name: str, request: Request, engine: Engine, 
     headers["Content-Length"] = str(count)
     if request.method == "HEAD":
         f.close()
-        return Response(status_code=status_code, media_type=link["mime_type"], headers=headers)
+        return Response(status_code=status_code, media_type=mime_type, headers=headers)
     return StreamingResponse(
-        _chunks(f, first, count), status_code=status_code, media_type=link["mime_type"], headers=headers
+        _chunks(f, first, count), status_code=status_code, media_type=mime_type, headers=headers
     )
 

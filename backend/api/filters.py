@@ -106,6 +106,8 @@ SUMMARY_COLUMNS = (
     "a.id, a.asset_type, a.duration_ms, a.width, a.height, a.taken_at, a.taken_precision,"
     " coalesce((SELECT max(h.version) FROM photo_edit_history h WHERE h.asset_id = a.id), 0)"
     " AS edit_version, (a.previews_at IS NOT NULL) AS previews_ready, a.read_error,"
+    " CASE WHEN a.asset_type <> 'video' THEN NULL WHEN a.playback_at IS NOT NULL THEN 'ready'"
+    " WHEN a.playback_error IS NOT NULL THEN 'failed' ELSE 'pending' END AS playback,"
     " coalesce(us.is_favourite, false) AS is_favourite, us.rating AS rating"
 )
 SUMMARY_JOIN = "LEFT JOIN user_asset_state us ON us.asset_id = a.id AND us.user_id = :uid"
@@ -116,6 +118,7 @@ def summary_dict(row) -> dict:
         "id": row["id"],
         "asset_type": row["asset_type"],
         "duration_ms": row["duration_ms"],
+        "playback": row["playback"],
         "width": row["width"],
         "height": row["height"],
         "taken_at": None if row["taken_at"] is None else row["taken_at"].isoformat(),

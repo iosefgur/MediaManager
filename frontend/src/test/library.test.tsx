@@ -224,7 +224,7 @@ describe('a face leads to its photo', () => {
     await settled(1);
     act(() => useReveal.getState().reveal(77, { person: 5 }));
     await waitFor(() => expect(selected()).toEqual([77]));
-    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', person_ids: [5] });
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', media_kind: 'image', person_ids: [5] });
   });
 
   it('says so only when the server does not know the photo', async () => {

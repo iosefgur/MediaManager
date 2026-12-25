@@ -46,7 +46,7 @@ export function TagChip({ tag, onReject, onConfirm }: { tag: AssetTag; onReject:
 function FacesSection({ faces, onChanged }: { faces: Face[]; onChanged: () => void }) {
   const [assigning, setAssigning] = useState<Face | null>(null);
 
-  async function run(face: Face, action: 'confirm' | 'reject' | 'clear', personId?: number) {
+  async function run(face: Face, action: 'confirm' | 'reject' | 'clear' | 'ignore', personId?: number) {
     try {
       const out = await decideFaces([face], action, personId);
       if (out.applied === 0) toastError(t('faceOutdated'));
@@ -69,7 +69,7 @@ function FacesSection({ faces, onChanged }: { faces: Face[]; onChanged: () => vo
               <FaceThumb faceId={f.id} revision={f.revision} label={label} />
               <span className="face-main">
                 <span dir="auto" className="face-name">
-                  {f.person_status === 'confirmed' && name ? name : suggested ? t('faceSuggestedAs', { name }) : t('faceUnnamed')}
+                  {f.person_status === 'confirmed' && name ? name : f.person_status === 'ignored' ? t('faceIsUnknown') : suggested ? t('faceSuggestedAs', { name }) : t('faceUnnamed')}
                 </span>
                 <span className="face-actions">
                   {suggested && (
@@ -87,6 +87,16 @@ function FacesSection({ faces, onChanged }: { faces: Face[]; onChanged: () => vo
                       {t('faceClear')}
                     </button>
                   ) : null}
+                  {f.person_status === 'ignored' && (
+                    <button type="button" className="link" data-testid="face-bring-back" aria-label={`${t('faceBringBack')} (${label})`} onClick={() => void run(f, 'clear')}>
+                      {t('faceBringBack')}
+                    </button>
+                  )}
+                  {(f.person_status === 'none' || f.person_status === 'suggested') && (
+                    <button type="button" className="link" data-testid="face-unknown" title={t('faceUnknownHint')} aria-label={`${t('faceUnknown')} (${label})`} onClick={() => void run(f, 'ignore')}>
+                      {t('faceUnknown')}
+                    </button>
+                  )}
                   <button type="button" className="link" aria-label={`${t('faceAssign')} (${label})`} onClick={() => setAssigning(f)}>
                     {t('faceAssign')}
                   </button>

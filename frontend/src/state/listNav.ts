@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 
 import type { AssetFilter } from '../api/types';
-import { DEFAULT_FILTER, filterKey } from '../lib/filter';
+import { DEFAULT_FILTER, filterKey, withoutPhotoKind } from '../lib/filter';
 import { useBrowse } from './browse';
 
 /**
@@ -74,7 +74,7 @@ export function scopeShown(filter: AssetFilter, scope: RevealScope): boolean {
 /** The filter is the scope and nothing else, so no other filter can be hiding a photo. */
 export function scopeIsPlain(filter: AssetFilter, scope: RevealScope): boolean {
   const plain = 'person' in scope ? { ...DEFAULT_FILTER, person_ids: [scope.person] } : 'group' in scope ? { ...DEFAULT_FILTER, face_cluster_id: scope.group } : DEFAULT_FILTER;
-  return filterKey(filter) === filterKey(plain);
+  return filterKey(withoutPhotoKind(filter)) === filterKey(withoutPhotoKind(plain));
 }
 
 /** Show the scope's photos with no other filter (this is how "extra filters" are cleared). */

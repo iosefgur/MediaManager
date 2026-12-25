@@ -25,7 +25,8 @@ from backend.api.common import (
 from backend.api.errors import ApiError
 from backend.api.filters import AssetFilter, build_where
 from backend.api.guard import Config, Engine, User, new_router, role, session_user
-from backend.core.events import CLOSE, publish
+from backend.api.selection import Selection, resolve_selection
+from backend.core.events import CLOSE, publish, publish_asset_changes
 from backend.core.jobs import WRITE_JOB_TYPES, enqueue
 from backend.core.scans import (
     NoSource,
@@ -45,7 +46,7 @@ WEBSOCKET_ROLES = {"/events": "member"}  # checked in the socket itself, see doc
 JobType = Literal[
     "move_files", "undo_file_batch", "extract_metadata", "make_previews", "derive_tags", "write_xmp",
     "suggest_people", "suggest_groups", "suggest_places", "scan_library", "embed_text", "answer_question",
-    "detect_faces", "embed_image", "cluster_faces", "describe_image",
+    "detect_faces", "embed_image", "cluster_faces", "describe_image", "make_playback",
 ]
 JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]
 Cursor = Annotated[str | None, Query(max_length=2000)]
@@ -412,6 +413,47 @@ async def retry_job(id: PathId, user: User, engine: Engine, settings: Config) ->
         )
         await audit(conn, user.id, "job.retry", "job", id, {"new_job_id": new_id})
     return {"job_id": new_id}
+
+
+class ReprocessBody(Body):
+    job_type: Literal[
+        "extract_metadata", "make_previews", "make_playback", "derive_tags", "suggest_places",
+        "detect_faces", "embed_image", "describe_image",
+    ]
+    selection: Selection
+    provider: Literal["local", "gemini"] = "local"
+
+
+@router.post("/jobs/reprocess", operation_id="reprocessAssets", status_code=202, **role("admin"))
+async def reprocess_assets(body: ReprocessBody, user: User, engine: Engine) -> dict:
+    """Only `make_playback` is built so far: the other job types answer 422 `validation_failed`."""
+    if body.job_type != "make_playback":
+        raise ApiError(422, "validation_failed", "this job type cannot be run again from here yet")
+    async with engine.begin() as conn:
+        ids = await resolve_selection(conn, body.selection, user)
+        videos = list(
+            (
+                await conn.execute(
+                    text(
+                        "SELECT id FROM assets WHERE id = ANY(CAST(:ids AS bigint[]))"
+                        " AND asset_type = 'video' ORDER BY id"
+                    ),
+                    {"ids": ids},
+                )
+            ).scalars()
+        )
+        if videos:  # the copy is pending until the new one is made, also after a failure
+            await conn.execute(
+                text(
+                    "UPDATE assets SET playback_at = NULL, playback_error = NULL"
+                    " WHERE id = ANY(CAST(:ids AS bigint[]))"
+                ),
+                {"ids": videos},
+            )
+            for asset_id in videos:
+                await enqueue(conn, "make_playback", f"asset:{asset_id}", asset_id, created_by=user.id)
+            await publish_asset_changes(conn, videos, ["playback"])
+    return {"matched": len(ids), "changed": len(videos), "skipped": len(ids) - len(videos)}
 
 
 # ---- Live events (docs/events.md)

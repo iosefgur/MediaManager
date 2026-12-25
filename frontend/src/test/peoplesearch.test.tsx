@@ -122,7 +122,7 @@ describe('several people shown together', () => {
     useBrowse.setState({ filter: { ...DEFAULT_FILTER, set_id: 4 }, search: 'x', sort: 'set_order' });
     useBrowse.getState().showPeople([2, 1, 2]);
     const s = useBrowse.getState();
-    expect(s.filter).toEqual({ versions: 'latest', person_ids: [2, 1] });
+    expect(s.filter).toEqual({ versions: 'latest', media_kind: 'image', person_ids: [2, 1] });
     expect([s.search, s.sort, s.mode]).toEqual(['', 'taken_desc', 'browse']);
     // A face of one of them shows that person alone (existing rule).
     expect(scopeShown(s.filter, { person: 1 })).toBe(false);

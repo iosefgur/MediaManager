@@ -32,7 +32,7 @@ Envelope: `Event` (`type`, `at`, `data`).
 |---|---|---|---|
 | `ready` | `Status` | Sign-in on the socket succeeded | That client |
 | `resync` | `ResyncEvent` | Too much changed to list: bulk change, scan, merge, a source removed or brought back (`source`), or lost events | Everyone (`events_lost`: that client) |
-| `asset.changed` | `AssetChangedEvent` | Dates, locations, tags, faces, descriptions, edits, files, previews or metadata of a photo or video changed | Everyone |
+| `asset.changed` | `AssetChangedEvent` | Dates, locations, tags, faces, descriptions, edits, files, previews, metadata or the playback copy (`playback`) of a photo or video changed | Everyone |
 | `set.changed` | `SetChangedEvent` | A set's details or photos changed, or it was deleted or restored (undo) | Everyone (every set is shared) |
 | `person.changed` | `PersonChangedEvent` | A person was added, renamed, merged or deleted (`deleted`), or their confirmed or suggested faces changed (also from `suggest_people`) | Everyone |
 | `face_clusters.changed` | `FaceClustersChangedEvent` | `cluster_faces` replaced every group of unnamed faces | Everyone |
@@ -49,7 +49,7 @@ A `scan.changed` whose status is not `running` is the client's cue to call `getS
 
 Every scan reads one source. A scan of every source is a row of scans, one per source in ID order, each with its own `scan.changed`; the report after each one may grow the notice ("12 new photos" becomes "15 new photos"), which is intended. A new source (`createSource`) gets `source.changed` (`added`) at once and its photos arrive through its scan. Removing a source (`deleteSource`) or bringing it back sends `source.changed` and then `resync` with reason `source`, because the photos of the whole source were hidden or shown; clients fetch the top level of `listFolders` and whatever is on screen again.
 
-Videos send the same events as photos: `asset.changed` with `previews` when the poster frame is made (or `corrupt_video` is set), with `metadata` when ffprobe's results are stored, and every other aspect as for photos. They never cause `faces` events or `person.changed`. Creating a stream link (`createStreamLink`) and playing (`streamVideo`) send nothing. `Status.video_tools_available` is checked when the server starts, so it arrives with `ready` and never changes by itself; there is no `status.changed` for it.
+Videos send the same events as photos: `asset.changed` with `previews` when the poster frame is made (or `corrupt_video` is set), with `metadata` when ffprobe's results are stored, and every other aspect as for photos. They never cause `faces` events or `person.changed`. A video's playback copy sends `asset.changed` with `playback` whenever `AssetSummary.playback` changes: `make_playback` made it (`ready`) or cannot make it (`failed`), `reprocessAssets` for `make_playback` set it back to `pending` (`resync` with `bulk_change` for more than 200 videos), or `streamVideo` found its file gone and queued it again (`pending`). A viewer showing "Getting this video ready…" fetches the photo again on that event and offers Play when it is `ready`; nothing else waits on it. Creating a stream link (`createStreamLink`) and playing (`streamVideo`) send nothing otherwise. `Status.video_tools_available` is checked when the server starts, so it arrives with `ready` and never changes by itself; there is no `status.changed` for it.
 
 Ratings and favourites are personal, so they send no event. A second device sees them at its next fetch.
 

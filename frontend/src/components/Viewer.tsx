@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { api, call } from '../api/client';
-import { errorMessage, isAbort } from '../api/errors';
+import { ApiError, errorMessage, isAbort } from '../api/errors';
 import type { AssetDetail, AssetSummary } from '../api/types';
 import { ensureDecoded, isDecoded } from '../data/decode';
 import { thumbs } from '../data/images';
@@ -26,6 +26,7 @@ import { InfoPanel } from './InfoPanel';
 import { ZOOM_STEP, FIT_MODES, type FitMode } from '../lib/fit';
 import { loadPrefs, savePrefs } from '../platform/prefs';
 import { ZoomImage, type ViewInfo, type ZoomApi } from './ZoomImage';
+import { PlaybackNotice, VideoPlayer, type PlayerApi } from './VideoPlayer';
 
 const FIT_LABEL: Record<FitMode, { long: StringKey; short: StringKey; key: string }> = {
   window: { long: 'fitWindow', short: 'fitWindowShort', key: 'W' },
@@ -50,6 +51,8 @@ interface Props {
   onNavigate?: (id: number) => void;
   /** Play a slideshow starting at this photo. */
   onSlideshow?: (startIndex: number) => void;
+  /** Start playing the video `startId` in the app at once (the play button of its tile). */
+  autoPlay?: boolean;
 }
 
 /** True when a key press belongs to a text field. */
@@ -62,9 +65,16 @@ function typing(target: EventTarget | null): boolean {
 export const IDLE_MS = 2000;
 const ROTATIONS = [0, 90, 180, 270] as const;
 
-export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loadPrev, onPatch, onClose, onNavigate, onSlideshow }: Props) {
+export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loadPrev, onPatch, onClose, onNavigate, onSlideshow, autoPlay = false }: Props) {
   const canEditFiles = canChangeFiles(useSession((s) => s.user));
   const [id, setId] = useState(startId);
+  // The video playing in the app (one at a time). Another photo on screen means it is not playing.
+  const [playingId, setPlayingId] = useState<number | null>(autoPlay ? startId : null);
+  // A video whose playback copy could not be read just now: shown as failed until the server says otherwise.
+  const [playFailed, setPlayFailed] = useState<number | null>(null);
+  const player = useRef<PlayerApi | null>(null);
+  // Leaving a video stops it: coming back shows the poster with Play, it does not start again by itself.
+  useEffect(() => setPlayingId((p) => (p !== null && p !== id ? null : p)), [id]);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
   const [showInfo, setShowInfo] = useState(false);
   const [rotation, setRotation] = useState<0 | 90 | 180 | 270>(0);
@@ -195,6 +205,33 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   const summary = items[found] ?? detail ?? undefined;
   const version = summary?.edit_version ?? 0;
   const video = isVideo(summary);
+  // The detail is fetched again on every change, so it knows the copy's state before the list does.
+  const playback = detail && detail.id === id ? detail.playback : summary?.playback;
+  const copy: 'ready' | 'pending' | 'failed' = playFailed === id || playback === 'failed' ? 'failed' : playback === 'pending' ? 'pending' : 'ready';
+  const playing = video && copy === 'ready' && playingId === id;
+  const startPlaying = useCallback(() => {
+    if (video && copy === 'ready') setPlayingId(id);
+  }, [video, copy, id]);
+  // The link could not be made. A server that cannot be reached (or any other answer than "the copy
+  // is not ready") is not a failed copy: say so and keep Play for a retry.
+  const onPlayProblem = useCallback(
+    (e?: unknown) => {
+      setPlayingId(null);
+      if (e instanceof ApiError && e.code !== ('playback_not_ready' as string)) {
+        toastError(errorMessage(e));
+        return;
+      }
+      setPlayFailed(id);
+      setReloadDetail((n) => n + 1);
+    },
+    [id],
+  );
+  // Pausing, then the outside player: two programs never play together.
+  const playOutside = useCallback(() => {
+    player.current?.pause();
+    setPlayingId(null);
+    void playVideo(id);
+  }, [id]);
 
   // Details of the current photo.
   useEffect(() => {
@@ -213,7 +250,16 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   }, [id, epoch, reloadDetail]);
 
   // The photo was changed elsewhere, or its preview has just been made.
-  useEffect(() => onAssetsChanged((ids) => ids.includes(id) && setReloadDetail((n) => n + 1)), [id]);
+  useEffect(
+    () =>
+      onAssetsChanged((ids, aspects) => {
+        if (!ids.includes(id)) return;
+        setReloadDetail((n) => n + 1);
+        // The state of the playback copy changed: believe the server again.
+        if (aspects?.includes('playback')) setPlayFailed(null);
+      }),
+    [id],
+  );
 
   // The picture. The 1600 px preview is fetched at once; the full-size one only when zoomed in.
   useEffect(() => {
@@ -362,10 +408,13 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       if (e.ctrlKey) {
         // The web view's own page zoom is switched off; these keys zoom the photo instead.
         const k = e.key;
-        if (k === '0') zoom.current?.fit();
-        else if (k === '+' || k === '=') zoom.current?.zoomBy(ZOOM_STEP);
-        else if (k === '-') zoom.current?.zoomBy(1 / ZOOM_STEP);
-        else return;
+        if (k === '0') {
+          if (!video) zoom.current?.fit();
+        } else if (k === '+' || k === '=') {
+          if (!video) zoom.current?.zoomBy(ZOOM_STEP);
+        } else if (k === '-') {
+          if (!video) zoom.current?.zoomBy(1 / ZOOM_STEP);
+        } else return;
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -380,8 +429,14 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
         }
         case 'ArrowDown':
         case 'PageDown':
-        case ' ':
           go(index + 1);
+          break;
+        case ' ':
+          // On a video Space plays, then pauses and resumes; on a photo it steps on.
+          if (video) {
+            if (playing) player.current?.toggle();
+            else startPlaying();
+          } else go(index + 1);
           break;
         case 'ArrowUp':
         case 'PageUp':
@@ -395,7 +450,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           go(items.length - 1);
           break;
         case 'Enter':
-          if (video) void playVideo(id);
+          if (video) startPlaying();
           else zoom.current?.toggleActual();
           break;
         case 'Escape':
@@ -404,14 +459,14 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           break;
         case '+':
         case '=':
-          zoom.current?.zoomBy(ZOOM_STEP);
+          if (!video) zoom.current?.zoomBy(ZOOM_STEP);
           break;
         case '-':
-          zoom.current?.zoomBy(1 / ZOOM_STEP);
+          if (!video) zoom.current?.zoomBy(1 / ZOOM_STEP);
           break;
         case '0':
           if (summary?.rating) void saveState({ rating: null });
-          zoom.current?.fit();
+          if (!video) zoom.current?.fit();
           break;
         case 'w':
         case 'W':
@@ -423,15 +478,15 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
         case 'C':
         case 'a':
         case 'A':
-          chooseFit(KEY_MODE[e.key.toLowerCase()]!);
+          if (!video) chooseFit(KEY_MODE[e.key.toLowerCase()]!);
           break;
         case 'l':
         case 'L':
-          chooseFit('window');
+          if (!video) chooseFit('window');
           break;
         case 'u':
         case 'U':
-          toggleUpscale();
+          if (!video) toggleUpscale();
           break;
         case '1':
         case '2':
@@ -457,7 +512,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           break;
         case 'r':
         case 'R':
-          rotate(e.shiftKey ? -1 : 1);
+          if (!video) rotate(e.shiftKey ? -1 : 1);
           break;
         case 'b':
         case 'B':
@@ -485,7 +540,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [go, index, items.length, id, onClose, saveState, summary, chooseFit, toggleUpscale, rotate, onSlideshow, video, canEditFiles]);
+  }, [go, index, items.length, id, onClose, saveState, summary, chooseFit, toggleUpscale, rotate, onSlideshow, video, canEditFiles, playing, startPlaying]);
 
   useEffect(() => {
     root.current?.focus();
@@ -519,12 +574,26 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
     showMenuAt(el, editMenuItem(id, video)?.submenu ?? [], 'below');
   }
 
+  /** A double-click on the video (or its poster) plays it in the outside player; the controls keep their own. */
+  function onVideoDouble(e: React.MouseEvent) {
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    if (target.tagName === 'VIDEO') {
+      const r = target.getBoundingClientRect();
+      if (r.height > 0 && e.clientY > r.bottom - 56) return;
+    }
+    e.stopPropagation();
+    e.preventDefault();
+    playOutside();
+  }
+
   function viewerMenu(): MenuItem[] {
     const ui = useUi.getState();
     return [
       { id: 'v-prev', label: t('viewerPrev'), hint: '←', disabled: index <= 0 && !hasPrev, onSelect: () => go(index - 1) },
       { id: 'v-next', label: t('viewerNext'), hint: '→', disabled: index >= items.length - 1 && !hasMore, onSelect: () => go(index + 1) },
       { id: 'v-sep1', separator: true },
+      ...(video ? [] : [
       {
         id: 'v-fit',
         label: t('fitGroup'),
@@ -533,9 +602,13 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       { id: 'v-refit', label: t('fitWindow'), hint: 'L', onSelect: () => chooseFit('window') },
       { id: 'v-zoomin', label: t('zoomIn'), hint: '+', onSelect: () => zoom.current?.zoomBy(ZOOM_STEP) },
       { id: 'v-zoomout', label: t('zoomOut'), hint: '−', onSelect: () => zoom.current?.zoomBy(1 / ZOOM_STEP) },
-      ...(video ? [{ id: 'v-play', label: t('videoPlay'), hint: 'Enter', onSelect: () => void playVideo(id) }] : []),
-      { id: 'v-actual', label: t('fitActual'), hint: video ? undefined : 'Enter', onSelect: () => zoom.current?.toggleActual() },
-      { id: 'v-rotate', label: t('rotateView'), hint: 'R', onSelect: () => rotate(1) },
+      ]),
+      ...(video && copy === 'ready' ? [{ id: 'v-play', label: t('videoPlay'), hint: 'Enter', onSelect: startPlaying }] : []),
+      ...(video ? [{ id: 'v-play-out', label: t('videoOpenExternal'), onSelect: playOutside }] : []),
+      ...(video ? [] : [
+        { id: 'v-actual', label: t('fitActual'), hint: 'Enter', onSelect: () => zoom.current?.toggleActual() },
+        { id: 'v-rotate', label: t('rotateView'), hint: 'R', onSelect: () => rotate(1) },
+      ]),
       { id: 'v-sep2', separator: true },
       { id: 'v-fav', label: t('favourite'), hint: 'F', checked: !!summary?.is_favourite, onSelect: () => void saveState({ is_favourite: !summary?.is_favourite }) },
       {
@@ -575,8 +648,16 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
       onFocus={wake}
       onContextMenu={(e) => showMenu(e, viewerMenu())}
     >
-      <main className="viewer-stage" data-testid="viewer-stage-area" data-info={infoOn ? '' : undefined} style={{ insetBlockStart: barH, insetBlockEnd: filmH, '--film-h': `${filmH}px` } as React.CSSProperties}>
-        {src ? (
+      <main
+        className="viewer-stage"
+        data-testid="viewer-stage-area"
+        data-info={infoOn ? '' : undefined}
+        style={{ insetBlockStart: barH, insetBlockEnd: filmH, '--film-h': `${filmH}px` } as React.CSSProperties}
+        onDoubleClickCapture={video ? onVideoDouble : undefined}
+      >
+        {playing ? (
+          <VideoPlayer key={id} assetId={id} poster={src} apiRef={player} onProblem={onPlayProblem} />
+        ) : src ? (
           <ZoomImage
             key={id}
             src={src}
@@ -588,12 +669,21 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
             apiRef={zoom}
           />
         ) : video ? null : <div className="stage-ph" role="status">{placeholder ?? t('loading')}</div>}
-        {video && summary && (
+        {video && summary && !playing && (
           <div className="viewer-play" data-testid="viewer-video">
             <div className="stack">
-              <button type="button" className="play-btn" data-testid="viewer-play" aria-keyshortcuts="Enter" title={t('videoPlayHint')} onClick={() => void playVideo(id)}>
-                ▶ {t('videoPlay')}
-              </button>
+              {copy === 'ready' ? (
+                <>
+                  <button type="button" className="play-btn" data-testid="viewer-play" aria-keyshortcuts="Enter Space" title={t('videoPlayHint')} onClick={startPlaying}>
+                    ▶ {t('videoPlay')}
+                  </button>
+                  <button type="button" className="play-btn alt" data-testid="viewer-open-external" title={t('videoOpenExternalHint')} onClick={playOutside}>
+                    {t('videoOpenExternal')}
+                  </button>
+                </>
+              ) : (
+                <PlaybackNotice state={copy} onExternal={playOutside} />
+              )}
               <span className="video-note" data-testid="viewer-video-note" dir="auto">
                 {videoWord(summary)}
                 {summary.read_error === 'corrupt_video' ? ` · ${t('videoPictureFailed')}` : ''}
@@ -638,6 +728,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           <button type="button" aria-pressed={!!summary?.is_favourite} aria-label={summary?.is_favourite ? t('unfavourite') : t('favourite')} className={`fav-btn${summary?.is_favourite ? ' on' : ''}`} onClick={() => void saveState({ is_favourite: !summary?.is_favourite })}>
             ♥
           </button>
+          {!video && (
+            <>
           <div className="fit-group" role="group" aria-label={t('fitGroup')} data-testid="viewer-fit-group">
             {FIT_MODES.map((m) => (
               <button
@@ -672,6 +764,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
           <button type="button" data-testid="viewer-rotate" aria-label={t('rotateView')} title={`${t('rotateView')} (R)`} onClick={() => rotate(1)}>
             ⟳
           </button>
+            </>
+          )}
           <button type="button" data-testid="viewer-slideshow" aria-label={t('slideshowFromHere')} title={`${t('slideshowFromHere')} (S)`} disabled={!onSlideshow} onClick={() => onSlideshow?.(index)}>
             ▶
           </button>

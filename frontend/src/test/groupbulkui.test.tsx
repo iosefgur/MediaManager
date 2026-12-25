@@ -70,10 +70,10 @@ const count = () => screen.getByTestId('groups-selected-count').textContent;
 const box = (id: number) => document.querySelector<HTMLInputElement>(`input[data-testid="group-pick"][data-cluster-id="${id}"]`)!;
 
 describe('selecting several groups', () => {
-  it('gives a labelled checkbox to groups with a suggestion only', async () => {
+  it('gives a labelled checkbox to every group, named or not', async () => {
     await startSelecting();
-    expect(screen.getAllByTestId('group-pick')).toHaveLength(4);
-    expect(box(5)).toBeNull();
+    expect(screen.getAllByTestId('group-pick')).toHaveLength(6);
+    expect(box(5).getAttribute('aria-label')).toBe('Select the group of 4 faces');
     expect(plain(box(3).getAttribute('aria-label') ?? '')).toBe('Select the group of 5 faces that looks like Omer');
     await userEvent.click(box(1));
     await userEvent.click(box(3));
@@ -82,7 +82,7 @@ describe('selecting several groups', () => {
     expect(count()).toBe('1 selected');
   });
 
-  it('Shift+click and Shift+Space select the range between the last two, suggested groups only', async () => {
+  it('Shift+click and Shift+Space select the range between the last two, every group in between', async () => {
     list = [group(1, DANA), group(2), group(3, DANA), group(4, OMER), group(5, DANA), group(6, DANA)];
     await startSelecting();
     const user = userEvent.setup();
@@ -90,12 +90,12 @@ describe('selecting several groups', () => {
     await user.keyboard('{Shift>}');
     await user.click(box(4));
     await user.keyboard('{/Shift}');
-    expect(count()).toBe('3 selected');
-    expect([1, 3, 4].every((id) => box(id).checked)).toBe(true);
+    expect(count()).toBe('4 selected');
+    expect([1, 2, 3, 4].every((id) => box(id).checked)).toBe(true);
     // Shift+Space on another box ranges from the last clicked (4) to 6.
     box(6).focus();
     await user.keyboard('{Shift>} {/Shift}');
-    expect(count()).toBe('5 selected');
+    expect(count()).toBe('6 selected');
     expect(box(5).checked).toBe(true);
     expect(box(6).checked).toBe(true);
   });

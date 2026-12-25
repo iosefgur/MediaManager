@@ -3,7 +3,7 @@ import type { AssetFilter, AssetSummary } from '../api/types';
 import { t } from '../i18n/strings';
 
 export type MediaKind = NonNullable<AssetFilter['media_kind']>;
-export const MEDIA_KINDS: MediaKind[] = ['all', 'image', 'video'];
+export const MEDIA_KINDS: MediaKind[] = ['image', 'all', 'video'];
 
 /** An unknown type counts as an image (the contract says to show it like one). */
 export const isVideo = (a: Pick<AssetSummary, 'asset_type'> | null | undefined): boolean => a?.asset_type === 'video';

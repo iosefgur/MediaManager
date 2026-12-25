@@ -51,10 +51,10 @@ describe('showing a person or a group', () => {
     useBrowse.setState({ filter: { ...DEFAULT_FILTER, set_id: 4, tag_ids: [1] }, sort: 'name_asc', search: 'x', mode: 'similar', similarTo: 9 });
     useBrowse.getState().showGroup(7, 12);
     const s = useBrowse.getState();
-    expect(s.filter).toEqual({ versions: 'latest', face_cluster_id: 7 });
+    expect(s.filter).toEqual({ versions: 'latest', media_kind: 'image', face_cluster_id: 7 });
     expect([s.sort, s.search, s.mode, s.similarTo]).toEqual(['name_asc', '', 'browse', null]);
     useBrowse.getState().showPerson(3);
-    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', person_ids: [3] });
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', media_kind: 'image', person_ids: [3] });
   });
 
   it('turns set_order into taken_desc', () => {
@@ -163,7 +163,7 @@ describe('people panel', () => {
     useBrowse.getState().showAll();
     await userEvent.click(screen.getByTestId('person-row'));
     await userEvent.click(await screen.findByTestId('person-show'));
-    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', person_ids: [1] });
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', media_kind: 'image', person_ids: [1] });
   });
 
   it('loads more groups with the cursor and starts over if the groups were replaced', async () => {
@@ -250,7 +250,7 @@ describe('people panel', () => {
     useBrowse.getState().showGroup(7, 8);
     await userEvent.click(await screen.findByTestId('group-ignore'));
     await userEvent.click(await screen.findByTestId('group-ignore-confirm'));
-    await waitFor(() => expect(useBrowse.getState().filter).toEqual({ versions: 'latest' }));
+    await waitFor(() => expect(useBrowse.getState().filter).toEqual({ versions: 'latest', media_kind: 'image' }));
   });
 });
 

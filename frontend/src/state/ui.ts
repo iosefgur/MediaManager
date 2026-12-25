@@ -12,6 +12,7 @@ interface UiState {
   sidebarOpen: boolean;
   layout: Prefs['layout'];
   filmstrip: boolean;
+  peopleSort: Prefs['peopleSort'];
   fullscreen: boolean;
   filtersOpen: boolean;
   shortcutsOpen: boolean;
@@ -28,6 +29,7 @@ interface UiState {
   toggleSidebar: () => void;
   setSidebar: (open: boolean) => void;
   setLayout: (layout: Prefs['layout']) => void;
+  setPeopleSort: (sort: Prefs['peopleSort']) => void;
   toggleFilmstrip: () => void;
   toggleFullscreen: () => Promise<void>;
   setFilters: (open: boolean) => void;
@@ -46,6 +48,7 @@ export const useUi = create<UiState>((set, get) => ({
   sidebarOpen: prefs.sidebarOpen,
   layout: prefs.layout,
   filmstrip: prefs.filmstrip,
+  peopleSort: prefs.peopleSort,
   fullscreen: false,
   filtersOpen: false,
   shortcutsOpen: false,
@@ -63,6 +66,10 @@ export const useUi = create<UiState>((set, get) => ({
   setLayout: (layout) => {
     savePrefs({ layout });
     set({ layout });
+  },
+  setPeopleSort: (peopleSort) => {
+    savePrefs({ peopleSort });
+    set({ peopleSort });
   },
   toggleFilmstrip: () => {
     const filmstrip = !get().filmstrip;

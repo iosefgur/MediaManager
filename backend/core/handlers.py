@@ -4,20 +4,48 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import time
 from pathlib import Path
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
+from backend.core import playback
 from backend.core.events import publish
 from backend.core.jobs import Handler, JobContext, JobError, enqueue
 from backend.core.previews import PreviewError, render_poster, render_previews
 from backend.core.sources import open_original, original_path
-from backend.core.video import NoFrame, VideoTimeout, VideoToolMissing, poster_png, poster_time
+from backend.core.video import (
+    NoFrame,
+    VideoTimeout,
+    VideoToolMissing,
+    poster_png,
+    poster_time,
+    tool_path,
+)
 from backend.core.visibility import visible_file
 
 AI_JOBS = ("detect_faces", "embed_image", "describe_image")  # architecture.md: after previews
 READ_ERRORS = ("corrupt_image", "image_too_large", "corrupt_video")  # set assets.read_error; never retried
 _render_slot = asyncio.Semaphore(1)  # one decode at a time: memory and CPU of the NAS
+_playback_slot = asyncio.Semaphore(1)  # one conversion at a time (the runner has one lane for it)
+
+
+async def queue_playback_if_new(conn: AsyncConnection, asset_id: int) -> None:
+    """A video without a playback copy and without a failure gets `make_playback`; reprocessing
+    posters never makes copies again (docs/architecture.md, "Playback copies")."""
+    new = (
+        await conn.execute(
+            text(
+                "SELECT 1 FROM assets WHERE id = :id AND asset_type = 'video'"
+                " AND playback_at IS NULL AND playback_error IS NULL"
+            ),
+            {"id": asset_id},
+        )
+    ).first()
+    if new:
+        await enqueue(conn, "make_playback", f"asset:{asset_id}", asset_id)
 
 
 def _render(ctx: JobContext, loc, content_hash: bytes) -> tuple[int, int]:
@@ -138,6 +166,8 @@ async def make_previews(ctx: JobContext) -> None:
                     await publish(
                         conn, "asset.changed", {"asset_ids": [ctx.asset_id], "aspects": ["previews"]}
                     )
+                if is_video and failure.code == "corrupt_video":
+                    await queue_playback_if_new(conn, ctx.asset_id)
         raise failure
 
     async with ctx.finish() as conn:
@@ -155,6 +185,8 @@ async def make_previews(ctx: JobContext) -> None:
                 {"id": ctx.asset_id, "w": size[0], "h": size[1]},
             )
         await publish(conn, "asset.changed", {"asset_ids": [ctx.asset_id], "aspects": ["previews"]})
+        if is_video:
+            await queue_playback_if_new(conn, ctx.asset_id)
         # A hidden original (every file in an [Originals] folder) gets no AI job: it is a near
         # copy of its edited photo and would double faces, people counts and questions.
         hidden = (
@@ -172,4 +204,156 @@ async def make_previews(ctx: JobContext) -> None:
                 await enqueue(conn, job_type, f"asset:{ctx.asset_id}", ctx.asset_id)
 
 
-HANDLERS: dict[str, Handler] = {"make_previews": make_previews}
+# ---- make_playback (docs/architecture.md, "Playback copies")
+
+PLAYBACK_BEAT_SECONDS = 30.0  # heartbeat with progress while ffmpeg runs
+PLAYBACK_POLL_SECONDS = 0.5
+
+
+async def _playback_failed(ctx: JobContext, code: str) -> JobError:
+    """Store that this video cannot be converted (so `AssetSummary.playback` is `failed`)."""
+    async with ctx.engine.begin() as conn:
+        changed = await conn.execute(
+            text(
+                "UPDATE assets SET playback_at = NULL, playback_error = :c WHERE id = :id"
+                " AND asset_type = 'video' AND playback_error IS DISTINCT FROM :c RETURNING id"
+            ),
+            {"c": code, "id": ctx.asset_id},
+        )
+        if changed.first():
+            await publish(conn, "asset.changed", {"asset_ids": [ctx.asset_id], "aspects": ["playback"]})
+    return JobError(code, f"asset {ctx.asset_id}", retry=False)
+
+
+def _source_readable(ctx: JobContext, loc) -> bool:
+    try:
+        with open_original(
+            ctx.settings, loc.source_path, loc.output_dir, loc.root, loc.relative_path
+        ) as f:
+            f.read(1)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _first_readable(ctx: JobContext, paths) -> tuple[object, Path] | JobError:
+    """The first present copy that can be opened, with its path; or the error to raise."""
+    failure = JobError("file_missing", f"asset {ctx.asset_id}: no copy could be read", retry=False)
+    for loc in paths:
+        try:
+            return loc, original_path(
+                ctx.settings, loc.source_path, loc.output_dir, loc.root, loc.relative_path
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            failure = JobError("io_error", f"asset {ctx.asset_id}: read failed", retry=True)
+        except ValueError:  # the path left the library root
+            return JobError("path_rejected", f"asset {ctx.asset_id}", retry=False)
+    if failure.code == "file_missing" and not all(_roots_reachable(ctx.settings, loc) for loc in paths):
+        return JobError("library_unavailable", f"asset {ctx.asset_id}: library not reachable", retry=True)
+    return failure
+
+
+async def make_playback(ctx: JobContext) -> None:
+    async with ctx.engine.connect() as conn:
+        asset = (
+            await conn.execute(
+                text("SELECT content_hash, asset_type, duration_ms FROM assets WHERE id = :id"),
+                {"id": ctx.asset_id},
+            )
+        ).first()
+        paths = (
+            await conn.execute(
+                text(
+                    "SELECT f.relative_path, f.root, s.path AS source_path, s.output_dir"
+                    " FROM asset_files f JOIN sources s ON s.id = f.source_id"
+                    " WHERE f.asset_id = :id AND f.status = 'present' ORDER BY f.id"
+                ),
+                {"id": ctx.asset_id},
+            )
+        ).all()
+    if asset is None:
+        raise JobError("not_found", f"asset {ctx.asset_id} does not exist", retry=False)
+    if asset.asset_type != "video":
+        raise JobError("not_a_video", f"asset {ctx.asset_id} is not a video", retry=False)
+    if not paths:
+        raise JobError("file_missing", f"asset {ctx.asset_id} has no file", retry=False)
+    s = ctx.settings
+    if tool_path(s, "ffmpeg") is None or tool_path(s, "ffprobe") is None:
+        raise JobError("video_tools_missing", "ffmpeg or ffprobe is not available", retry=False)
+
+    found = await asyncio.to_thread(_first_readable, ctx, paths)
+    if isinstance(found, JobError):
+        raise found
+    loc, src = found
+    try:
+        field_order, probed = await asyncio.to_thread(playback.probe, s, src)
+    except VideoToolMissing:
+        raise JobError("video_tools_missing", "ffmpeg or ffprobe is not available", retry=False) from None
+    except VideoTimeout:
+        raise JobError("io_error", f"asset {ctx.asset_id}: probe timed out", retry=True) from None
+    except playback.NoVideoStream:
+        if not await asyncio.to_thread(_source_readable, ctx, loc):
+            raise JobError("io_error", f"asset {ctx.asset_id}: read failed", retry=True) from None
+        raise await _playback_failed(ctx, "cannot_convert") from None
+    duration = asset.duration_ms / 1000 if asset.duration_ms else probed
+    limit = playback.time_limit(duration)
+
+    dest = playback.playback_path(s.data_dir, bytes(asset.content_hash))
+    tmp = playback.temp_path(dest, ctx.job_id)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(dest.parent).free < playback.MIN_FREE_BYTES:
+            raise OSError("the data disk is full")
+    except OSError:
+        raise JobError("io_error", "the data folder is full or cannot be written", retry=True) from None
+
+    verdict = "ok"
+    async with _playback_slot:
+        conv = None
+        try:
+            conv = playback.Conversion(s, src, tmp, field_order)
+            last_beat = time.monotonic()
+            while conv.running():
+                await asyncio.sleep(PLAYBACK_POLL_SECONDS)
+                if conv.elapsed > limit:
+                    verdict = "timed_out"
+                    break
+                if time.monotonic() - last_beat >= PLAYBACK_BEAT_SECONDS:
+                    last_beat = time.monotonic()
+                    await ctx.heartbeat({"done": round(conv.seconds, 1), "total": round(duration or 0, 1)})
+            if conv is not None:
+                await asyncio.to_thread(conv.kill)  # also joins an ended process
+                if verdict == "ok" and (conv.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0):
+                    verdict = "failed"
+            if verdict == "ok":
+                await asyncio.to_thread(playback.flush_file, tmp)
+                os.replace(tmp, dest)
+        except VideoToolMissing:
+            raise JobError("video_tools_missing", "ffmpeg is not available", retry=False) from None
+        except OSError:
+            raise JobError("io_error", f"asset {ctx.asset_id}: write failed", retry=True) from None
+        finally:  # a lost lease, a shutdown or a failure: ffmpeg stops and no half copy stays
+            if conv is not None:
+                conv.kill()
+            tmp.unlink(missing_ok=True)
+
+    if verdict == "timed_out":
+        raise await _playback_failed(ctx, "timed_out")
+    if verdict == "failed":
+        if not await asyncio.to_thread(_source_readable, ctx, loc):  # the share dropped meanwhile
+            raise JobError("io_error", f"asset {ctx.asset_id}: read failed", retry=True)
+        raise await _playback_failed(ctx, "cannot_convert")
+    async with ctx.finish() as conn:
+        await conn.execute(
+            text(
+                "UPDATE assets SET playback_at = now(), playback_error = NULL"
+                " WHERE id = :id AND asset_type = 'video'"
+            ),
+            {"id": ctx.asset_id},
+        )
+        await publish(conn, "asset.changed", {"asset_ids": [ctx.asset_id], "aspects": ["playback"]})
+
+
+HANDLERS: dict[str, Handler] = {"make_previews": make_previews, "make_playback": make_playback}

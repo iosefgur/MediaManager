@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Search review</title>
+<style>
+ body{margin:0;font:14px system-ui,sans-serif;background:#1c1c1e;color:#eee;display:flex;height:100vh}
+ nav{width:250px;overflow:auto;border-right:1px solid #333;padding:8px;flex:none}
+ nav button{display:block;width:100%;text-align:left;background:none;border:0;color:#ccc;padding:6px;border-radius:6px;cursor:pointer}
+ nav button.on{background:#0a84ff;color:#fff} nav small{color:#999} nav button.done::after{content:" ✓";color:#30d158}
+ main{flex:1;overflow:auto;padding:12px}
+ header{position:sticky;top:0;background:#1c1c1e;padding-bottom:8px;z-index:2}
+ h2{margin:0 0 4px} .help{color:#aaa;font-size:13px;margin:4px 0}
+ textarea{width:100%;height:40px;background:#2c2c2e;color:#eee;border:1px solid #444;border-radius:6px}
+ .grid{display:flex;flex-wrap:wrap;gap:6px}
+ .t{position:relative;width:150px;height:150px;background:#2c2c2e;border-radius:6px;overflow:hidden;cursor:pointer}
+ .t img{width:100%;height:100%;object-fit:cover}
+ .t .s{position:absolute;left:0;right:0;bottom:0;background:#000b;font-size:12px;padding:2px 4px}
+ .t.bad{outline:4px solid #ff453a}.t.bad::after{content:"✗";position:absolute;top:2px;right:6px;font-size:28px;color:#ff453a;text-shadow:0 0 4px #000}
+ .t.cut{outline:4px solid #30d158}
+ .t.below{opacity:.35}
+ .line{width:100%;border-top:2px dashed #ffd60a;color:#ffd60a;font-size:12px;padding:2px 0;margin:4px 0}
+ .gap{width:100%;color:#888;font-size:12px;margin:2px 0}
+ label{margin-right:12px}
+</style></head><body>
+<nav id="nav"></nav><main><header id="head"></header><div class="grid" id="grid"></div></main>
+<script>
+let data, marks = {}, cur = 0, timer;
+const $ = (id) => document.getElementById(id);
+const m = (q) => (marks[q] ??= { wrong: [], cut: null, note: '', done: false });
+function save(){ clearTimeout(timer); timer = setTimeout(() => fetch('/marks.json',{method:'POST',body:JSON.stringify(marks)}), 400); }
+function nav(){
+  $('nav').innerHTML = '';
+  data.searches.forEach((s,i) => { const b = document.createElement('button');
+    b.className = (i===cur?'on ':'') + (m(s.query).done?'done':'');
+    b.innerHTML = s.query + '<br><small>strong ' + s.strong + ' · weak ' + s.weak + '</small>';
+    b.onclick = () => { cur = i; show(); }; $('nav').append(b); });
+}
+const io = new IntersectionObserver((es) => es.forEach(e => { if (e.isIntersecting){ const i = e.target; i.src = i.dataset.src; io.unobserve(i);} }), {rootMargin:'600px'});
+function show(){
+  nav(); const s = data.searches[cur], k = m(s.query);
+  $('head').innerHTML = '<h2>“' + s.query + '”</h2>'
+   + '<div class="help">Today: <b>' + s.strong + '</b> strong (score 0.10 or more) and ' + s.weak + ' weak (0.08–0.10). Photos in score order; the first 150 all, then a sample (rank shown).<br>'
+   + '<b>Click</b> a photo that does not fit the search (red ✗). <b>Shift+click</b> the last photo that is still right: everything after it counts as wrong (green frame). Click again to undo.</div>'
+   + '<textarea id="note" placeholder="Notes for this search (optional)"></textarea>'
+   + '<label><input type="checkbox" id="done"> Done with this search</label> <span id="sum"></span>';
+  $('note').value = k.note; $('note').oninput = (e) => { k.note = e.target.value; save(); };
+  $('done').checked = k.done; $('done').onchange = (e) => { k.done = e.target.checked; save(); nav(); };
+  const g = $('grid'); g.innerHTML = ''; let prevRank = 0, lines = {0.10:false, 0.08:false};
+  for (const [id, sim, taken, rank] of s.items){
+    for (const c of [0.10, 0.08]) if (!lines[c] && sim < c){ lines[c] = true; const d = document.createElement('div'); d.className='line'; d.textContent = (c===0.10?'strong cut-off today (0.10)':'weak cut-off today (0.08): below this nothing is found'); g.append(d); }
+    if (rank > prevRank + 1){ const d = document.createElement('div'); d.className='gap'; d.textContent = '… ' + (rank-prevRank-1) + ' photos skipped …'; g.append(d); }
+    prevRank = rank;
+    const t = document.createElement('div'); t.className = 't'; t.dataset.id = id; t.dataset.rank = rank;
+    const img = document.createElement('img'); img.dataset.src = '/thumb/' + id; img.alt = ''; io.observe(img);
+    const lab = document.createElement('div'); lab.className = 's'; lab.textContent = '#' + rank + '  ' + sim.toFixed(3) + (taken ? '  ' + taken : '');
+    t.append(img, lab); t.onclick = (e) => { if (e.shiftKey){ k.cut = k.cut === rank ? null : rank; } else { const w = new Set(k.wrong); w.has(id) ? w.delete(id) : w.add(id); k.wrong = [...w]; } save(); paint(); };
+    g.append(t);
+  }
+  paint(); $('grid').parentElement.scrollTop = 0;
+}
+function paint(){
+  const s = data.searches[cur], k = m(s.query), w = new Set(k.wrong);
+  for (const t of document.querySelectorAll('.t')){ const r = +t.dataset.rank;
+    t.classList.toggle('bad', w.has(+t.dataset.id)); t.classList.toggle('cut', k.cut === r); t.classList.toggle('below', k.cut !== null && r > k.cut); }
+  const cutSim = k.cut ? (s.items.find(i => i[3] === k.cut) || [])[1] : null;
+  $('sum').textContent = k.wrong.length + ' marked wrong' + (k.cut ? ' · last right photo #' + k.cut + ' (score ' + cutSim.toFixed(3) + ')' : '');
+}
+Promise.all([fetch('/data.json').then(r=>r.json()), fetch('/marks.json').then(r=>r.json())]).then(([d, mk]) => { data = d; marks = mk; show(); });
+</script></body></html>

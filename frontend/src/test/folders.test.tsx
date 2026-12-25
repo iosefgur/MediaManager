@@ -54,7 +54,7 @@ describe('choosing a folder', () => {
     useBrowse.setState({ filter: { ...DEFAULT_FILTER, favourite: true, tag_ids: [3], set_id: 9, person_ids: [1] }, sort: 'name_asc', search: 'beach', mode: 'duplicates' });
     useBrowse.getState().chooseFolder(4);
     const s = useBrowse.getState();
-    expect(s.filter).toEqual({ versions: 'latest', folder_id: 4, include_subfolders: true });
+    expect(s.filter).toEqual({ versions: 'latest', media_kind: 'image', folder_id: 4, include_subfolders: true });
     expect(s.sort).toBe('name_asc');
     expect(s.search).toBe('');
     expect(s.mode).toBe('browse');
@@ -157,7 +157,7 @@ describe('folder tree', () => {
     useBrowse.setState({ filter: { ...DEFAULT_FILTER, favourite: true } });
     render(<FolderTree />);
     await userEvent.click((await screen.findAllByTestId('folder-name'))[1]!);
-    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', folder_id: 2, include_subfolders: true });
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', media_kind: 'image', folder_id: 2, include_subfolders: true });
   });
 
   it('highlights the row of the day the grid shows, more lightly', async () => {

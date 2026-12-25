@@ -66,9 +66,19 @@ _VIDEO_HEAL = """
                       AND j.status IN ('queued', 'running'))
       AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND f.missing_since IS NULL)
       AND a.id > :after ORDER BY a.id LIMIT :n"""
+# Playback copies (0018): neither made nor failed, no live job, a file still there. This is also the
+# backfill of the videos imported before the copies existed.
+_PLAYBACK_HEAL = """
+    SELECT a.id FROM assets a
+    WHERE a.asset_type = 'video' AND a.playback_at IS NULL AND a.playback_error IS NULL
+      AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.job_type = 'make_playback'
+                      AND j.status IN ('queued', 'running'))
+      AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND f.missing_since IS NULL)
+      AND a.id > :after ORDER BY a.id LIMIT :n"""
 _VIDEO_PLANS = [
     ("extract_metadata", _VIDEO_HEAL.format(column="metadata_at", job="extract_metadata")),
     ("make_previews", _VIDEO_HEAL.format(column="previews_at", job="make_previews")),
+    ("make_playback", _PLAYBACK_HEAL),
 ]
 
 

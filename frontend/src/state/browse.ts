@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 import type { AssetFilter, AssetSort } from '../api/types';
 import { t } from '../i18n/strings';
-import { DEFAULT_FILTER, isNarrowed, normalizeFilter } from '../lib/filter';
+import { DEFAULT_FILTER, freshFilter, isNarrowed, normalizeFilter } from '../lib/filter';
 import { limitFilter } from '../lib/searchScope';
 import { rememberGroupCount } from './faceGroups';
 import { toast } from './toast';
@@ -98,7 +98,7 @@ export const useBrowse = create<BrowseState>((set) => ({
     set({ filter: normalizeWithDefault(filter), sort: sort === 'set_order' ? 'taken_desc' : sort, ...NO_SEARCH, mode: 'browse' }),
   chooseFolder: (id, includeSubfolders = true) =>
     set((s) => ({
-      filter: { ...DEFAULT_FILTER, folder_id: id, include_subfolders: includeSubfolders },
+      filter: freshFilter(s.filter, { folder_id: id, include_subfolders: includeSubfolders }),
       sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
       ...NO_SEARCH,
       mode: 'browse',
@@ -106,7 +106,7 @@ export const useBrowse = create<BrowseState>((set) => ({
     })),
   showPerson: (id) =>
     set((s) => ({
-      filter: { ...DEFAULT_FILTER, person_ids: [id] },
+      filter: freshFilter(s.filter, { person_ids: [id] }),
       sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
       ...NO_SEARCH,
       mode: 'browse',
@@ -114,7 +114,7 @@ export const useBrowse = create<BrowseState>((set) => ({
     })),
   showPeople: (ids) =>
     set((s) => ({
-      filter: { ...DEFAULT_FILTER, person_ids: [...new Set(ids)].slice(0, 20) },
+      filter: freshFilter(s.filter, { person_ids: [...new Set(ids)].slice(0, 20) }),
       sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
       ...NO_SEARCH,
       mode: 'browse',
@@ -123,7 +123,7 @@ export const useBrowse = create<BrowseState>((set) => ({
   showGroup: (id, count) => {
     if (count !== undefined) rememberGroupCount(id, count);
     set((s) => ({
-      filter: { ...DEFAULT_FILTER, face_cluster_id: id },
+      filter: freshFilter(s.filter, { face_cluster_id: id }),
       sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
       ...NO_SEARCH,
       mode: 'browse',
@@ -155,13 +155,13 @@ export const useBrowse = create<BrowseState>((set) => ({
   },
   showAll: () =>
     set((s) => ({
-      filter: { ...DEFAULT_FILTER },
+      filter: freshFilter(s.filter),
       sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
       ...NO_SEARCH,
       mode: 'browse',
       similarTo: null,
     })),
-  clearFilters: () => set((s) => ({ filter: { ...DEFAULT_FILTER, ...(s.filter.set_id ? { set_id: s.filter.set_id } : {}) }, picked: [], mode: 'browse' })),
+  clearFilters: () => set((s) => ({ filter: freshFilter(s.filter, s.filter.set_id ? { set_id: s.filter.set_id } : {}), picked: [], mode: 'browse' })),
   setSort: (sort) => set({ sort }),
   setSearch: (search) =>
     set((s) => {
@@ -180,7 +180,7 @@ export const useBrowse = create<BrowseState>((set) => ({
       if (s.mode === 'browse' && isNarrowed(limit)) before = { filter: normalizeWithDefault(limit), sort: before?.sort ?? s.sort };
       return {
         search,
-        filter: { ...DEFAULT_FILTER },
+        filter: freshFilter(s.filter),
         sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
         before,
         picked: [],
@@ -210,10 +210,10 @@ export const useBrowse = create<BrowseState>((set) => ({
       if (!s.search) return {};
       const lim = limitFilter(s.filter, s.picked);
       const before = s.before ?? (isNarrowed(lim) ? { filter: lim, sort: s.sort } : null);
-      return { filter: normalizeWithDefault({ ...DEFAULT_FILTER, ...(s.picked.length > 0 ? { person_ids: s.picked } : {}) }), before, mode: 'browse' };
+      return { filter: normalizeWithDefault(freshFilter(s.filter, s.picked.length > 0 ? { person_ids: s.picked } : {})), before, mode: 'browse' };
     }),
   setMode: (mode) => set({ mode, ...NO_SEARCH }),
-  openSet: (id) => set({ filter: { ...DEFAULT_FILTER, set_id: id }, sort: 'set_order', ...NO_SEARCH, mode: 'browse' }),
+  openSet: (id) => set((s) => ({ filter: freshFilter(s.filter, { set_id: id }), sort: 'set_order', ...NO_SEARCH, mode: 'browse' })),
   closeSet: () =>
     set((s) => {
       const next = { ...s.filter };

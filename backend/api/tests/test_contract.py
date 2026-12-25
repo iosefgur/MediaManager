@@ -42,7 +42,7 @@ PHASE_3_UNDO = {
     "createFolder", "listFileOperations", "listFileBatches", "undoFileBatch", "undoChange",
     "bulkSetLocation",
 }
-VIDEOS = {"createStreamLink", "streamVideo"}
+VIDEOS = {"createStreamLink", "streamVideo", "reprocessAssets"}
 SOURCES = {"listSources", "createSource", "updateSource", "deleteSource", "browseServerFolders"}
 PHASE_4 = {
     "searchAssets", "listSimilarAssets", "listWorkers", "createWorker", "revokeWorker",

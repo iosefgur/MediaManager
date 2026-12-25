@@ -6,6 +6,7 @@ import type { Person } from '../api/types';
 import { useRemote } from '../data/useRemote';
 import { useFaceImage } from '../data/people';
 import { t } from '../i18n/strings';
+import { nameKey } from '../lib/peopleText';
 import { useLive } from '../state/events';
 import { Dialog } from './Dialog';
 
@@ -88,9 +89,12 @@ export function PersonPicker({ title, exclude, allowCreate = true, onPick, onClo
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const q = text.trim().toLowerCase();
-  const shown = useMemo(() => (people.data ?? []).filter((p) => p.id !== exclude && (q === '' || p.name.toLowerCase().includes(q))), [people.data, exclude, q]);
-  const exact = shown.some((p) => p.name.toLowerCase() === q);
+  const q = nameKey(text);
+  const shown = useMemo(() => (people.data ?? []).filter((p) => p.id !== exclude && (q === '' || nameKey(p.name).includes(q))), [people.data, exclude, q]);
+  // Nobody is added before the whole list is known: a person that exists must never be added twice.
+  const ready = people.data !== null && !people.loading && !people.error;
+  const same = ready ? (people.data ?? []).find((p) => nameKey(p.name) === q) : undefined;
+  const exact = same !== undefined;
 
   async function pick(p: Person) {
     setBusy(true);
@@ -103,6 +107,11 @@ export function PersonPicker({ title, exclude, allowCreate = true, onPick, onClo
     }
   }
   async function create() {
+    if (!ready || q === '') return;
+    if (same) {
+      await pick(same);
+      return;
+    }
     setBusy(true);
     try {
       const p = await call(api.POST('/people', { body: { name: text.trim() } }));
@@ -135,8 +144,23 @@ export function PersonPicker({ title, exclude, allowCreate = true, onPick, onClo
             </li>
           ))}
         </ul>
-        {shown.length === 0 && !people.loading && (!allowCreate || q === '') && <p className="hint">{t('pickPersonNone')}</p>}
-        {allowCreate && q !== '' && !exact && (
+        {!ready && !people.error && (
+          <p className="hint" role="status" data-testid="picker-loading">
+            {t('pickPersonLoading')}
+          </p>
+        )}
+        {people.error !== null && (
+          <div className="row wrap" data-testid="picker-load-error">
+            <p className="error" role="alert">
+              {allowCreate ? t('pickPersonLoadFailed') : errorMessage(people.error)}
+            </p>
+            <button type="button" data-testid="picker-retry" onClick={people.reload}>
+              {t('retry')}
+            </button>
+          </div>
+        )}
+        {shown.length === 0 && ready && (!allowCreate || q === '') && <p className="hint">{t('pickPersonNone')}</p>}
+        {allowCreate && ready && q !== '' && !exact && (
           <button type="button" data-testid="picker-create" disabled={busy} onClick={() => void create()}>
             <span dir="auto">{t('pickPersonCreate', { name: text.trim() })}</span>
           </button>

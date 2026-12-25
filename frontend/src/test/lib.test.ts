@@ -10,6 +10,7 @@ import { t } from '../i18n/strings';
 const asset = (id: number, taken_at: string | null): AssetSummary => ({
   id,
   asset_type: 'image', duration_ms: null,
+  playback: null,
   width: 1,
   height: 1,
   taken_at,

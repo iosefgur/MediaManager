@@ -61,6 +61,9 @@ async def migrate(database_url: str, migrations_dir: Path | None = None) -> list
                     version,
                     _checksum(files[version]),
                 )
+        if new:
+            # New tables and columns have no planner statistics until something analyzes them.
+            await conn.execute("ANALYZE")
         return new
     finally:
         try:

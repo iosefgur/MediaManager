@@ -94,7 +94,7 @@ describe('navigation history in the app', () => {
 
   it('keys ignore thumbnail size and zoom because they are not in the snapshot', () => {
     const base = { filter: DEFAULT_FILTER, sort: 'taken_desc' as const, search: '', mode: 'browse' as const, viewerId: null };
-    expect(snapshotKey(base)).toBe(snapshotKey({ ...base, filter: { versions: 'latest' } }));
+    expect(snapshotKey(base)).toBe(snapshotKey({ ...base, filter: { versions: 'latest', media_kind: 'image' } }));
     expect(snapshotKey(base)).not.toBe(snapshotKey({ ...base, viewerId: 3 }));
   });
 });

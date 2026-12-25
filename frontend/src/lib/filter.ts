@@ -22,13 +22,30 @@ export function filterKey(filter: AssetFilter): string {
   return JSON.stringify(Object.keys(clean).sort().map((k) => [k, clean[k]]));
 }
 
-export const DEFAULT_FILTER: AssetFilter = { versions: 'latest' };
+/** Photos only is where every app start begins; `all` is no `media_kind` at all (the server's default). */
+export const DEFAULT_FILTER: AssetFilter = { versions: 'latest', media_kind: 'image' };
+
+/** A fresh filter (the defaults plus `extra`) that keeps the kind of media the user has chosen. */
+export function freshFilter(current: AssetFilter, extra: Partial<AssetFilter> = {}): AssetFilter {
+  const out: AssetFilter = { ...DEFAULT_FILTER, ...extra };
+  if (current.media_kind === undefined || current.media_kind === 'all') delete out.media_kind;
+  else out.media_kind = current.media_kind;
+  return out;
+}
+
+/** The filter without photos-only or all-media, which both show every photo: for comparing what else is set. */
+export function withoutPhotoKind(filter: AssetFilter): AssetFilter {
+  const { media_kind: kind, ...rest } = filter;
+  return kind === 'video' ? filter : rest;
+}
 
 /** True when the filter narrows the library beyond the defaults. */
 export function isNarrowed(filter: AssetFilter): boolean {
   const clean = normalizeFilter(filter) as Record<string, unknown>;
   delete clean['include_subfolders'];
   if (clean['versions'] === 'latest') delete clean['versions'];
+  // Photos only is the default, all media is no condition: only videos only narrows.
+  if (clean['media_kind'] === 'image') delete clean['media_kind'];
   return Object.keys(clean).length > 0;
 }
 
