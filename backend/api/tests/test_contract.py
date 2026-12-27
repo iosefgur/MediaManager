@@ -43,12 +43,14 @@ PHASE_3_UNDO = {
     "bulkSetLocation",
 }
 VIDEOS = {"createStreamLink", "streamVideo", "reprocessAssets"}
-SOURCES = {"listSources", "createSource", "updateSource", "deleteSource", "browseServerFolders"}
+SOURCES = {"listSources", "createSource", "updateSource", "deleteSource", "browseServerFolders",
+           "previewSourceScope"}
 PHASE_4 = {
     "searchAssets", "listSimilarAssets", "listWorkers", "createWorker", "revokeWorker",
     "claimJobs", "heartbeatJob", "completeJob", "failJob", "getWorkerImage", "getFaceEmbeddings",
     "listPeople", "createPerson", "getPerson", "updatePerson", "deletePerson", "mergePerson",
     "listFaces", "getFaceImage", "decideFaces", "listFaceClusters", "decideFaceCluster",
+    "bulkSetVideoPeople",
 }
 
 

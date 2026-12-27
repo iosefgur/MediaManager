@@ -1,1 +1,1 @@
-from backend.core.testing import database_url, engine, settings  # noqa: F401
+from backend.core.testing import database_url, engine, everything_scope, settings  # noqa: F401

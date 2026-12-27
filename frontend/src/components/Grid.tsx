@@ -10,7 +10,8 @@ import { buildRows, columnsFor, dayOf, moveVertical, rowIndexOf, type Row } from
 import { anchoredTop, buildJustifiedRows } from '../lib/justified';
 import { captureAnchor, restoreAnchor, type Anchor } from '../lib/keepPosition';
 import { wheelThumb } from '../lib/thumbSize';
-import { isVideo, videoWord } from '../lib/video';
+import { isGuess, isVideo, videoWord } from '../lib/video';
+import { useGuessPeople } from '../state/guess';
 import { setEdges } from '../state/listNav';
 import { useSelection } from '../state/selection';
 import { setTopDay } from '../state/topDay';
@@ -87,6 +88,7 @@ const Cell = memo(function Cell(props: {
 }) {
   const { asset, width, height, selected, active, copies } = props;
   const label = asset.taken_at ? asset.taken_at.slice(0, 10) : t('undatedGroup');
+  const guess = useGuessPeople((s) => isGuess(asset, s.ids));
   return (
     <div
       id={`cell-${asset.id}`}
@@ -94,13 +96,13 @@ const Cell = memo(function Cell(props: {
       data-asset-id={asset.id}
       role="option"
       aria-selected={selected}
-      aria-label={`${t('gridLabel')} ${label}${isVideo(asset) ? `, ${videoWord(asset)}` : ''}${asset.is_favourite ? `, ${t('favourite')}` : ''}${asset.rating ? `, ${t('rateStars', { count: asset.rating })}` : ''}`}
+      aria-label={`${t('gridLabel')} ${label}${isVideo(asset) ? `, ${videoWord(asset)}` : ''}${guess ? `, ${t('guessTile')}` : ''}${asset.is_favourite ? `, ${t('favourite')}` : ''}${asset.rating ? `, ${t('rateStars', { count: asset.rating })}` : ''}`}
       className={`cell${isVideo(asset) ? ' video' : ''}${props.square ? ' square' : ''}${width < 80 ? ' narrow' : ''}${width < 110 && height < 60 ? ' crowded' : ''}${copies ? ' has-copies' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
       style={{ width, height }}
       data-index={props.index}
       draggable={props.draggable}
     >
-      <Thumb asset={asset} />
+      <Thumb asset={asset} guess={guess} />
       {/* Shown on hover and when selected, and for the keyboard cursor; see the style sheet. */}
       <div className="cell-over" aria-hidden="true">
         <span className="cell-check" data-select="1">{selected ? '✓' : ''}</span>

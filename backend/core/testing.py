@@ -65,6 +65,16 @@ async def engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
     await eng.dispose()
 
 
+@pytest_asyncio.fixture(scope="session", autouse=True)
+async def everything_scope(engine: AsyncEngine) -> None:
+    """The test worlds put photos in folders that are not years ("Harbour Days", "Misc"), so the
+    first source takes everything here (0021); its scope tests set and restore their own."""
+    from sqlalchemy import text
+
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE sources SET scope = 'everything', first_year = NULL WHERE id = 1"))
+
+
 def library_dir(settings: Settings) -> Path:
     settings.library_root.mkdir(parents=True, exist_ok=True)
     return settings.library_root

@@ -92,6 +92,7 @@ const asset = (id: number, over: Partial<AssetSummary> = {}): AssetSummary => ({
   read_error: null,
   is_favourite: false,
   rating: null,
+  probable_person_ids: [],
   ...over,
 });
 const video = (id: number, ms: number | null = 42_000, over: Partial<AssetSummary> = {}) => asset(id, { asset_type: 'video', duration_ms: ms, ...over });

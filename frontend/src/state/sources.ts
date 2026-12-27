@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 
 import { api, call } from '../api/client';
+import { ApiError } from '../api/errors';
 import type { Source } from '../api/types';
 import { useBrowse } from './browse';
 import { folderSource, useNames } from './names';
@@ -37,7 +38,25 @@ export function inUse(items: Source[] | null): Source[] {
  * folder now answers 404 and would show nothing.
  */
 export function onSourceChanged(sourceId: number, change: string): void {
-  if (change !== 'removed') return;
   const chosen = useBrowse.getState().filter.folder_id;
-  if (chosen !== undefined && folderSource(useNames.getState().folders, chosen) === sourceId) useBrowse.getState().showAll();
+  if (chosen === undefined || folderSource(useNames.getState().folders, chosen) !== sourceId) return;
+  if (change === 'removed') {
+    useBrowse.getState().showAll();
+    return;
+  }
+  if (change === 'updated') void leaveHiddenFolder(sourceId, chosen);
+}
+
+/** A new scope can put the chosen folder out of scope: it then answers 404, so go to the source's top folder. */
+async function leaveHiddenFolder(sourceId: number, folderId: number): Promise<void> {
+  try {
+    await call(api.GET('/folders', { params: { query: { parent_id: folderId } } }));
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status !== 404) return;
+    if (useBrowse.getState().filter.folder_id !== folderId) return;
+    const folders = useNames.getState().folders;
+    const root = Object.entries(folders).find(([, f]) => f.root === true && f.sourceId === sourceId);
+    if (root) useBrowse.getState().chooseFolder(Number(root[0]));
+    else useBrowse.getState().showAll();
+  }
 }

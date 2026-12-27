@@ -266,3 +266,39 @@ async def test_videos_get_no_ai_results(engine):
         with pytest.raises(DBAPIError):
             await enqueue(conn, "detect_faces", f"asset:{video}", video)
         await trans.rollback()
+
+
+async def test_photos_outside_the_source_scope_are_hidden_for_ai(engine):
+    """0021: a photo whose files are all in out-of-scope folders is hidden; widening shows it again."""
+    from backend.ai.store import hidden_sql
+
+    async with engine.begin() as conn:
+        model = await face_model(conn)
+        user = await make_user(conn)
+        person = await make_person(conn, user)
+        await sample_faces(conn, user, person, rand_vec(new_seed()), model)
+        shown = await make_asset(conn)  # file in the source root
+        gone = await make_asset(conn)
+        # a second file of `shown` in an in-scope year folder keeps it visible
+        root = (await conn.execute(text("SELECT id, relative_path FROM folders WHERE parent_id IS NULL"))).one()
+        year = (await conn.execute(
+            text("INSERT INTO folders (parent_id, parent_path, name) VALUES (:p, :pp, '2015') RETURNING id"),
+            {"p": root.id, "pp": root.relative_path})).scalar_one()
+        await conn.execute(
+            text("INSERT INTO asset_files (asset_id, folder_id, folder_path, file_name, byte_size, mtime_ns)"
+                 " SELECT :a, f.id, f.relative_path, 'copy.jpg', 5, 1 FROM folders f WHERE f.id = :f"),
+            {"a": shown, "f": year})
+
+        async def hidden(a):
+            return (await conn.execute(text(f"SELECT {hidden_sql(':a')}"), {"a": a})).scalar_one()
+
+        assert not await hidden(shown) and not await hidden(gone)
+        await conn.execute(text("UPDATE sources SET scope = 'year_folders', first_year = 2000 WHERE id = 1"))
+        assert not await hidden(shown)  # the copy in 2015 is in scope
+        assert await hidden(gone)       # only a root file: out of scope
+        res = await store_detect_faces(conn, gone, model, [face((0.1, 0.1, 0.2, 0.2), rand_vec(new_seed()))])
+        assert not res.suggest_queued
+        await conn.execute(text("UPDATE sources SET scope = 'year_folders', first_year = 2020 WHERE id = 1"))
+        assert await hidden(shown)      # 2015 is now before the first year
+        await conn.execute(text("UPDATE sources SET scope = 'everything', first_year = NULL WHERE id = 1"))
+        assert not await hidden(shown) and not await hidden(gone)

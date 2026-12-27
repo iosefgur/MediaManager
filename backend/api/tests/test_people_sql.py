@@ -1,4 +1,5 @@
-"""The People query (`_PERSON_SQL`) gives exactly the rows of the earlier correlated-subquery form."""
+"""The People query (`_PERSON_SQL`) gives exactly the rows of the earlier correlated-subquery form
+(without its video columns, which the earlier form does not have; test_video_people*.py checks those)."""
 
 import pytest
 from sqlalchemy import text
@@ -48,7 +49,10 @@ async def clean(engine):
 async def rows(conn, sql, pid):
     where = " WHERE p.merged_into_id IS NULL" if pid is None else " WHERE p.id = :id"
     got = await conn.execute(text(sql + where + " ORDER BY p.id"), {"pid": pid, "id": pid})
-    return [dict(r) for r in got.mappings()]
+    out = [dict(r) for r in got.mappings()]
+    if sql is _PERSON_SQL:  # the video columns are new (0020); here there are no videos
+        assert all(r.pop("video_count") == 0 and r.pop("probable_video_count") == 0 for r in out)
+    return out
 
 
 async def test_new_query_equals_old(engine, users):

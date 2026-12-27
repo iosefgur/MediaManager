@@ -4,7 +4,7 @@ from sqlalchemy import text
 
 from backend.api.app import create_app
 from backend.core.security import hash_password_sync
-from backend.core.testing import database_url, engine, settings  # noqa: F401
+from backend.core.testing import database_url, engine, everything_scope, settings  # noqa: F401
 
 PASSWORD = "correct horse battery"
 

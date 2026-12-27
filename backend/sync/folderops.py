@@ -170,13 +170,18 @@ async def create_folder(
         parent = (
             (
                 await conn.execute(
-                    text("SELECT relative_path, in_originals, source_id FROM folders WHERE id = :i"), {"i": parent_id}
+                    text("SELECT relative_path, in_originals, in_scope, parent_id, source_id FROM folders WHERE id = :i"),
+                    {"i": parent_id},
                 )
             )
             .mappings()
             .first()
         )
-    if parent is None or parent["in_originals"]:
+    if (
+        parent is None
+        or parent["in_originals"]
+        or (not parent["in_scope"] and parent["parent_id"] is not None)  # hidden by the source's scope
+    ):
         raise FolderRefused("parent_not_found")
     return await create_folder_at(
         engine,

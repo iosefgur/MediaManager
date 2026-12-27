@@ -218,7 +218,9 @@ async def create_source(
                 else:
                     await _check_name(conn, (await _load(conn, sid))["name"], exclude=sid)
                 if body.scope is not None:
-                    sets += ["scope = :scope", "first_year = :fy"]
+                    if await scan_pending(conn, sid):  # as updateSource: the scope does not change under a scan
+                        raise ApiError(409, "already_running", "a scan of this source runs or is queued")
+                    sets +=["scope = :scope", "first_year = :fy"]
                     p["scope"] = body.scope
                     year_folders = body.scope == "year_folders"
                     p["fy"] = (body.first_year or DEFAULT_FIRST_YEAR) if year_folders else None
@@ -286,6 +288,47 @@ def _requeue_in_background(app, engine) -> None:
     task.add_done_callback(tasks.discard)
 
 
+def _bad_year(problem: str) -> ApiError:
+    return ApiError(422, "validation_failed", "first_year goes with scope year_folders",
+                    {"fields": [{"field": "first_year", "problem": problem}]})
+
+
+async def _scope_counts(conn, source_id: int, scope: str, first_year: int | None) -> dict[str, int]:
+    """`source_scope_preview` (0021): what the new scope would hide and show again."""
+    row = (
+        await conn.execute(
+            text("SELECT * FROM source_scope_preview(:s, :sc, :fy)"),
+            {"s": source_id, "sc": scope, "fy": first_year},
+        )
+    ).mappings().one()
+    return {k: int(row[k]) for k in ("hide_images", "hide_videos", "show_images", "show_videos")}
+
+
+def _widens(old_scope: str, old_year: int | None, scope: str, year: int | None) -> bool:
+    """A wider scope reads folders not read before: everything from year_folders, or an earlier year."""
+    if old_scope == "year_folders" and scope == "everything":
+        return True
+    return old_scope == "year_folders" and scope == "year_folders" and (year or 0) < (old_year or 0)
+
+
+@router.get("/sources/{id}/scope-preview", operation_id="previewSourceScope", **role("admin"))
+async def preview_source_scope(
+    id: PathId, user: User, engine: Engine,
+    scope: Scope, first_year: Annotated[int | None, Query(ge=1800, le=2999)] = None,
+) -> dict:
+    if scope == "year_folders" and first_year is None:
+        raise _bad_year("required")
+    if scope == "everything" and first_year is not None:
+        raise _bad_year("not_allowed")
+    async with engine.connect() as conn:
+        cur = await _load(conn, id)
+        if cur is None or cur["removed_at"] is not None:
+            raise ApiError(404, "not_found", "no such source")
+        counts = await _scope_counts(conn, id, scope, first_year)
+    return {"source_id": id, "scope": scope, "first_year": first_year, "revision": cur["revision"],
+            **counts}
+
+
 class UpdateSourceBody(Body):
     revision: Revision
     name: Name | None = None
@@ -339,13 +382,18 @@ async def update_source(
         scope_changed = scope != cur["scope"] or first_year != cur["first_year"]
         if scope_changed:
             sets.update(scope=scope, first_year=first_year)
-        rescan = path_changed or scope_changed
-        if rescan and await scan_pending(conn, id):
+        rescan = path_changed or (
+            scope_changed and _widens(cur["scope"], cur["first_year"], scope, first_year)
+        )
+        if (path_changed or scope_changed) and await scan_pending(conn, id):
             raise ApiError(409, "already_running", "a scan of this source runs or is queued")
-        if path_changed:
+        if path_changed or scope_changed:
             await _pending_operation(conn, id)
         job_id = None
+        counts: dict[str, int] | None = None
         if sets:
+            if scope_changed:  # before the UPDATE, in this transaction: exactly what it will do
+                counts = await _scope_counts(conn, id, scope, first_year)
             try:
                 assigns = ", ".join(f"{k} = :{k}" for k in sets)  # keys are constants above
                 await conn.execute(text(f"UPDATE sources SET {assigns}, updated_at = now() WHERE id = :i"),
@@ -354,14 +402,21 @@ async def update_source(
                 mapped = _db_error(exc)
                 if mapped is None:
                     raise
-                raise mapped from None
+                raise mapped from None  # a scan running now was refused above (already_running)
             if rescan:
                 job_id = await queue_source_scan(conn, id, user.id)
-            await audit(conn, user.id, "source.update", "source", id, {"fields": sorted(sets)})
+            detail: dict = {"fields": sorted(sets)}
+            if counts is not None:
+                detail.update(counts)
+            await audit(conn, user.id, "source.update", "source", id, detail)
             await publish(conn, "source.changed", {"source_id": id, "change": "updated"})
+            if counts is not None and any(counts.values()):
+                await publish(conn, "resync", {"reason": "source"})
         row = await _load(conn, id)
     if sets:
         _refresh_watcher(request)
+    if counts is not None and (counts["show_images"] or counts["show_videos"]):
+        _requeue_in_background(request.app, engine)  # only what the returning photos miss
     if "path" in sets:
         request.app.state.status.invalidate(id)
         await request.app.state.status.refresh(only_new=True)

@@ -39,7 +39,8 @@ _CHUNK = 20_000
 HIDDEN_SQL = (
     "(EXISTS (SELECT 1 FROM asset_files x WHERE x.asset_id = {a})"
     " AND NOT EXISTS (SELECT 1 FROM asset_files x WHERE x.asset_id = {a} AND NOT x.in_originals"
-    " AND x.source_id IN (SELECT id FROM sources WHERE removed_at IS NULL)))"
+    " AND x.source_id IN (SELECT id FROM sources WHERE removed_at IS NULL)"
+    " AND x.folder_id NOT IN (SELECT id FROM folders WHERE NOT in_scope)))"
 )
 
 

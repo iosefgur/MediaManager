@@ -24,7 +24,7 @@ from backend.api.errors import ApiError
 from backend.api.guard import Engine, User, new_router, role
 from backend.api.selection import Selection, resolve_selection
 from backend.api.sets import _publish_set
-from backend.core.events import publish_asset_changes
+from backend.core.events import publish, publish_asset_changes
 
 router = new_router()
 
@@ -33,6 +33,7 @@ async def _journalled_assets(conn: AsyncConnection, change_id: int, kind: str) -
     queries = {
         "asset_tags": "SELECT DISTINCT asset_id FROM asset_tag_changes WHERE change_id = :c",
         "bulk_location": "SELECT DISTINCT asset_id FROM asset_locations WHERE batch_id = :c",
+        "video_people": "SELECT DISTINCT asset_id FROM video_person_changes WHERE change_id = :c",
     }
     sql = queries.get(kind)
     if sql is None:
@@ -79,6 +80,15 @@ async def undo_change(id: PathId, user: User, engine: Engine) -> dict:
             await enqueue_for_assets(conn, "write_xmp", ids, user.id)
             if kind == "bulk_location":
                 await enqueue_for_assets(conn, "derive_tags", ids, user.id)
+        elif kind == "video_people":
+            ids = await _journalled_assets(conn, id, kind)
+            await publish_asset_changes(conn, ids, ["people"])
+            people = await conn.execute(
+                text("SELECT DISTINCT person_id FROM video_person_changes WHERE change_id = :c ORDER BY 1"),
+                {"c": id},
+            )
+            for person_id in people.scalars():
+                await publish(conn, "person.changed", {"person_id": person_id, "merged_into_id": None})
         elif kind in ("set_items", "set_delete"):
             live = (
                 await conn.execute(
@@ -163,7 +173,9 @@ async def bulk_set_location(body: BulkLocationBody, user: User, engine: Engine) 
                     " EXISTS (SELECT 1 FROM asset_locations l WHERE l.asset_id = a"
                     "   AND l.status = 'confirmed') AS human,"
                     " EXISTS (SELECT 1 FROM asset_locations l WHERE l.asset_id = a"
-                    "   AND l.source IN ('exif_gps', 'video_gps', 'xmp') AND l.status = 'auto') AS gps"
+                    "   AND l.source IN ('exif_gps', 'video_gps', 'xmp') AND l.status = 'auto') AS gps,"
+                    " EXISTS (SELECT 1 FROM asset_locations l WHERE l.asset_id = a"
+                    "   AND l.source = 'same_folder_photos' AND l.status = 'auto') AS borrowed"
                     " FROM unnest(CAST(:ids AS bigint[])) AS a"
                 ),
                 {"ids": ids},
@@ -172,9 +184,9 @@ async def bulk_set_location(body: BulkLocationBody, user: User, engine: Engine) 
         unknown = isinstance(loc, UnknownInput)
         targets: list[int] = []
         for r in rows:
-            if unknown:  # only a GPS position can be wrong; a person's entry is changed by hand
-                ok = r["gps"] and not r["human"]
-            else:
+            if unknown:  # only a GPS position (or a place borrowed from nearby photos) can be wrong
+                ok = (r["gps"] or r["borrowed"]) and not r["human"]
+            else:  # a borrowed place is never skipped and never needs `replace_gps`: the new entry wins
                 ok = (not r["human"] or body.replace_confirmed) and (not r["gps"] or body.replace_gps)
             if ok:
                 targets.append(r["id"])
@@ -203,14 +215,18 @@ async def bulk_set_location(body: BulkLocationBody, user: User, engine: Engine) 
                 },
             )
         if unknown or body.replace_gps:
+            # `unknown` also rejects a place borrowed from nearby photos, so it is never borrowed
+            # again; the undo makes it automatic again (all with this batch_id).
             await conn.execute(
                 text(
                     "UPDATE asset_locations SET status = 'rejected', decided_by = :u,"
                     " decided_at = clock_timestamp(), batch_id = :c"
                     " WHERE asset_id = ANY(CAST(:ids AS bigint[]))"
-                    " AND source IN ('exif_gps', 'video_gps', 'xmp') AND status = 'auto'"
+                    " AND (source IN ('exif_gps', 'video_gps', 'xmp')"
+                    "      OR (source = 'same_folder_photos' AND CAST(:unknown AS boolean)))"
+                    " AND status = 'auto'"
                 ),
-                {"u": user.id, "c": change_id, "ids": targets},
+                {"u": user.id, "c": change_id, "ids": targets, "unknown": unknown},
             )
         await end_change(conn)
         await publish_asset_changes(conn, targets, ["location"])

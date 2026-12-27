@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { api, call } from '../api/client';
-import type { ServerFolder, ServerFolderList, Source, SourceScope } from '../api/types';
+import type { ServerFolder, ServerFolderList, Source, SourceScope, SourceScopePreview } from '../api/types';
 import { t } from '../i18n/strings';
 import { formatNumber } from '../lib/format';
+import { ApiError } from '../api/errors';
 import { reasonText, sourceErrorText } from '../lib/sourceErrors';
 import { useLive } from '../state/events';
 import { useFolders } from '../state/folders';
@@ -226,6 +227,20 @@ function AddSource({ onClose }: { onClose: () => void }) {
   );
 }
 
+function ScopeCounts({ p }: { p: SourceScopePreview }) {
+  const lines: string[] = [];
+  if (p.hide_images + p.hide_videos > 0) lines.push(t('scopeHides', { images: formatNumber(p.hide_images), videos: formatNumber(p.hide_videos) }));
+  if (p.show_images + p.show_videos > 0) lines.push(t('scopeShows', { images: formatNumber(p.show_images), videos: formatNumber(p.show_videos) }));
+  if (lines.length === 0) lines.push(t('scopeNoChange'));
+  return (
+    <>
+      {lines.map((l) => (
+        <p key={l} data-testid="scope-counts">{l}</p>
+      ))}
+    </>
+  );
+}
+
 function EditSource({ source, onClose }: { source: Source; onClose: () => void }) {
   const [name, setName] = useState(source.name);
   const [path, setPath] = useState(source.path ?? '');
@@ -234,18 +249,57 @@ function EditSource({ source, onClose }: { source: Source; onClose: () => void }
   const [browsing, setBrowsing] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<SourceScopePreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [bump, setBump] = useState(0);
+
+  const firstYear = parseYear(year);
+  const scopeChanged = scope !== source.scope || (scope === 'year_folders' && firstYear !== source.first_year);
+  const scopeValid = scope === 'everything' || firstYear !== null;
+
+  // Count what the new scope hides and shows again, a moment after the choice stops changing.
+  useEffect(() => {
+    setPreview(null);
+    setPreviewFailed(false);
+    if (!scopeChanged || !scopeValid) {
+      setPreviewing(false);
+      return;
+    }
+    setPreviewing(true);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => {
+      const query = scope === 'year_folders' && firstYear !== null ? { scope, first_year: firstYear } : { scope };
+      call(api.GET('/sources/{id}/scope-preview', { params: { path: { id: source.id }, query }, signal: ctl.signal }))
+        .then((p) => {
+          setPreview(p);
+          setPreviewing(false);
+        })
+        .catch((err) => {
+          if (ctl.signal.aborted) return;
+          setPreviewing(false);
+          setPreviewFailed(true);
+          setProblem(sourceErrorText(err));
+        });
+    }, 400);
+    return () => {
+      clearTimeout(timer);
+      ctl.abort();
+    };
+  }, [scope, firstYear, scopeChanged, scopeValid, source.id, bump]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    const first = parseYear(year);
+    const first = firstYear;
     if (scope === 'year_folders' && first === null) {
       setProblem(t('sourceErr_year'));
       return;
     }
-    const body: { revision: number; name?: string; path?: string; scope?: SourceScope; first_year?: number } = { revision: source.revision };
+    if (scopeChanged && !preview) return;
+    const body: { revision: number; name?: string; path?: string; scope?: SourceScope; first_year?: number } = { revision: scopeChanged && preview ? preview.revision : source.revision };
     if (name.trim() && name.trim() !== source.name) body.name = name.trim();
     if (path.trim() && path.trim() !== (source.path ?? '')) body.path = path.trim();
-    if (scope !== source.scope || (scope === 'year_folders' && first !== source.first_year)) {
+    if (scopeChanged) {
       body.scope = scope;
       if (scope === 'year_folders' && first !== null) body.first_year = first;
     }
@@ -261,7 +315,13 @@ function EditSource({ source, onClose }: { source: Source; onClose: () => void }
       void loadSources();
       onClose();
     } catch (err) {
-      setProblem(sourceErrorText(err));
+      if (err instanceof ApiError && err.code === 'conflict' && scopeChanged) {
+        // The source changed since the counts were made: count again before saving.
+        setProblem(t('scopeChangedBefore'));
+        setBump((n) => n + 1);
+      } else {
+        setProblem(sourceErrorText(err));
+      }
       void loadSources();
     } finally {
       setBusy(false);
@@ -288,11 +348,22 @@ function EditSource({ source, onClose }: { source: Source; onClose: () => void }
           </div>
           {pathChanged && <p className="hint" data-testid="source-path-note">{t('sourcePathNote')}</p>}
           <ScopeFields scope={scope} setScope={setScope} year={year} setYear={setYear} />
-          {scope !== source.scope && <p className="hint">{t('sourceScopeNote')}</p>}
+          {scopeChanged && (
+            <div className="stack" data-testid="scope-preview">
+              <p className="hint">{t('sourceScopeNote')}</p>
+              {previewing && <p className="hint" data-testid="scope-preview-wait">{t('scopePreviewing')}</p>}
+              {previewFailed && (
+                <p className="error" role="alert" data-testid="scope-preview-failed">
+                  {t('scopePreviewFailed')} <button type="button" onClick={() => setBump((n) => n + 1)}>{t('retry')}</button>
+                </p>
+              )}
+              {preview && <ScopeCounts p={preview} />}
+            </div>
+          )}
           {problem && <p className="error" role="alert" data-testid="source-error">{problem}</p>}
           <div className="row end">
             <button type="button" onClick={onClose}>{t('cancel')}</button>
-            <button type="submit" className="primary" data-testid="source-save" disabled={busy}>{t('save')}</button>
+            <button type="submit" className="primary" data-testid="source-save" disabled={busy || (scopeChanged && (!scopeValid || preview === null))}>{t('save')}</button>
           </div>
         </form>
       )}

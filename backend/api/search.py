@@ -27,6 +27,8 @@ from backend.api.filters import (
     AssetFilter,
     _people_groups,
     build_where,
+    people_with_videos,
+    person_condition,
     summary_dict,
 )
 from backend.api.guard import Engine, User, new_router, role
@@ -77,9 +79,13 @@ def _like_words(words: list[str], expr: str, params: dict) -> str:
 
 def _text_flags(words: list[str], params: dict) -> dict[str, str]:
     flags = {
-        "person": "EXISTS (SELECT 1 FROM faces fc JOIN persons pe ON pe.id = fc.person_id"
+        "person": "(EXISTS (SELECT 1 FROM faces fc JOIN persons pe ON pe.id = fc.person_id"
         " WHERE fc.asset_id = a.id AND fc.person_status = 'confirmed' AND "
-        + _like_words(words, "pe.search_key", params) + ")",
+        + _like_words(words, "pe.search_key", params) + ")"
+        # a video's people: confirmed or probable, not removed (docs/architecture.md, "People in videos")
+        " OR (a.asset_type = 'video' AND EXISTS (SELECT 1 FROM video_people vp"
+        " JOIN persons pv ON pv.id = vp.person_id WHERE vp.asset_id = a.id AND vp.status <> 'removed' AND "
+        + _like_words(words, "pv.search_key", params) + ")))",
         "tag": "EXISTS (SELECT 1 FROM asset_tags xt JOIN tags t ON t.id = xt.tag_id"
         " WHERE xt.asset_id = a.id AND xt.status <> 'rejected' AND "
         + _like_words(words, "t.search_key", params) + ")",
@@ -244,6 +250,7 @@ async def _recognise(
             text(
                 "SELECT p FROM unnest(CAST(:ids AS bigint[])) AS p WHERE EXISTS"
                 " (SELECT 1 FROM faces f WHERE f.person_id = p AND f.person_status = 'confirmed')"
+                " OR EXISTS (SELECT 1 FROM video_people v WHERE v.person_id = p AND v.status <> 'removed')"
             ),
             {"ids": members},
         )
@@ -393,12 +400,11 @@ async def _search_with_people(
     async with engine.begin() as conn:
         where, p = await build_where(conn, body.filter, user)
         conds = []
-        for n, ids in enumerate(by_name):
-            conds.append(
-                f"EXISTS (SELECT 1 FROM faces fc WHERE fc.asset_id = a.id"
-                f" AND fc.person_id = ANY(CAST(:sp{n} AS bigint[])) AND fc.person_status = 'confirmed')"
-            )
-            p[f"sp{n}"] = sorted({m for i in ids for m in groups[i]})
+        members = [sorted({m for i in ids for m in groups[i]}) for ids in by_name]
+        with_videos = await people_with_videos(conn, members)
+        for n, (group, videos) in enumerate(zip(members, with_videos, strict=True)):
+            conds.append(person_condition(f":sp{n}", videos=videos))
+            p[f"sp{n}"] = group
         shown = " AND ".join(conds)
         taken: dict[int, datetime | None] = {}
         kinds: dict[int, list[str]] = {}  # group 1

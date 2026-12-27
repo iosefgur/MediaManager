@@ -79,6 +79,11 @@ async def make_person(conn, user_id: int, name: str | None = None) -> int:
 
 
 async def _folder(conn, name: str | None) -> int:
+    # Test photos sit in the root or a non-year folder of source 1: it takes everything (0021), so they stay visible.
+    await conn.execute(
+        text("UPDATE sources SET scope = 'everything', first_year = NULL"
+             " WHERE id = 1 AND scope <> 'everything'")
+    )
     root = (
         await conn.execute(text("SELECT id, relative_path FROM folders WHERE parent_id IS NULL"))
     ).one()

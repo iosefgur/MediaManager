@@ -243,6 +243,9 @@ class Scanner:
                             self.noop = True  # no path: nothing to scan a folder of
                             return 0
                         resolve(self.view, folder_path)  # raises if it leaves the source
+                        if source.year_folders and not self._in_scope_year(folder_path.split("/", 1)[0]):
+                            self.noop = True  # out of scope: not read, nothing decided, no folder row made
+                            return 0
                         folder_id = await self._existing_folder_id(conn, folder_path)
                         if folder_id is None and await self._is_dir(folder_path):
                             folder_id = await self._ensure_folder_in(conn, folder_path)
@@ -304,7 +307,8 @@ class Scanner:
     # ---------------------------------------------------------------- walking
 
     def _in_scope_year(self, name: str) -> bool:
-        """A top-level folder of a `year_folders` source that is read (no upper limit)."""
+        """A top-level folder of a `year_folders` source that is read: a year or a range of years
+        (`2002-2003`) whose first year is `first_year` or later (no upper limit)."""
         assert self.source is not None and self.source.first_year is not None
         return year_folder(name, self.source.first_year, None)
 
@@ -932,23 +936,20 @@ class Scanner:
 
     def _scope_sql(self) -> tuple[str, dict[str, Any]]:
         """Which files of this source the scan decides about (the scan's own scope, never another
-        source's files)."""
+        source's files). Files in a folder out of the source's scope (`folders.in_scope`, kept by the
+        database from the source's scope) are never decided about: the scan did not read them, and
+        they are hidden, not missing (docs/architecture.md "Sources", Scope)."""
         assert self.source is not None
-        base = "af.source_id = :src AND "
+        base = (
+            "af.source_id = :src AND af.folder_id NOT IN (SELECT id FROM folders WHERE NOT in_scope) AND "
+        )
         if self.scope:
             return (
                 base
                 + "(af.relative_path = CAST(:scope AS text) OR left(af.relative_path, length(CAST(:scope AS text)) + 1) = CAST(:scope AS text) || '/')",
                 {"scope": self.scope, "src": self.source_id},
             )
-        if not self.source.year_folders:
-            return base + "true", {"src": self.source_id}
-        return (
-            base
-            + "(split_part(af.relative_path, '/', 1) ~ '^[0-9]{4}$' "
-            "AND CAST(split_part(af.relative_path, '/', 1) AS integer) >= :first_year)",
-            {"first_year": self.source.first_year, "src": self.source_id},
-        )
+        return base + "true", {"src": self.source_id}
 
     async def _mark_missing(self, conn: AsyncConnection) -> str | None:
         scope_sql, params = self._scope_sql()
@@ -996,7 +997,10 @@ class Scanner:
         return None
 
     async def _link_earlier_edit_pairs(self, conn: AsyncConnection) -> None:
-        scope = "AND e.source_id = :src AND o.source_id = :src"
+        scope = (
+            "AND e.source_id = :src AND o.source_id = :src "
+            "AND e.folder_id NOT IN (SELECT id FROM folders WHERE NOT in_scope)"
+        )
         params: dict[str, Any] = {"src": self.source_id}
         if self.scope:
             scope += (

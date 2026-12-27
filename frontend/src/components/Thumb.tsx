@@ -23,7 +23,7 @@ function placeholderText(result: ThumbResult | null): string | null {
   }
 }
 
-export const Thumb = memo(function Thumb({ asset }: { asset: AssetSummary }) {
+export const Thumb = memo(function Thumb({ asset, guess = false }: { asset: AssetSummary; guess?: boolean }) {
   const [result, setResult] = useState<ThumbResult | null>(null);
   // A preview that was missing may have been made since.
   const changedAt = useLive((s) => s.changed[asset.id]?.at);
@@ -53,11 +53,19 @@ export const Thumb = memo(function Thumb({ asset }: { asset: AssetSummary }) {
     </span>
   ) : null;
 
+  // Listed for a person who is only probably in this video: a small "?" in the corner, apart from the play button.
+  const guessMark = guess ? (
+    <span className="guess-mark" data-testid="guess-mark" title={t('guessTile')} role="img" aria-label={t('guessTile')}>
+      ?
+    </span>
+  ) : null;
+
   if (result?.state === 'ready') {
     return (
       <>
         <img className="thumb-img" src={result.url} alt="" draggable={false} />
         {mark}
+        {guessMark}
       </>
     );
   }
@@ -68,6 +76,7 @@ export const Thumb = memo(function Thumb({ asset }: { asset: AssetSummary }) {
         {text && <span dir="auto">{text}</span>}
       </div>
       {mark}
+      {guessMark}
     </>
   );
 });

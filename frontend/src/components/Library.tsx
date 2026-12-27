@@ -6,6 +6,7 @@ import type { AssetSort, AssetSummary } from '../api/types';
 import { browsePage, duplicatesPage, searchPage, similarPage, waitingPage, type SearchInfo } from '../data/queries';
 import { useGroupGuard } from '../data/groupGuard';
 import { usePager } from '../data/pager';
+import { setGuessPeople } from '../state/guess';
 import { useSearchRead } from '../data/searchRead';
 import { useTimeline } from '../data/timeline';
 import { usePersonNames } from '../data/personNames';
@@ -90,6 +91,12 @@ export function Library() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key],
   );
+  // Tiles mark a video as a guess when it is listed only because a person of this list is probable in it.
+  const guessKey = [...new Set([...(filter.person_ids ?? []), ...(kind === 'names' ? read.personAny.flat() : [])])].sort((a, b) => a - b).join(',');
+  useEffect(() => {
+    setGuessPeople(guessKey === '' ? [] : guessKey.split(',').map(Number));
+    return () => setGuessPeople([]);
+  }, [guessKey]);
   const pager = usePager(key, fetchPage, epoch);
   const groupGone = useGroupGuard(pager.error);
   const { patch, items } = pager;

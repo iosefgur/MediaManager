@@ -131,12 +131,34 @@ def is_under(path: str, prefix: str) -> bool:
     return not prefix or path == prefix or path.startswith(prefix + "/")
 
 
-def year_folder(name: str, first_year: int, last_year: int | None) -> bool:
-    """A top-level folder that is in scope: exactly four ASCII digits, within the configured years."""
-    if len(name) != 4 or not (name.isascii() and name.isdigit()):
-        return False
-    y = int(name)
-    return y >= first_year and (last_year is None or y <= last_year)
+_SCOPE_NAME = re.compile(r"([0-9]{4})(?:-([0-9]{4}))?")
+
+
+def scope_year(name: str) -> int | None:
+    """The year a top-level folder name stands for in a source of year folders: `YYYY`, or the first
+    year of `YYYY-YYYY` when the second is not earlier than the first; None for any other name.
+    ASCII digits only. Mirrors `mm_scope_year` of the database (migration 0021), which stays the
+    authority for what is shown; the scanner and the watcher use this to know what to read."""
+    m = _SCOPE_NAME.fullmatch(name)
+    if m is None:
+        return None
+    first = int(m.group(1))
+    if m.group(2) is not None and int(m.group(2)) < first:
+        return None
+    return first
+
+
+def year_folder(name: str, first_year: int, last_year: int | None = None) -> bool:
+    """A top-level folder that is in scope: a year or a range of years (`scope_year`) whose first
+    year is `first_year` or later (and, if given, not after `last_year`)."""
+    y = scope_year(name)
+    return y is not None and y >= first_year and (last_year is None or y <= last_year)
+
+
+def is_range_name(name: str) -> bool:
+    """`YYYY-YYYY` with the second year not earlier than the first: a folder of several years."""
+    m = _SCOPE_NAME.fullmatch(name)
+    return m is not None and m.group(2) is not None and scope_year(name) is not None
 
 
 def is_year_name(name: str) -> bool:
@@ -145,13 +167,14 @@ def is_year_name(name: str) -> bool:
 
 
 def year_index(folders: list[str]) -> int | None:
-    """Index of the first folder (a path without its file name) whose name is a four-digit year.
+    """Index of the first folder (a path without its file name) whose name is a four-digit year or a
+    range of years (`2002-2003`, see `is_range_name`).
 
     Dates and event tags read the path from this folder on, so the same rule serves a source that
     holds only year folders (the year is always the first folder, index 0) and one that holds
     everything (the year folder may be anywhere, or absent). Names are compared as they are.
     """
     for i, name in enumerate(folders):
-        if is_year_name(name):
+        if is_year_name(name) or is_range_name(name):
             return i
     return None

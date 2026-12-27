@@ -675,7 +675,13 @@ async def test_create_folder(client, users, engine, ul, writable, settings):
         assert (await client.post("/folders", headers=h, json={"parent_id": year, "name": name})).status_code == 422, name
     assert (await client.post("/folders", headers=h, json={"parent_id": orig, "name": "x"})).status_code == 404
     assert (await client.post("/folders", headers=h, json={"parent_id": 987654321, "name": "x"})).status_code == 404
-    assert (await client.post("/folders", headers=h, json={"parent_id": root, "name": "NotAYear"})).status_code == 422
+    async with engine.begin() as conn:  # the first source takes everything in tests; this is its year rule
+        await conn.execute(text("UPDATE sources SET scope = 'year_folders', first_year = 1997 WHERE id = 1"))
+    try:
+        assert (await client.post("/folders", headers=h, json={"parent_id": root, "name": "NotAYear"})).status_code == 422
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE sources SET scope = 'everything', first_year = NULL WHERE id = 1"))
     assert (await client.post("/folders", headers=h, json={"parent_id": year, "name": "x"} | {"extra": 1})).status_code == 422
     # Hebrew names work
     r = await client.post("/folders", headers=h, json={"parent_id": year, "name": "טיול"})

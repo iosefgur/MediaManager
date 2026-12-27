@@ -8,6 +8,16 @@ export const MEDIA_KINDS: MediaKind[] = ['image', 'all', 'video'];
 /** An unknown type counts as an image (the contract says to show it like one). */
 export const isVideo = (a: Pick<AssetSummary, 'asset_type'> | null | undefined): boolean => a?.asset_type === 'video';
 
+/**
+ * A video listed for people (a person filter or a name search) is a guess when one of those people is
+ * only probable in it (`probable_person_ids`); a photo never is.
+ */
+export function isGuess(a: Pick<AssetSummary, 'asset_type' | 'probable_person_ids'>, personIds: readonly number[]): boolean {
+  if (!isVideo(a) || personIds.length === 0) return false;
+  const probable = a.probable_person_ids ?? [];
+  return probable.some((id) => personIds.includes(id));
+}
+
 /** "0:42", "12:05", "1:02:03". Null for a missing or non-positive duration. */
 export function formatDuration(ms: number | null | undefined): string | null {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return null;

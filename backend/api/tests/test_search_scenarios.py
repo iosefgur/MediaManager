@@ -880,3 +880,96 @@ async def test_the_suite_detects_faults(client, users, engine, lib, monkeypatch,
     # and the code is whole again
     assert set(await run_all(client, users, engine, lib, [s for s in SCENARIOS if s.name not in KNOWN_BUGS])) == set()
 
+
+
+# ---- source scope (0021): files out of the scope of year folders are hidden, never deleted ----
+#
+# A year-folder source (first year 1997) with: 2015 (q_2015, q_both, v_2015), 2002-2003 (q_range),
+# 1996-1998 (q_1996), Family (q_family, q_both's second file, v_family), and q_root directly in the
+# source folder. "quillon" is in every file name; the scenarios use the plain search and the people list.
+
+SCOPE_FILES = {  # key -> (folder, file name, type)
+    "q_2015": ("2015", "quillon 2015.jpg", "image"), "q_range": ("2002-2003", "quillon range.jpg", "image"),
+    "q_1996": ("1996-1998", "quillon 1996.jpg", "image"), "q_family": ("Family", "quillon family.jpg", "image"),
+    "q_root": ("", "quillon root.jpg", "image"), "v_2015": ("2015", "quillon 2015.mp4", "video"),
+    "v_family": ("Family", "quillon family.mp4", "video"),
+}
+
+
+async def _scope_set(engine, scope, first_year):
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE sources SET scope = :s, first_year = :y WHERE id = 1"),
+                           {"s": scope, "y": first_year})
+
+
+async def _quillon(client, users) -> tuple[int, list[str]]:
+    r = await client.post("/search", headers=users["ann"][1], json={"query": "quillon", "limit": 500})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    return j["total"], sorted(i["asset"]["id"] for i in j["items"])
+
+
+async def test_files_out_of_scope_are_hidden_and_come_back(client, users, engine, lib):
+    from backend.api.tests.aihelp import make_person
+    from backend.api.tests.test_assets import asset, folder
+    from backend.api.tests.video_world import video_asset
+
+    ids: dict[str, int] = {}
+    async with engine.begin() as conn:
+        root = (await conn.execute(text("SELECT id FROM folders WHERE parent_id IS NULL"))).scalar_one()
+        fids = {"": root}
+        for name in ("2015", "2002-2003", "1996-1998", "Family"):
+            fids[name] = await folder(conn, root, name)
+        for key, (fold, name, kind) in SCOPE_FILES.items():
+            make = video_asset if kind == "video" else asset
+            ids[key], _ = await make(conn, fids[fold], name)
+        ids["q_both"], _ = await asset(conn, fids["2015"], "quillon both.jpg")
+        await conn.execute(text("INSERT INTO asset_files (asset_id, folder_id, folder_path, file_name, byte_size, mtime_ns)"
+                                " SELECT :a, id, relative_path, 'quillon both copy.jpg', 100, 1 FROM folders WHERE id = :f"),
+                           {"a": ids["q_both"], "f": fids["Family"]})
+    person = await make_person(engine, "Scope Person", users["ann"][0])
+    for key in ("q_2015", "q_family", "q_both", "q_1996"):
+        await make_face(engine, ids[key], lib.face_model, unit(512, (400 + ids[key] % 100, 1.0)), person=person,
+                        status="confirmed", user_id=users["ann"][0])
+    every = sorted(ids.values())
+    shown = sorted(ids[k] for k in ("q_2015", "q_range", "q_both", "v_2015"))
+
+    async def person_count() -> int:
+        r = await client.get("/people", headers=users["ann"][1], params={"limit": 200})
+        assert r.status_code == 200, r.text
+        return next(p["photo_count"] for p in r.json()["items"] if p["id"] == person)
+
+    async def file_rows() -> int:
+        async with engine.begin() as conn:
+            return (await conn.execute(text("SELECT count(*) FROM asset_files WHERE status = 'present' AND asset_id = ANY(:a)"),
+                                       {"a": every})).scalar_one()
+
+    try:
+        # scope everything: all 8 photos and videos are found; the person is on 4
+        assert await _quillon(client, users) == (len(every), every)
+        assert await person_count() == 4
+        # year folders from 1997: 2015, 2002-2003 and q_both (its 2015 copy) stay; 5 are hidden
+        await _scope_set(engine, "year_folders", 1997)
+        assert await _quillon(client, users) == (4, shown)
+        assert await person_count() == 2  # q_2015, q_both
+        assert await file_rows() == 9  # nothing deleted, nothing marked missing
+        # first year 2003: 2002-2003 starts in 2002, so it goes too
+        await _scope_set(engine, "year_folders", 2003)
+        assert await _quillon(client, users) == (3, sorted(ids[k] for k in ("q_2015", "q_both", "v_2015")))
+        # first year 1996: 1996-1998 comes in
+        await _scope_set(engine, "year_folders", 1996)
+        assert await _quillon(client, users) == (5, sorted(ids[k] for k in ("q_2015", "q_range", "q_both", "v_2015", "q_1996")))
+        assert await person_count() == 3
+        # widened to everything: every one is back
+        await _scope_set(engine, "everything", None)
+        assert await _quillon(client, users) == (len(every), every)
+        assert await person_count() == 4
+    finally:
+        await _scope_set(engine, "everything", None)
+        async with engine.begin() as conn:
+            await conn.execute(text("SET LOCAL session_replication_role = replica"))
+            for table in ("faces", "asset_files", "asset_dates", "asset_locations"):
+                await conn.execute(text(f"DELETE FROM {table} WHERE asset_id = ANY(:a)"), {"a": every})
+            await conn.execute(text("DELETE FROM assets WHERE id = ANY(:a)"), {"a": every})
+            await conn.execute(text("DELETE FROM persons WHERE id = :p"), {"p": person})
+            await conn.execute(text("DELETE FROM folders WHERE relative_path IN ('2015', '2002-2003', '1996-1998', 'Family')"))

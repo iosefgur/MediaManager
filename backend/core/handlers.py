@@ -1,4 +1,4 @@
-"""Job handlers of backend/core: `make_previews`."""
+"""Job handlers of backend/core: `make_previews`, `make_playback`, `borrow_from_photos`."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from backend.core import playback
-from backend.core.events import publish
+from backend.core.events import MAX_LISTED_ASSETS, publish
 from backend.core.jobs import Handler, JobContext, JobError, enqueue
 from backend.core.previews import PreviewError, render_poster, render_previews
 from backend.core.sources import open_original, original_path
@@ -356,4 +356,49 @@ async def make_playback(ctx: JobContext) -> None:
         await publish(conn, "asset.changed", {"asset_ids": [ctx.asset_id], "aspects": ["playback"]})
 
 
-HANDLERS: dict[str, Handler] = {"make_previews": make_previews, "make_playback": make_playback}
+# ---- borrow_from_photos (docs/architecture.md, "People in videos")
+
+
+async def publish_borrowed(conn: AsyncConnection, rows) -> None:
+    """Events of one run of `borrow_from_photos()` (docs/events.md): `asset.changed` for each video
+    whose guesses (`people`) or borrowed place (`location`) changed, one event per set of aspects
+    (a video with both is in the one with both); `person.changed` for each person in the rows. More
+    than 200 videos: one `resync` with `bulk_change` instead of the asset events."""
+    aspects: dict[int, set[str]] = {}
+    persons: set[int] = set()
+    for r in rows:
+        aspects.setdefault(r.asset_id, set()).add("people" if r.aspect == "people" else "location")
+        if r.person_id is not None:
+            persons.add(r.person_id)
+    if len(aspects) > MAX_LISTED_ASSETS:
+        await publish(conn, "resync", {"reason": "bulk_change"})
+    else:
+        by_kind: dict[tuple[str, ...], list[int]] = {}
+        for asset_id in sorted(aspects):
+            by_kind.setdefault(tuple(sorted(aspects[asset_id], reverse=True)), []).append(asset_id)
+        for kind, ids in by_kind.items():
+            await publish(conn, "asset.changed", {"asset_ids": ids, "aspects": list(kind)})
+    for person_id in sorted(persons):
+        await publish(conn, "person.changed", {"person_id": person_id, "merged_into_id": None})
+
+
+async def borrow_from_photos(ctx: JobContext) -> None:
+    """`asset:<video>` (`asset_id` set) or `library` (every video). Pure SQL: the rule of migration
+    0020 runs in the transaction that finishes the job, which is locked last (`finish_last`): the rule
+    and `bulkSetVideoPeople` lock the rows first and the job row after, as the undo does."""
+    videos = None if ctx.asset_id is None else [ctx.asset_id]
+    async with ctx.finish_last() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT asset_id, person_id, aspect FROM borrow_from_photos(CAST(:v AS bigint[]))"),
+                {"v": videos},
+            )
+        ).all()
+        await publish_borrowed(conn, rows)
+
+
+HANDLERS: dict[str, Handler] = {
+    "make_previews": make_previews,
+    "make_playback": make_playback,
+    "borrow_from_photos": borrow_from_photos,
+}

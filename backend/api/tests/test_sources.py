@@ -161,8 +161,20 @@ async def test_only_the_admin_uses_the_source_routes(client, users, disk):
     assert (await client.get("/sources")).status_code == 401
 
 
+async def _first_source_year_folders(engine, on: bool) -> None:
+    """The test worlds put photos in any folder, so the first source takes everything there (conftest);
+    the tests of its own year rule switch it on for their length."""
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE sources SET scope = :s, first_year = :y WHERE id = 1"),
+                           {"s": "year_folders" if on else "everything", "y": 1997 if on else None})
+
+
 async def test_the_first_source_is_the_photo_library(client, users, engine, settings):
-    r = await client.get("/sources", headers=H(users, "root"))
+    await _first_source_year_folders(engine, True)
+    try:
+        r = await client.get("/sources", headers=H(users, "root"))
+    finally:
+        await _first_source_year_folders(engine, False)
     [first] = [s for s in r.json()["items"] if s["scope"] == "year_folders"]
     assert (first["name"], first["first_year"], first["removed_at"]) == ("Photo library", 1997, None)
     # the server made MM_LIBRARY_ROOT canonical at start
@@ -840,8 +852,9 @@ async def _orchard_path(client, users, world):
     return next(s for s in items if s["id"] == world["orch"])["path"]
 
 
-async def test_scenario_the_first_source_keeps_its_year_rule(client, users, world, settings):
+async def test_scenario_the_first_source_keeps_its_year_rule(client, users, world, settings, engine):
     admin = H(users, "root")
+    await _first_source_year_folders(engine, True)
     app = client._transport.app
     app.state.settings = settings.model_copy(update={"library_writable": True})
     try:
@@ -851,6 +864,7 @@ async def test_scenario_the_first_source_keeps_its_year_rule(client, users, worl
         assert r.status_code != 422  # an `everything` source takes any name
     finally:
         app.state.settings = settings
+        await _first_source_year_folders(engine, False)
 
 
 # ---------------------------------------------------------------- the answers carry what the schema requires

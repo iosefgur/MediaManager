@@ -679,7 +679,8 @@ async def test_a_photo_of_a_removed_source_is_hidden_and_comes_back_without_new_
     async with engine.connect() as c:
         assert not await visibility.is_hidden(c, aid)
     assert visibility.visible_file_sql("x") == (
-        "(NOT x.in_originals AND x.source_id IN (SELECT id FROM sources WHERE removed_at IS NULL))"
+        "(NOT x.in_originals AND x.source_id IN (SELECT id FROM sources WHERE removed_at IS NULL) "
+        "AND x.folder_id NOT IN (SELECT id FROM folders WHERE NOT in_scope))"
     )
 
 

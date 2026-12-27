@@ -39,7 +39,7 @@ from backend.api.filters import (
 from backend.api.guard import Config, CurrentUser, Engine, User, new_router, role
 from backend.core.jobs import enqueue
 from backend.core.previews import PreviewError, preview_path, render_full_jpeg
-from backend.core.serialize import local_iso
+from backend.core.serialize import iso, local_iso
 from backend.core.visibility import visible_file
 
 router = new_router()
@@ -340,6 +340,17 @@ async def load_asset_detail(
         " FROM faces f LEFT JOIN persons pe ON pe.id = f.person_id"
         " WHERE f.asset_id = :id ORDER BY f.id LIMIT 300"
     )
+    video_people = (
+        await many(
+            "SELECT vp.person_id, pe.name AS person_name, vp.status, vp.source, vp.photo_count,"
+            " vp.evidence_asset_ids, vp.decided_by, vp.decided_at"
+            " FROM video_people vp JOIN persons pe ON pe.id = vp.person_id"
+            " WHERE vp.asset_id = :id AND vp.status <> 'removed'"
+            " ORDER BY (vp.status = 'confirmed') DESC, pe.search_key, vp.person_id LIMIT 100"
+        )
+        if a["asset_type"] == "video"
+        else []
+    )
     descriptions = await many(
         "SELECT d.id, d.source, d.language, d.body, d.status, d.decided_by, d.revision,"
         " m.provider, m.name AS model_name, m.version AS model_version"
@@ -433,6 +444,19 @@ async def load_asset_detail(
                 "revision": f["revision"],
             }
             for f in faces
+        ],
+        "video_people": [
+            {
+                "person_id": v["person_id"],
+                "person_name": v["person_name"],
+                "status": v["status"],
+                "source": v["source"],
+                "photo_count": v["photo_count"],
+                "evidence_asset_ids": list(v["evidence_asset_ids"]),
+                "decided_by": v["decided_by"],
+                "decided_at": iso(v["decided_at"]),
+            }
+            for v in video_people
         ],
         "descriptions": [
             {

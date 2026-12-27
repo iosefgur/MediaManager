@@ -346,10 +346,16 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Set or correct where a photo was taken, or say that its GPS position is wrong. */
+        /**
+         * Set or correct where a photo was taken, or say that its GPS position is wrong.
+         * @description For a video, `unknown` also rejects a place borrowed from nearby photos (`same_folder_photos`), so it is never borrowed again; a `place` or `point` simply wins over it.
+         */
         put: operations["setAssetLocation"];
         post?: never;
-        /** Drop people's entries and go back to the GPS position in the file, if any. */
+        /**
+         * Drop people's entries and go back to the GPS position in the file, if any.
+         * @description A rejected GPS position and, for a video, a rejected place borrowed from nearby photos become automatic again; with neither, a video takes the borrowed place, if any.
+         */
         delete: operations["clearAssetLocation"];
         options?: never;
         head?: never;
@@ -405,7 +411,7 @@ export interface paths {
         put?: never;
         /**
          * Give many photos one place, for example a folder, a day, an event tag or a set.
-         * @description Runs in one transaction. By default, photos with a location confirmed by a person or with GPS are skipped and counted. Use `dry_run` to show the counts first. A selection of more than 20,000 photos fails with 422 `selection_too_large`. Undo with `undoChange` and the `change_id`: earlier entries take effect again and GPS positions rejected by the change are used again; later corrections are kept.
+         * @description Runs in one transaction. By default, photos with a location confirmed by a person or with GPS are skipped and counted. Use `dry_run` to show the counts first. A selection of more than 20,000 photos fails with 422 `selection_too_large`. Undo with `undoChange` and the `change_id`: earlier entries take effect again and GPS positions rejected by the change are used again; later corrections are kept. A video's place borrowed from nearby photos (`same_folder_photos`) is never skipped and never replaced: the new entry wins over it. With `unknown` it is rejected like GPS (without `replace_gps`), and the undo uses it again.
          */
         post: operations["bulkSetLocation"];
         delete?: never;
@@ -427,7 +433,7 @@ export interface paths {
         put?: never;
         /**
          * Undo an edit by the change_id it returned. Repeating it changes nothing.
-         * @description Undoable edits: `bulkSetTags`, `bulkSetLocation`, `changeSetItems`, `deleteSet` and `deleteSavedView`. Each row the edit changed is put back exactly as it was, with who decided it and when, but only if it is still as the edit left it; rows changed since are kept and counted in `skipped`. So undoing a tag removal brings back a person's confirmation as that person's, an AI or rule suggestion as a suggestion, and a tag that was not there is removed again without leaving a rejection. A deleted set or saved view comes back with the same ID, photos and order. A change of a set (`changeSetItems`, `deleteSet`) may be undone by any member. Other changes may be undone by the person who made them and by the admin (403 for others). Changes are kept for 30 days; older or unknown IDs answer 404. A repeated call answers 200 with all counts 0. Redo means sending the original request again, which returns a new `change_id`. Sends the same events as the edit.
+         * @description Undoable edits: `bulkSetTags`, `bulkSetLocation`, `bulkSetVideoPeople`, `changeSetItems`, `deleteSet` and `deleteSavedView`. Each row the edit changed is put back exactly as it was, with who decided it and when, but only if it is still as the edit left it; rows changed since are kept and counted in `skipped`. So undoing a tag removal brings back a person's confirmation as that person's, an AI or rule suggestion as a suggestion, and a tag that was not there is removed again without leaving a rejection. Undoing `bulkSetVideoPeople` brings a confirmed or removed guess back as a guess (the server checks the guesses of those videos again soon) and takes away a person added by hand. A deleted set or saved view comes back with the same ID, photos and order. A change of a set (`changeSetItems`, `deleteSet`) may be undone by any member. Other changes may be undone by the person who made them and by the admin (403 for others). Changes are kept for 30 days; older or unknown IDs answer 404. A repeated call answers 200 with all counts 0. Redo means sending the original request again, which returns a new `change_id`. Sends the same events as the edit.
          */
         post: operations["undoChange"];
         delete?: never;
@@ -456,6 +462,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/assets/bulk-video-people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm or remove people of one or many videos, or add a person to them by hand.
+         * @description For every pair of a video in `asset_ids` and a person in `person_ids`:
+         *     - `confirm`: the person is in the video. A guess (`probable`) or an earlier removal becomes
+         *       `confirmed` in your name; a person who was not listed is added by hand (`source: human`).
+         *       Already confirmed: skipped.
+         *     - `remove`: the person is not in the video. A guess or a confirmation becomes `removed` in
+         *       your name, and a person who was not listed gets a `removed` row too, so the guess never
+         *       comes for this video. Already removed: skipped.
+         *
+         *     The latest decision wins, whoever made it; no revision is needed. `matched` is the number of
+         *     pairs, `changed` the rows changed, `skipped` the rest. Runs in one transaction: if any ID is
+         *     refused, nothing changes. Unknown or hidden videos (as in `getAsset` without `versions: all`)
+         *     and unknown or deleted people are 404 `not_found` with `details.asset_ids` or
+         *     `details.person_ids`; a photo among `asset_ids` is 409 `not_a_video` with `details.asset_ids`;
+         *     a merged person is 409 `person_merged` with `details.person_id` and `details.merged_into_id`
+         *     (send the surviving person). Videos whose files are all missing are accepted. Undo with
+         *     `undoChange` and the `change_id` (null when nothing changed). Sends `asset.changed` with
+         *     `people` for the videos changed (`resync` with `bulk_change` over 200) and `person.changed`
+         *     for each person whose rows changed. The server takes the lock of the background rule
+         *     (docs/architecture.md, "People in videos") first, so the two never interleave.
+         */
+        post: operations["bulkSetVideoPeople"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/search": {
         parameters: {
             query?: never;
@@ -476,15 +520,17 @@ export interface paths {
          *     - `not_needed`: the query holds only people's names, so nothing was embedded and nothing was
          *       waited for. This value comes before all others. It is not a problem to report to the user.
          *
-         *     **People's names.** Names of people with at least one confirmed face are recognised in the
+         *     **People's names.** Names of people with at least one confirmed face, or a video in which they
+         *     are confirmed or probable, are recognised in the
          *     query, in full or by whole words of the name, the longest match first ("Anna Levi" before
          *     "Anna"). Connecting words and punctuation around names are ignored, in English and Hebrew,
          *     also the Hebrew "and" written as a prefix of the name. The exact rules are in
          *     docs/architecture.md, "People's names in a search". `people` returns the recognised names and
          *     `other_words` the rest of the query. A photo shows the people if it has, for every entry of
          *     `people`, a confirmed face of one of its persons (merged people included, as in the filter
-         *     `person_ids`; `include_suggested_people` does not change this). `filter` applies to every
-         *     result as well.
+         *     `person_ids`; `include_suggested_people` does not change this); a video shows them if, for
+         *     every entry, one of its persons is confirmed or probable in it (`VideoPerson`), exactly as
+         *     the filter `person_any`. `filter` applies to every result as well.
          *
          *     **Order.** Without recognised names: text matches of the whole query and matches by meaning
          *     together, by score. With recognised names, in this order, each photo once:
@@ -517,9 +563,12 @@ export interface paths {
          *     The search never waits longer than 3 seconds for the worker, and never fails because of it.
          *
          *
-         *     **Videos** are searched by text only (tags, places, descriptions, file and folder names), in
-         *     the same groups and order as photos found by text; they have no faces and no embedding, so
-         *     `matched` never holds `person` or `meaning` for a video, and group 1 and 3 hold no videos.
+         *     **Videos** are searched by text (tags, places, descriptions, file and folder names) and by
+         *     their people (People in videos), in the same groups and order as photos; they have no
+         *     embedding, so `matched` never holds `meaning` for a video and group 3 holds no videos. A video
+         *     in group 1 has `person` in `matched`, also when a person of the query is only probable in it;
+         *     the client tells a guess by `asset.probable_person_ids`, as for the person filters
+         *     (`AssetFilter.person_ids`).
          *     `filter.media_kind` limits the results to images or videos.
          */
         post: operations["searchAssets"];
@@ -574,9 +623,31 @@ export interface paths {
         head?: never;
         /**
          * Rename a source, change its scope, or point it to the same photos at a new path.
-         * @description A new `path` is for the same photos seen from elsewhere, for example after the server moved to the NAS: the files keep their IDs, and the scan queued afterwards (`job_id`) finds them at their relative paths. If the path holds other photos, that scan finds more than 1,000 files missing and fails without marking any (unless the admin runs it with `allow_mass_missing`). A new `scope` or `first_year` applies from the next scan, which is queued: files no longer in scope count as missing (with the same 1,000 limit); widening the scope imports more. The path is checked as in `createSource` (409 `path_unavailable`, `already_exists`, `source_overlap`). 409 `already_running` while a scan of the source runs or is queued, and `conflict` while a file operation of the source is pending (path changes only). A removed source is 404: add its folder again with `createSource`. Sends `source.changed`.
+         * @description A new `path` is for the same photos seen from elsewhere, for example after the server moved to the NAS: the files keep their IDs, and the scan queued afterwards (`job_id`) finds them at their relative paths. If the path holds other photos, that scan finds more than 1,000 files missing and fails without marking any (unless the admin runs it with `allow_mass_missing`). A new `scope` or `first_year` applies at once, in this request: files outside the new scope are hidden (see Hidden originals), never deleted and never marked missing, with their tags, faces, people, sets and everything else kept; files inside it that were hidden by the old scope are shown again. `previewSourceScope` gives the counts before saving. A scan is queued (`job_id`) after a new path, or a wider scope (`everything` from `year_folders`, or an earlier `first_year`), to import folders not read before; not after a narrower one. The path is checked as in `createSource` (409 `path_unavailable`, `already_exists`, `source_overlap`). 409 `already_running` while a scan of the source runs or is queued (path and scope changes), and `conflict` while a file operation of the source is pending (path and scope changes). A removed source is 404: add its folder again with `createSource`. Sends `source.changed`, and `resync` (`source`) if the scope change hid or showed any photo.
          */
         patch: operations["updateSource"];
+        trace?: never;
+    };
+    "/sources/{id}/scope-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        /**
+         * How many photos and videos a new scope would hide and show again, before it is saved.
+         * @description For Settings: the admin picks a scope (and first year) and sees "This hides 6,238 photos and 412 videos" or "This shows 120 photos again" before `updateSource`. Nothing is changed. A photo counts if it is in the default photo list now and would not be after the change (`hide_*`), or the reverse (`show_*`): it has, or would have, a present visible file (see Hidden originals; `missing: false`). A photo with a visible copy in another folder or source is not counted. The counts are exact at the time of the request; `updateSource` with the returned `revision` is refused (409 `conflict`) if the source changed since. Computed when asked (well under a second for 130,000 files). With the current scope all counts are 0; with `scope: everything`, `show_*` are the photos the current scope hides. 422 `validation_failed` if `first_year` is missing with `year_folders` or given with `everything`. A removed or unknown source is 404.
+         */
+        get: operations["previewSourceScope"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/server-folders": {
@@ -904,7 +975,7 @@ export interface paths {
         post?: never;
         /**
          * Remove a person added by mistake. Only while nothing confirmed refers to them.
-         * @description 409 `person_in_use` if a face is confirmed as this person, a fact names them, or another person was merged into them; merge instead (admin). 409 `person_merged` if merged. Their suggestions are cleared and "not this person" answers about them are forgotten, in one transaction. Not undoable; the client asks first. Sends `person.changed` with `deleted`.
+         * @description 409 `person_in_use` if a face is confirmed as this person, they are confirmed in a video, a fact names them, or another person was merged into them; merge instead (admin). 409 `person_merged` if merged. Their suggestions and guesses in videos are cleared and "not this person" answers about them (also removals from videos) are forgotten, in one transaction. Not undoable; the client asks first. Sends `person.changed` with `deleted`.
          */
         delete: operations["deletePerson"];
         options?: never;
@@ -926,7 +997,7 @@ export interface paths {
         put?: never;
         /**
          * Merge this person into another. This cannot be undone.
-         * @description Runs `merge_persons` and queues `suggest_people` for the surviving person and `suggest_groups` in the same transaction. Sends `person.changed` for both, and `resync` with `merge`.
+         * @description Runs `merge_persons` and queues `suggest_people` for the surviving person and `suggest_groups` in the same transaction. The person's rows in videos move to the surviving person; where both have one for a video, a confirmation wins over a removal, and a removal over a guess. Sends `person.changed` for both, and `resync` with `merge`.
          */
         post: operations["mergePerson"];
         delete?: never;
@@ -1843,12 +1914,12 @@ export interface components {
             set_id?: components["schemas"]["Id"];
             /** @description Has all of these tags (rejected ones do not count). */
             tag_ids?: components["schemas"]["Id"][];
-            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. An unknown or deleted ID is nobody, so the filter then lists nothing. For "one of these people" use person_any. */
+            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. An unknown or deleted ID is nobody, so the filter then lists nothing. For "one of these people" use person_any. A video shows a person who is confirmed or probable in it (`VideoPerson`; a removed one does not count), whatever `include_suggested_people` says: probable people count at once (decided 2026-12-25). The client marks a listed video as a guess when one of the filter's people is in its `probable_person_ids` (each person has one state per video, and merged people's rows belong to the surviving person). To list only photos, send `media_kind: image`. */
             person_ids?: components["schemas"]["Id"][];
-            /** @description For each entry, shows at least one of its people: `[[1, 2], [3]]` means (1 or 2) and 3. One person may satisfy several entries. An empty outer array is no condition. Merged people and `include_suggested_people` work as in `person_ids`; unknown or deleted IDs are nobody, so they are ignored beside known ones, and an entry with no known person lists nothing. Never 404. With `person_ids`, both conditions must hold. A saved view stores it as sent, as it does `person_ids`. */
+            /** @description For each entry, shows at least one of its people: `[[1, 2], [3]]` means (1 or 2) and 3. One person may satisfy several entries. An empty outer array is no condition. Merged people, videos with probable people and `include_suggested_people` work as in `person_ids`; unknown or deleted IDs are nobody, so they are ignored beside known ones, and an entry with no known person lists nothing. Never 404. With `person_ids`, both conditions must hold. A saved view stores it as sent, as it does `person_ids`. */
             person_any?: components["schemas"]["Id"][][];
             /**
-             * @description Also accept names that nobody has confirmed; for person_ids and person_any.
+             * @description Also accept faces whose name nobody has confirmed; for person_ids and person_any. Probable people of videos count without it.
              * @default false
              */
             include_suggested_people?: boolean;
@@ -1917,6 +1988,8 @@ export interface components {
              * @enum {string|null}
              */
             playback: "ready" | "pending" | "failed" | null;
+            /** @description People who are probably in this video, by ID in ascending order: guesses from the photos taken close to it (`VideoPerson` with `status: probable`), never a merged person. Empty for images and for videos without guesses. Tiles mark the video ("Probably: ..."), and a video listed by a person filter or a name search is a guess when one of those people is here. Names and decisions are in `AssetDetail.video_people`. A change sends `asset.changed` with `people`. */
+            probable_person_ids: components["schemas"]["Id"][];
             /** @description As displayed, before edits. For a video recorded on its side, already turned. */
             width: number | null;
             height: number | null;
@@ -1981,13 +2054,13 @@ export interface components {
             location: null | {
                 lat: components["schemas"]["Latitude"];
                 lon: components["schemas"]["Longitude"];
-                /** @description True if only the place is known. */
+                /** @description True if only the place is known, and always for `same_folder_photos`. */
                 is_approximate: boolean;
                 /**
-                 * @description `video_gps`: the position stored in a video file; label it like `exif_gps`.
+                 * @description `video_gps`: the position stored in a video file; label it like `exif_gps`. `same_folder_photos`: a video's place borrowed from the photos taken within 30 minutes of it in the same folder, because they agree; label it "Place from nearby photos". It is the lowest of all: the video's own position and any place a person gives win over it. `setAssetLocation` with `unknown` (or a bulk `unknown`) rejects it for good; `clearAssetLocation` makes it automatic again. Clients must show an unknown source like a confirmed place without a label.
                  * @enum {string}
                  */
-                source: "exif_gps" | "video_gps" | "xmp" | "nearby_photos" | "folder_name" | "human";
+                source: "exif_gps" | "video_gps" | "xmp" | "nearby_photos" | "folder_name" | "same_folder_photos" | "human";
                 place: components["schemas"]["Place"] | null;
             };
             location_suggestions: components["schemas"]["LocationSuggestion"][];
@@ -1996,6 +2069,8 @@ export interface components {
             tags: components["schemas"]["AssetTag"][];
             /** @description Always empty for a video. */
             faces: components["schemas"]["Face"][];
+            /** @description Always empty for an image. For a video, its confirmed and probable people (removed ones are left out), confirmed first, then by name and ID. Change them with `bulkSetVideoPeople`. */
+            video_people: components["schemas"]["VideoPerson"][];
             /** @description The family's first; without rejected ones. */
             descriptions: components["schemas"]["Description"][];
             /** @description Derived means made from a photo that still exists. Replaced means an outside program overwrote the file. */
@@ -2222,6 +2297,7 @@ export interface components {
             sort: components["schemas"]["AssetSort"];
             revision: components["schemas"]["Revision"];
         };
+        /** @description The counts follow `queryAssets` with the filter `person_ids` = [this person]: `photo_count` with `media_kind: image`, `video_count` with `media_kind: video`, so together they are what the filter lists with `media_kind: all`. Show the guesses apart, for example "120 photos, 8 videos (5 probable)". */
         Person: {
             id: components["schemas"]["Id"];
             name: string;
@@ -2234,9 +2310,37 @@ export interface components {
             confirmed_count: number;
             /** @description Faces waiting for confirmation. */
             suggested_count: number;
-            /** @description Photos that `queryAssets` lists for the filter `person_ids` = [this person] and nothing else: confirmed faces only, each photo once, without photos whose files are all missing. */
+            /** @description Images that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: image`: confirmed faces only, each photo once, without photos whose files are all missing. Videos are never in it. */
             photo_count: number;
+            /** @description Videos that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: video`: the person is confirmed or probable in them (`VideoPerson`), without hidden videos and videos whose files are all missing. */
+            video_count: number;
+            /** @description Of `video_count`, the videos in which the person is only probable (a guess). */
+            probable_video_count: number;
             revision: components["schemas"]["Revision"];
+        };
+        /** @description A person in a video. `probable`: a guess, because the person is confirmed on photos taken within 30 minutes of the video in the same folder; it counts in filters, search and the People list at once, and clients show it as "Probably: <name>" with Yes / No. `confirmed`: a member said yes, or added the person by hand. Removed people are not listed. See docs/architecture.md, "People in videos". */
+        VideoPerson: {
+            /** @description Never a merged person. */
+            person_id: components["schemas"]["Id"];
+            person_name: string;
+            /** @enum {string} */
+            status: "probable" | "confirmed";
+            /**
+             * @description `same_folder_photos`: first found on the nearby photos. `human`: added by hand.
+             * @enum {string}
+             */
+            source: "same_folder_photos" | "human";
+            /** @description Nearby photos on which the person is confirmed, as last counted; for a decision, when it was made (0 if added by hand). */
+            photo_count: number;
+            /** @description Up to 10 of those photos, closest in time first. They may be hidden or gone since; clients skip those. */
+            evidence_asset_ids: components["schemas"]["Id"][];
+            /**
+             * Format: int64
+             * @description Null while probable.
+             */
+            decided_by: number | null;
+            /** Format: date-time */
+            decided_at: string | null;
         };
         /** @description One name recognised in a search. With several persons the name fits all of them and any one of them is enough ("Anna" when there are two Annas). To narrow it, the client lets the user pick one and puts that person in the filter `person_ids` instead of the name: it searches again for the `text` of the other names and `other_words`, separated by commas, or uses `queryAssets` if nothing is left. */
         SearchPerson: {
@@ -2413,7 +2517,7 @@ export interface components {
         /** @description An absolute folder path on the server: `D:\Photos`, `\\host\share\folder` (UNC), a mapped drive such as `Z:\Pics`, or `/share/Pics` when the server runs on Linux. `/` may be used for `\` on Windows. Relative paths, `..` parts, device paths and control characters are 422. */
         ServerPath: string;
         /**
-         * @description `everything`: every folder below the source, whatever its name (system and recycle folders such as `@Recycle` or `$RECYCLE.BIN` excepted, as everywhere). `year_folders`: only top-level folders named with a four-digit year from `first_year` on, with no upper limit; the first source (the earlier photo library) has this rule.
+         * @description `everything`: every folder below the source, whatever its name (system and recycle folders such as `@Recycle` or `$RECYCLE.BIN` excepted, as everywhere). `year_folders`: only top-level folders named with a four-digit year from `first_year` on, with no upper limit, or with a range of years `YYYY-YYYY` (four ASCII digits each, the second not earlier than the first) whose first year is from `first_year` on, and everything below them; no other top-level folder and no file directly in the source folder. The first source (the earlier photo library) has this rule. Files already imported from outside the scope are hidden, not deleted (see Hidden originals); a wider scope shows them again at once.
          * @default everything
          * @enum {string}
          */
@@ -2445,6 +2549,22 @@ export interface components {
              */
             removed_at: string | null;
             revision: components["schemas"]["Revision"];
+        };
+        SourceScopePreview: {
+            source_id: components["schemas"]["Id"];
+            scope: components["schemas"]["SourceScope"];
+            /** @description As asked. */
+            first_year: number | null;
+            /** @description The source's revision the counts were made for; pass it to updateSource. */
+            revision: components["schemas"]["Revision"];
+            /** @description Photos shown now that the new scope would hide. */
+            hide_images: number;
+            /** @description Videos shown now that the new scope would hide. */
+            hide_videos: number;
+            /** @description Photos hidden now by this source's scope that the new scope would show again. */
+            show_images: number;
+            /** @description Videos hidden now by this source's scope that the new scope would show again. */
+            show_videos: number;
         };
         SourceAdded: components["schemas"]["Source"] & {
             /** @description True if a removed source with this folder came back. */
@@ -2486,7 +2606,7 @@ export interface components {
              */
             removed_source_id: number | null;
         };
-        /** @description Fetch the top level of listFolders again (and listSources, for the admin). For `removed` and `restored` a `resync` (`source`) follows, as many photos were hidden or shown. No path is sent. */
+        /** @description Fetch the top level of listFolders again (and listSources, for the admin). For `removed` and `restored`, and for `updated` when a new scope hid or showed photos, a `resync` (`source`) follows, as many photos were hidden or shown. No path is sent. */
         SourceChangedEvent: {
             source_id: components["schemas"]["Id"];
             /** @enum {string} */
@@ -2591,7 +2711,7 @@ export interface components {
             queued: boolean;
         };
         /** @enum {string} */
-        JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "make_playback" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_groups" | "suggest_places" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
+        JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "make_playback" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_groups" | "suggest_places" | "borrow_from_photos" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
         /** @enum {string} */
         JobStatus: "queued" | "running" | "done" | "failed" | "cancelled";
         Job: {
@@ -2791,15 +2911,15 @@ export interface components {
             type?: "source.changed";
             data?: components["schemas"]["SourceChangedEvent"];
         });
-        /** @description `source`: a source was removed or came back, so many photos were hidden or shown. */
+        /** @description `source`: a source was removed or came back, or its scope changed, so many photos were hidden or shown. */
         ResyncEvent: {
             /** @enum {string} */
             reason: "bulk_change" | "scan" | "merge" | "source" | "events_lost";
         };
         AssetChangedEvent: {
             asset_ids: components["schemas"]["Id"][];
-            /** @description `playback`: `AssetSummary.playback` of these videos changed. Clients must ignore aspects they do not know. */
-            aspects: ("date" | "location" | "tags" | "faces" | "description" | "edits" | "files" | "previews" | "metadata" | "playback")[];
+            /** @description `playback`: `AssetSummary.playback` of these videos changed. `people`: the people of these videos changed (`probable_person_ids`, `AssetDetail.video_people`). Clients must ignore aspects they do not know. */
+            aspects: ("date" | "location" | "tags" | "faces" | "people" | "description" | "edits" | "files" | "previews" | "metadata" | "playback")[];
         };
         SetChangedEvent: {
             set_id: components["schemas"]["Id"];
@@ -3687,6 +3807,39 @@ export interface operations {
             422: components["responses"]["Invalid"];
         };
     };
+    bulkSetVideoPeople: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    asset_ids: components["schemas"]["Id"][];
+                    person_ids: components["schemas"]["Id"][];
+                    /** @enum {string} */
+                    action: "confirm" | "remove";
+                };
+            };
+        };
+        responses: {
+            /** @description Done. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkResult"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Invalid"];
+        };
+    };
     searchAssets: {
         parameters: {
             query?: never;
@@ -3879,6 +4032,36 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["Invalid"];
+        };
+    };
+    previewSourceScope: {
+        parameters: {
+            query: {
+                scope: components["schemas"]["SourceScope"];
+                /** @description Required with year_folders, refused with everything. */
+                first_year?: number;
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The counts. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceScopePreview"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             422: components["responses"]["Invalid"];
         };
     };

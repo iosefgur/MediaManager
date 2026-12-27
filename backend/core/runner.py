@@ -20,6 +20,7 @@ from backend.core.jobs import (
     JobError,
     LeaseLost,
     claim_jobs,
+    enqueue,
     fail_job,
     limit_claim,
 )
@@ -37,6 +38,7 @@ _CLEANUP_EVERY = 3600.0
 _HISTORY_CLEANUP_EVERY = 86400.0
 _CLUSTER_CHECK_EVERY = 6 * 3600.0
 _CLUSTER_FIRST_CHECK = 300.0
+_BORROW_EVERY = 24 * 3600.0  # `borrow_from_photos` for the whole library ("People in videos")
 
 
 def load_handlers(modules: tuple[str, ...] = HANDLER_MODULES) -> dict[str, Handler]:
@@ -76,6 +78,7 @@ class JobRunner:
         self._next_cleanup = 0.0
         self._next_history_cleanup = 0.0
         self._next_cluster_check = time.monotonic() + _CLUSTER_FIRST_CHECK
+        self._next_borrow = 0.0  # at start, then every 24 hours
 
     def on_notify(self, payload: str) -> None:
         if payload == "nas":
@@ -117,6 +120,7 @@ class JobRunner:
                 claimed = False
             await self._maybe_cleanup()
             await self._maybe_queue_clustering()
+            await self._maybe_queue_borrow()
             if claimed:
                 continue
             self._wake.clear()
@@ -255,6 +259,20 @@ class JobRunner:
                 log.info("cluster_faces queued")
         except Exception as exc:
             log.warning("grouping check failed (%s)", type(exc).__name__)
+
+    async def _maybe_queue_borrow(self) -> None:
+        """At start and every 24 hours: one `borrow_from_photos` job for every video. It catches what
+        the triggers do not (files moved, gone or shown, sources removed or back, faces detected again,
+        a missed job) and is the backfill of videos that were there before the rule existed."""
+        if time.monotonic() < self._next_borrow or "borrow_from_photos" not in self.handlers:
+            return
+        try:
+            async with self.engine.begin() as conn:
+                await enqueue(conn, "borrow_from_photos", "library")
+            self._next_borrow = time.monotonic() + _BORROW_EVERY
+        except Exception as exc:  # database down: try again at the next loop
+            log.warning("cannot queue borrow_from_photos (%s)", type(exc).__name__)
+            self._next_borrow = time.monotonic() + 60.0
 
     async def _maybe_clean_history(self) -> None:
         if time.monotonic() < self._next_history_cleanup:

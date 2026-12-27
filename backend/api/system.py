@@ -46,7 +46,7 @@ WEBSOCKET_ROLES = {"/events": "member"}  # checked in the socket itself, see doc
 JobType = Literal[
     "move_files", "undo_file_batch", "extract_metadata", "make_previews", "derive_tags", "write_xmp",
     "suggest_people", "suggest_groups", "suggest_places", "scan_library", "embed_text", "answer_question",
-    "detect_faces", "embed_image", "cluster_faces", "describe_image", "make_playback",
+    "detect_faces", "embed_image", "cluster_faces", "describe_image", "make_playback", "borrow_from_photos",
 ]
 JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]
 Cursor = Annotated[str | None, Query(max_length=2000)]

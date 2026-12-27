@@ -24,6 +24,7 @@ const asset = (id: number, over: Partial<AssetSummary> = {}): AssetSummary => ({
   read_error: null,
   is_favourite: false,
   rating: null,
+  probable_person_ids: [],
   ...over,
 });
 

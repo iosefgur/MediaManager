@@ -108,6 +108,9 @@ SUMMARY_COLUMNS = (
     " AS edit_version, (a.previews_at IS NOT NULL) AS previews_ready, a.read_error,"
     " CASE WHEN a.asset_type <> 'video' THEN NULL WHEN a.playback_at IS NOT NULL THEN 'ready'"
     " WHEN a.playback_error IS NOT NULL THEN 'failed' ELSE 'pending' END AS playback,"
+    " CASE WHEN a.asset_type = 'video' THEN ARRAY(SELECT vp.person_id FROM video_people vp"
+    " WHERE vp.asset_id = a.id AND vp.status = 'probable' ORDER BY vp.person_id)"
+    " ELSE CAST('{}' AS bigint[]) END AS probable_person_ids,"
     " coalesce(us.is_favourite, false) AS is_favourite, us.rating AS rating"
 )
 SUMMARY_JOIN = "LEFT JOIN user_asset_state us ON us.asset_id = a.id AND us.user_id = :uid"
@@ -119,6 +122,7 @@ def summary_dict(row) -> dict:
         "asset_type": row["asset_type"],
         "duration_ms": row["duration_ms"],
         "playback": row["playback"],
+        "probable_person_ids": list(row["probable_person_ids"]),
         "width": row["width"],
         "height": row["height"],
         "taken_at": None if row["taken_at"] is None else row["taken_at"].isoformat(),
@@ -189,6 +193,48 @@ async def _people_groups(conn: AsyncConnection, ids: list[int]) -> list[list[int
     )
     found = {r.req: list(r.ids) for r in rows}
     return [found.get(i, [i]) for i in dict.fromkeys(ids)]
+
+
+def person_condition(group: str, statuses: str = "ARRAY['confirmed']", *, videos: bool = True) -> str:
+    """The photo or video shows one of the people of `group` (a bind parameter holding a bigint[]):
+    a face with one of `statuses` (a bind parameter or a literal text[]) or, with `videos`, a video
+    in which one of them is confirmed or probable (a row of `video_people` that is not removed; guesses
+    count at once, whatever `statuses` say). docs/architecture.md, "People in videos".
+
+    Callers pass `videos=False` when `people_with_videos` found no such row for the group: the plain
+    face condition plans as a semi-join, the OR does not, so the common case keeps its speed."""
+    faces = (
+        f"EXISTS (SELECT 1 FROM faces fc WHERE fc.asset_id = a.id"
+        f" AND fc.person_id = ANY(CAST({group} AS bigint[]))"
+        f" AND fc.person_status = ANY(CAST({statuses} AS text[])))"
+    )
+    if not videos:
+        return faces
+    return (
+        f"({faces} OR (a.asset_type = 'video' AND EXISTS (SELECT 1 FROM video_people vp"
+        f" WHERE vp.asset_id = a.id AND vp.person_id = ANY(CAST({group} AS bigint[]))"
+        f" AND vp.status <> 'removed')))"
+    )
+
+
+async def people_with_videos(conn: AsyncConnection, groups: list[list[int]]) -> list[bool]:
+    """For each group of people: is one of them confirmed or probable in any video? One indexed
+    read (`video_people_person`), so the person conditions add the video part only where it can match."""
+    flat = sorted({i for g in groups for i in g})
+    if not flat:
+        return [False] * len(groups)
+    have = set(
+        (
+            await conn.execute(
+                text(
+                    "SELECT DISTINCT v.person_id FROM video_people v"
+                    " WHERE v.person_id = ANY(CAST(:ids AS bigint[])) AND v.status <> 'removed'"
+                ),
+                {"ids": flat},
+            )
+        ).scalars()
+    )
+    return [any(i in have for i in g) for g in groups]
 
 
 async def build_where(
@@ -265,12 +311,9 @@ async def build_where(
         groups = dict(zip(dict.fromkeys(every), await _people_groups(conn, every), strict=True))
         singles = [groups[i] for i in dict.fromkeys(f.person_ids or [])]
         entries = [sorted({m for i in entry for m in groups[i]}) for entry in f.person_any or []]
-        for n, group in enumerate(singles + entries):
-            where.append(
-                f"EXISTS (SELECT 1 FROM faces fc WHERE fc.asset_id = a.id"
-                f" AND fc.person_id = ANY(CAST(:pg{n} AS bigint[]))"
-                f" AND fc.person_status = ANY(CAST(:person_status AS text[])))"
-            )
+        wanted = singles + entries
+        for n, (group, videos) in enumerate(zip(wanted, await people_with_videos(conn, wanted), strict=True)):
+            where.append(person_condition(f":pg{n}", ":person_status", videos=videos))
             p[f"pg{n}"] = group
     if f.face_cluster_id is not None:
         await check_face_cluster(conn, f.face_cluster_id, lock=lock_cluster)

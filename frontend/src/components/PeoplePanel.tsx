@@ -18,6 +18,7 @@ import { useAutoRetry } from '../data/autoRetry';
 import { decideFaces } from '../data/people';
 import { personNames } from '../data/personNames';
 import { useRemote } from '../data/useRemote';
+import { personCountParts, personCountsText } from '../lib/personCounts';
 import { t } from '../i18n/strings';
 import { bulkResultText, facesText, groupsText, leadingSuggested, pickOf, strongMatches, pickRange, reconcile, runBulk, summarize, type BulkItem, type BulkResult, type GroupPick } from '../lib/groupBulk';
 import { focusIndexAfter, pickAnchor, rowInView, scrollTargetAfterChange } from '../lib/listAnchor';
@@ -1801,9 +1802,12 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
       <h3 dir="auto" className="person-title">
         {person.name}
       </h3>
+      <p className="meta" data-testid="person-counts" dir="auto">
+        {personCountsText(person)}
+      </p>
       <div className="row wrap">
-        <button type="button" className="primary" data-testid="person-show" disabled={person.photo_count === 0} onClick={() => showPerson(person.id)}>
-          {t('peopleShowPhotosN', { count: person.photo_count })}
+        <button type="button" className="primary" data-testid="person-show" disabled={person.photo_count === 0 && (person.video_count ?? 0) === 0} onClick={() => showPerson(person.id)}>
+          {t('peopleShowPhotosN', { count: person.photo_count + (person.video_count ?? 0) })}
         </button>
         <button type="button" data-testid="person-rename" onClick={() => setDialog('rename')}>
           {t('peopleRename')}
@@ -2014,9 +2018,14 @@ function PeopleList({ onOpen, onOpenUnknown, reloadKey, lastId }: { onOpen: (p: 
               <span dir="auto" className="name">
                 {p.name}
               </span>
-              <span className="count" title={t('peopleCount', { count: p.confirmed_count })}>
+              <span className="count" title={personCountsText(p)}>
                 {p.confirmed_count}
               </span>
+              {(p.video_count ?? 0) > 0 && (
+                <span className="counts" data-testid="person-video-counts" dir="auto">
+                  {[personCountParts(p).videos, personCountParts(p).probable].filter(Boolean).join(', ')}
+                </span>
+              )}
               {p.suggested_count > 0 && (
                 <span className="badge" title={t('peopleSuggested', { count: p.suggested_count })}>
                   {p.suggested_count}

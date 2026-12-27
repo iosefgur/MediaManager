@@ -20,7 +20,7 @@ from typing import Any, BinaryIO
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from .paths import ORIGINALS_DIR, year_index
+from .paths import ORIGINALS_DIR, is_range_name, year_index
 
 log = logging.getLogger("mm.sync.metadata")
 
@@ -175,10 +175,13 @@ def looks_like_clock_reset(dt: datetime, folder_year: int | None) -> bool:
 
 def folder_year_of(relative_path: str) -> int | None:
     """The year of the first four-digit folder of a path (the file name is not a folder). In a
-    source of year folders that is always the first folder."""
+    source of year folders that is always the first folder. A range folder (`2002-2003`) stands for
+    several years and gives none: None."""
     folders = relative_path.split("/")[:-1]
     i = year_index(folders)
-    return int(folders[i]) if i is not None else None
+    if i is None or is_range_name(folders[i]):
+        return None
+    return int(folders[i])
 
 
 _NAME_DATE = re.compile(
@@ -233,8 +236,8 @@ def date_from_folders(relative_path: str, now: datetime) -> tuple[datetime, str]
                     best = (dt, "day" if d else "month")
     if best:
         return best
-    if yi is None:
-        return None
+    if yi is None or is_range_name(comps[yi]):
+        return None  # no year, or several: the folders below say no month or day
     year = int(comps[yi])
     if year < MIN_YEAR:
         return None

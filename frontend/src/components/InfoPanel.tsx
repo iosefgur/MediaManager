@@ -2,8 +2,9 @@ import { api, call } from '../api/client';
 import { errorMessage } from '../api/errors';
 import { useState } from 'react';
 
-import type { AssetDetail, AssetTag, Face, Person, Tag } from '../api/types';
+import type { AssetDetail, AssetTag, Face, Person, Tag, VideoPerson } from '../api/types';
 import { decideFaces } from '../data/people';
+import { rejectNearbyPlace, setVideoPeople, type VideoPeopleAction } from '../data/videoPeople';
 import { t, type StringKey } from '../i18n/strings';
 import { baseName, formatBytes, formatTaken } from '../lib/format';
 import { formatDuration } from '../lib/video';
@@ -111,6 +112,66 @@ function FacesSection({ faces, onChanged }: { faces: Face[]; onChanged: () => vo
   );
 }
 
+/** The people of a video: guesses from nearby photos with Yes / No per name, confirmed people, and adding one by hand. */
+export function VideoPeopleSection({ assetId, people, onChanged }: { assetId: number; people: VideoPerson[]; onChanged: () => void }) {
+  const [adding, setAdding] = useState(false);
+  const probable = people.filter((p) => p.status === 'probable');
+  const confirmed = people.filter((p) => p.status === 'confirmed');
+
+  async function run(personId: number, action: VideoPeopleAction) {
+    try {
+      await setVideoPeople([assetId], [personId], action);
+    } catch (e) {
+      toastError(errorMessage(e));
+    }
+    onChanged();
+  }
+
+  return (
+    <section data-testid="info-video-people">
+      <h3>{t('infoPeople')}</h3>
+      {probable.length > 0 && (
+        <div data-testid="info-probably">
+          <p className="meta">{t('infoProbably')}</p>
+          <ul className="chips probable-list">
+            {probable.map((p) => (
+              <li key={p.person_id} className="tag unconfirmed" data-testid="info-probable-person" data-person-id={p.person_id}>
+                <span dir="auto" className="tag-name">
+                  {p.person_name}
+                </span>
+                <button type="button" className="chip-btn" data-testid="probable-yes" aria-label={t('videoPersonConfirm', { name: p.person_name })} title={t('videoPersonConfirm', { name: p.person_name })} onClick={() => void run(p.person_id, 'confirm')}>
+                  ✓
+                </button>
+                <button type="button" className="chip-btn" data-testid="probable-no" aria-label={t('videoPersonRemove', { name: p.person_name })} title={t('videoPersonRemove', { name: p.person_name })} onClick={() => void run(p.person_id, 'remove')}>
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {confirmed.length > 0 && (
+        <ul className="chips tags">
+          {confirmed.map((p) => (
+            <li key={p.person_id} className="tag" data-testid="info-confirmed-person" data-person-id={p.person_id}>
+              <span dir="auto" className="tag-name">
+                {p.person_name}
+              </span>
+              <button type="button" className="chip-btn" data-testid="confirmed-remove" aria-label={t('videoPersonRemoveConfirmed', { name: p.person_name })} title={t('videoPersonRemoveConfirmed', { name: p.person_name })} onClick={() => void run(p.person_id, 'remove')}>
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <button type="button" className="link" data-testid="video-person-add" onClick={() => setAdding(true)}>
+        {t('videoPersonAdd')}
+      </button>
+      {adding && <PersonPicker title={t('videoPersonPick')} allowCreate={false} onPick={(p: Person) => run(p.id, 'confirm')} onClose={() => setAdding(false)} />}
+    </section>
+  );
+}
+
 interface Props {
   asset: AssetDetail;
   onChanged: () => void;
@@ -125,6 +186,15 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
     } catch (e) {
       toastError(errorMessage(e));
     }
+  }
+
+  async function rejectPlace() {
+    try {
+      await rejectNearbyPlace(asset.id);
+    } catch (e) {
+      toastError(errorMessage(e));
+    }
+    onChanged();
   }
 
   const folders = useNames((s) => s.folders);
@@ -189,6 +259,11 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
               {t(`loc_${loc.source}` as StringKey)}
               {loc.is_approximate ? `, ${t('infoApproximate')}` : ''}
             </p>
+            {loc.source === 'same_folder_photos' && (
+              <button type="button" className="link" data-testid="reject-nearby-place" title={t('locNotThisPlaceHelp')} onClick={() => void rejectPlace()}>
+                {t('locNotThisPlace')}
+              </button>
+            )}
           </>
         ) : (
           <p className="meta">{t('infoLocationUnknown')}</p>
@@ -244,6 +319,8 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
           <p className="meta">{t('duplicateFiles', { count: asset.files.length })}</p>
         </section>
       )}
+
+      {asset.asset_type === 'video' && <VideoPeopleSection assetId={asset.id} people={asset.video_people ?? []} onChanged={onChanged} />}
 
       {asset.faces.length > 0 && <FacesSection faces={asset.faces} onChanged={onChanged} />}
     </aside>

@@ -53,14 +53,15 @@ async def list_folders(user: User, engine: Engine, parent_id: QueryId = None) ->
             row = (
                 await conn.execute(
                     text(
-                        "SELECT f.in_originals, s.removed_at IS NOT NULL AS removed FROM folders f"
+                        "SELECT f.in_originals, s.removed_at IS NOT NULL AS removed,"
+                        " (NOT f.in_scope AND f.parent_id IS NOT NULL) AS out_of_scope FROM folders f"
                         " JOIN sources s ON s.id = f.source_id WHERE f.id = :id"
                     ),
                     {"id": parent_id},
                 )
             ).first()
             # a hidden folder, or one of a removed source, does not exist for clients
-            if row is None or row.in_originals or row.removed:
+            if row is None or row.in_originals or row.removed or row.out_of_scope:
                 raise ApiError(404, "not_found", "no such folder")
         rows = await conn.execute(
             text("SELECT * FROM folder_children(:p) ORDER BY lower(name), id"), {"p": parent_id}
@@ -171,7 +172,7 @@ async def move_files(body: MoveBody, user: User, engine: Engine, settings: Confi
                 await conn.execute(
                     text(
                         "SELECT id, source_id FROM folders WHERE id = ANY(CAST(:ids AS bigint[]))"
-                        " AND NOT in_originals"
+                        " AND NOT in_originals AND (in_scope OR parent_id IS NULL)"
                         " AND source_id IN (SELECT id FROM sources WHERE removed_at IS NULL)"
                     ),
                     {"ids": [m.folder_id for m in body.moves]},
@@ -286,13 +287,15 @@ async def create_folder(body: CreateFolderBody, user: User, engine: Engine, sett
             await conn.execute(
                 text(
                     "SELECT f.id, f.relative_path, f.in_originals, f.source_id, s.removed_at, s.path,"
+                    " (NOT f.in_scope AND f.parent_id IS NOT NULL) AS out_of_scope,"
                     " s.output_dir, s.scope, s.first_year FROM folders f"
                     " JOIN sources s ON s.id = f.source_id WHERE f.id = :i"
                 ),
                 {"i": body.parent_id},
             )
         ).mappings().first()
-        if parent is None or parent["in_originals"] or parent["removed_at"] is not None:
+        if (parent is None or parent["in_originals"] or parent["removed_at"] is not None
+                or parent["out_of_scope"]):
             raise ApiError(404, "not_found", "no such folder")
         if (
             parent["relative_path"] == ""

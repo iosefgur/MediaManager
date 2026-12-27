@@ -29,10 +29,14 @@ from backend.api.common import (
     PageLimit,
     PathId,
     Revision,
+    abandon_change,
     audit,
+    begin_change,
     decode_cursor,
     encode_cursor,
+    end_change,
     fingerprint,
+    hidden_asset,
     visible_asset,
 )
 from backend.api.errors import ApiError
@@ -82,6 +86,13 @@ fr AS MATERIALIZED (
   SELECT * FROM fr0 f
   WHERE EXISTS (SELECT 1 FROM asset_files lf WHERE lf.asset_id = f.asset_id
                 AND lf.status = 'present' AND {visible_file('lf')})),
+-- The videos the people are confirmed or probable in (rows of video_people that are not removed), with
+-- the same visible-file rule. A few hundred rows: at most one per video and person.
+vr AS MATERIALIZED (
+  SELECT v.person_id, v.asset_id, v.status FROM video_people v
+  WHERE v.person_id IN (SELECT id FROM grp) AND v.status <> 'removed'
+    AND EXISTS (SELECT 1 FROM asset_files lf WHERE lf.asset_id = v.asset_id
+                AND lf.status = 'present' AND {visible_file('lf')})),
 counts AS (
   SELECT person_id,
     count(*) FILTER (WHERE person_status = 'confirmed' AND active) AS confirmed_count,
@@ -100,16 +111,26 @@ photo_counts AS (
     SELECT g.root, fr.asset_id
     FROM grp g JOIN fr ON fr.person_id = g.id AND fr.person_status = 'confirmed'
     GROUP BY g.root, fr.asset_id) d
+  GROUP BY root),
+-- Videos once per surviving person; only probable when no merged person is confirmed in it.
+video_counts AS (
+  SELECT root, count(*) AS n, count(*) FILTER (WHERE NOT confirmed) AS probable FROM (
+    SELECT g.root, vr.asset_id, bool_or(vr.status = 'confirmed') AS confirmed
+    FROM grp g JOIN vr ON vr.person_id = g.id
+    GROUP BY g.root, vr.asset_id) d
   GROUP BY root)
 SELECT p.id, p.name, p.revision, p.merged_into_id,
   coalesce(p.cover_face_id, cv.id) AS cover_face_id,
   coalesce(c.confirmed_count, 0) AS confirmed_count,
   coalesce(c.suggested_count, 0) AS suggested_count,
-  coalesce(pc.n, 0) AS photo_count
+  coalesce(pc.n, 0) AS photo_count,
+  coalesce(vc.n, 0) AS video_count,
+  coalesce(vc.probable, 0) AS probable_video_count
 FROM persons p
 LEFT JOIN counts c ON c.person_id = p.id
 LEFT JOIN covers cv ON cv.person_id = p.id
 LEFT JOIN photo_counts pc ON pc.root = p.id
+LEFT JOIN video_counts vc ON vc.root = p.id
 """
 
 
@@ -121,6 +142,8 @@ def person_dict(row) -> dict:
         "confirmed_count": row["confirmed_count"],
         "suggested_count": row["suggested_count"],
         "photo_count": row["photo_count"],
+        "video_count": row["video_count"],
+        "probable_video_count": row["probable_video_count"],
         "revision": row["revision"],
     }
 
@@ -268,6 +291,7 @@ async def delete_person(id: PathId, revision: RevisionParam, user: User, engine:
                 text(
                     "SELECT EXISTS (SELECT 1 FROM faces WHERE person_id = :id"
                     " AND person_status = 'confirmed')"
+                    " OR EXISTS (SELECT 1 FROM video_people WHERE person_id = :id AND status = 'confirmed')"
                     " OR EXISTS (SELECT 1 FROM ai_facts WHERE person_id = :id)"
                     " OR EXISTS (SELECT 1 FROM persons WHERE merged_into_id = :id)"
                 ),
@@ -275,8 +299,17 @@ async def delete_person(id: PathId, revision: RevisionParam, user: User, engine:
             )
         ).scalar_one()
         if in_use:
-            raise ApiError(409, "person_in_use", "faces, facts or merged people refer to this person")
-        # Only suggestions are left. They go, and so do the answers "not this person".
+            raise ApiError(409, "person_in_use", "faces, videos, facts or merged people refer to this person")
+        # Only suggestions are left. They go, and so do the answers "not this person". So do the
+        # guesses and removals in videos (the foreign key cascades); the videos are told.
+        videos = list(
+            (
+                await conn.execute(
+                    text("SELECT asset_id FROM video_people WHERE person_id = :id ORDER BY asset_id"),
+                    {"id": id},
+                )
+            ).scalars()
+        )
         await conn.execute(
             text(
                 "UPDATE faces SET person_id = NULL, person_status = 'none', match_score = NULL"
@@ -289,6 +322,7 @@ async def delete_person(id: PathId, revision: RevisionParam, user: User, engine:
         await conn.execute(text("DELETE FROM persons WHERE id = :id"), {"id": id})
         await audit(conn, user.id, "person.delete", "person", id)
         await publish(conn, "person.changed", {"person_id": id, "merged_into_id": None, "deleted": True})
+        await publish_asset_changes(conn, videos, ["people"])
 
     await run_transaction(engine, work)
     return Response(status_code=204)
@@ -341,6 +375,112 @@ async def merge_person(id: PathId, body: MergeBody, user: User, engine: Engine) 
         await _announce_person(conn, body.into_person_id)
         await publish(conn, "resync", {"reason": "merge"})
         return await _load_person(conn, body.into_person_id)
+
+    return await run_transaction(engine, work)
+
+
+# ---------------------------------------------------------------- People in videos
+
+
+class BulkVideoPeopleBody(Body):
+    asset_ids: Annotated[list[Id], Field(min_length=1, max_length=1000)]
+    person_ids: Annotated[list[Id], Field(min_length=1, max_length=20)]
+    action: Literal["confirm", "remove"]
+
+
+# A decision is a row of `video_people` with `decided_by`: it replaces a guess or the other decision
+# and keeps the row's source, photo count and evidence ("a decision freezes them"). A person who was
+# not listed gets a row of source `human`. A row that already has the status is left alone (and not
+# returned), so the journal and the counts hold only real changes.
+_DECIDE_VIDEO_PEOPLE = """
+INSERT INTO video_people AS vp (asset_id, person_id, source, status, decided_by, decided_at)
+SELECT a, p, 'human', :status, :u, clock_timestamp()
+FROM unnest(CAST(:aids AS bigint[])) AS a CROSS JOIN unnest(CAST(:pids AS bigint[])) AS p
+ON CONFLICT ON CONSTRAINT video_people_pkey DO UPDATE
+  SET status = EXCLUDED.status, decided_by = EXCLUDED.decided_by, decided_at = EXCLUDED.decided_at
+  WHERE vp.status <> EXCLUDED.status
+RETURNING vp.asset_id, vp.person_id
+"""
+
+
+@router.post("/assets/bulk-video-people", operation_id="bulkSetVideoPeople", **role("member"))
+async def bulk_set_video_people(body: BulkVideoPeopleBody, user: User, engine: Engine) -> dict:
+    aids = sorted(set(body.asset_ids))
+    pids = sorted(set(body.person_ids))
+
+    async def work(conn: AsyncConnection) -> dict:
+        found = {
+            r.id: r
+            for r in await conn.execute(
+                text(
+                    f"SELECT a.id, a.asset_type, {hidden_asset('a')} AS hidden FROM assets a"
+                    " WHERE a.id = ANY(CAST(:ids AS bigint[]))"
+                ),
+                {"ids": aids},
+            )
+        }
+        lost = [i for i in aids if i not in found or found[i].hidden]
+        if lost:
+            raise ApiError(404, "not_found", "unknown or hidden video", {"asset_ids": lost})
+        # Share-locked, so a merge cannot move a person between this check and the insert.
+        people = {
+            r.id: r.merged_into_id
+            for r in await conn.execute(
+                text(
+                    "SELECT id, merged_into_id FROM persons WHERE id = ANY(CAST(:ids AS bigint[]))"
+                    " ORDER BY id FOR SHARE"
+                ),
+                {"ids": pids},
+            )
+        }
+        unknown = [i for i in pids if i not in people]
+        if unknown:
+            raise ApiError(404, "not_found", "unknown person", {"person_ids": unknown})
+        photos = [i for i in aids if found[i].asset_type != "video"]
+        if photos:
+            raise ApiError(409, "not_a_video", "these are photos, not videos", {"asset_ids": photos})
+        for pid in pids:
+            if people[pid] is not None:
+                root = (
+                    await conn.execute(
+                        text(
+                            "WITH RECURSIVE up(id, next, depth) AS (SELECT id, merged_into_id, 0"
+                            " FROM persons WHERE id = :id UNION ALL SELECT p.id, p.merged_into_id,"
+                            " up.depth + 1 FROM up JOIN persons p ON p.id = up.next WHERE up.depth < 50)"
+                            " SELECT id FROM up WHERE next IS NULL"
+                        ),
+                        {"id": pid},
+                    )
+                ).scalar_one_or_none()
+                raise ApiError(
+                    409, "person_merged", "this person was merged into another",
+                    {"person_id": pid, "merged_into_id": root or people[pid]},
+                )
+
+        status = "confirmed" if body.action == "confirm" else "removed"
+        change_id = await begin_change(
+            conn, user.id, "video_people." + body.action, "asset", None, "video_people",
+            {"videos": len(aids), "people": len(pids)},
+        )
+        # The lock of the background rule, so the two never interleave (before the first row is read).
+        await conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('borrow_from_photos', 0))"))
+        rows = (
+            await conn.execute(
+                text(_DECIDE_VIDEO_PEOPLE),
+                {"status": status, "u": user.id, "aids": aids, "pids": pids},
+            )
+        ).all()
+        matched = len(aids) * len(pids)
+        if not rows:
+            await abandon_change(conn)
+            return {"matched": matched, "changed": 0, "skipped": matched, "change_id": None}
+        await end_change(conn)
+        await publish_asset_changes(conn, sorted({r.asset_id for r in rows}), ["people"])
+        for person_id in sorted({r.person_id for r in rows}):
+            await _announce_person(conn, person_id)
+        return {
+            "matched": matched, "changed": len(rows), "skipped": matched - len(rows), "change_id": change_id,
+        }
 
     return await run_transaction(engine, work)
 

@@ -377,16 +377,50 @@ describe('Sources tab', () => {
     await waitFor(() => expect(screen.getAllByTestId('source-row')).toHaveLength(1));
   }
 
-  it('renames and changes the scope, sending only what changed with the revision', async () => {
+  const preview = (extra: Record<string, number> = {}) => ({ source_id: 2, scope: 'year_folders', first_year: 2000, revision: 10, hide_images: 6238, hide_videos: 412, show_images: 0, show_videos: 0, ...extra });
+  function withPreview(p: unknown) {
+    get.mockImplementation((path: string) => path === '/sources' ? ok({ items: [source(2, 'Family', { revision: 9 })] }) : path === '/sources/{id}/scope-preview' ? ok(p) : ok({}));
+  }
+
+  it('renames and changes the scope: shows what is hidden, then saves with the previewed revision', async () => {
     patch.mockReturnValue(ok({ ...source(2, 'Family 2'), restored: false, job_id: 8 }));
-    await withSource();
+    withPreview(preview());
+    openTab();
+    await waitFor(() => expect(screen.getAllByTestId('source-row')).toHaveLength(1));
     fireEvent.click(screen.getByTestId('source-edit'));
     fireEvent.change(screen.getByTestId('source-name'), { target: { value: 'Family 2' } });
     fireEvent.click(screen.getByTestId('scope-years'));
     fireEvent.change(screen.getByTestId('scope-first-year'), { target: { value: '2000' } });
+    await waitFor(() => expect(screen.getByTestId('scope-counts')).toHaveTextContent('This hides 6,238 photos and 412 videos.'));
+    expect(get).toHaveBeenCalledWith('/sources/{id}/scope-preview', expect.objectContaining({ params: { path: { id: 2 }, query: { scope: 'year_folders', first_year: 2000 } } }));
     fireEvent.click(screen.getByTestId('source-save'));
     await waitFor(() => expect(patch).toHaveBeenCalled());
-    expect(patch).toHaveBeenCalledWith('/sources/{id}', { params: { path: { id: 2 } }, body: { revision: 9, name: 'Family 2', scope: 'year_folders', first_year: 2000 } });
+    expect(patch).toHaveBeenCalledWith('/sources/{id}', { params: { path: { id: 2 } }, body: { revision: 10, name: 'Family 2', scope: 'year_folders', first_year: 2000 } });
+  });
+
+  it('says what a wider scope shows again, and "no change" for zero', async () => {
+    get.mockImplementation((path: string) => path === '/sources' ? ok({ items: [source(2, 'Family', { revision: 9, scope: 'year_folders', first_year: 2000 })] }) : ok(preview({ hide_images: 0, hide_videos: 0, show_images: 120, show_videos: 3 })));
+    openTab();
+    await waitFor(() => expect(screen.getAllByTestId('source-row')).toHaveLength(1));
+    fireEvent.click(screen.getByTestId('source-edit'));
+    fireEvent.click(screen.getByTestId('scope-everything'));
+    await waitFor(() => expect(screen.getByTestId('scope-counts')).toHaveTextContent('This shows 120 photos and 3 videos again.'));
+  });
+
+  it('counts again after a conflict and explains a running check', async () => {
+    patch.mockReturnValueOnce(fail('conflict', 409)).mockReturnValueOnce(fail('already_running', 409));
+    withPreview(preview());
+    openTab();
+    await waitFor(() => expect(screen.getAllByTestId('source-row')).toHaveLength(1));
+    fireEvent.click(screen.getByTestId('source-edit'));
+    fireEvent.click(screen.getByTestId('scope-years'));
+    fireEvent.change(screen.getByTestId('scope-first-year'), { target: { value: '2000' } });
+    await waitFor(() => expect(screen.getByTestId('scope-counts')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('source-save'));
+    await waitFor(() => expect(screen.getByTestId('source-error')).toHaveTextContent('changed meanwhile'));
+    await waitFor(() => expect(screen.getByTestId('scope-counts')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('source-save'));
+    await waitFor(() => expect(screen.getByTestId('source-error')).toHaveTextContent('running or waiting'));
   });
 
   it('points a source at a new path with a warning, and shows a refusal', async () => {

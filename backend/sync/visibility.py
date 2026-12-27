@@ -1,8 +1,9 @@
 """Hidden photos (docs/architecture.md, "Hidden originals" and "Sources").
 
 A file is visible when it is not in an `[Originals]` folder (`asset_files.in_originals`, a generated
-column: nothing here ever writes it) and its source is in use (not removed). A photo is hidden when
-it has files and none of them is visible. Hidden photos still get `extract_metadata` and
+column: nothing here ever writes it), its source is in use (not removed) and its folder is in the
+source's scope (`folders.in_scope`, kept by the database: nothing here ever writes it either). A
+photo is hidden when it has files and none of them is visible. Hidden photos still get `extract_metadata` and
 `make_previews`, but no AI job and no suggestion job: an original is a near-copy of its edited photo
 and would double faces, people counts and questions.
 
@@ -30,13 +31,14 @@ def visible_file_sql(alias: str = "f") -> str:
     this package; docs/architecture.md "Sources")."""
     return (
         f"(NOT {alias}.in_originals AND {alias}.source_id IN "  # noqa: S608
-        "(SELECT id FROM sources WHERE removed_at IS NULL))"
+        "(SELECT id FROM sources WHERE removed_at IS NULL) "
+        f"AND {alias}.folder_id NOT IN (SELECT id FROM folders WHERE NOT in_scope))"
     )
 
 
 async def is_hidden(conn: AsyncConnection, asset_id: int) -> bool:
-    """True if the photo has files and none is visible: all are in `[Originals]` folders or in a
-    removed source (any status)."""
+    """True if the photo has files and none is visible: all are in `[Originals]` folders, in a
+    removed source or in a folder out of the source's scope (any status)."""
     sql = f"""SELECT EXISTS (SELECT 1 FROM asset_files WHERE asset_id = :a)
                 AND NOT EXISTS (
                     SELECT 1 FROM asset_files f WHERE f.asset_id = :a AND {visible_file_sql("f")})"""  # noqa: S608

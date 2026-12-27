@@ -20,6 +20,7 @@ const asset = (id: number, taken_at: string | null): AssetSummary => ({
   read_error: null,
   is_favourite: false,
   rating: null,
+  probable_person_ids: [],
 });
 
 describe('filter', () => {

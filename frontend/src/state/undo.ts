@@ -1,8 +1,8 @@
 import { create } from 'zustand';
 
 /**
- * Room for a shared undo/redo stack (edits and file operations). It is not connected to the server
- * yet: nothing pushes to it, and the header shows its buttons only once `enabled` is true.
+ * The shared undo/redo stack. The header shows its buttons once `enabled` is true, which the first
+ * server change (`pushServerChange`) does.
  */
 export interface UndoEntry {
   label: string;
@@ -37,3 +37,20 @@ export const useUndo = create<UndoState>((set, get) => ({
     set((s) => ({ redoStack: s.redoStack.slice(0, -1), undoStack: [...s.undoStack, entry] }));
   },
 }));
+
+/**
+ * Puts an edit the server can undo (`undoChange` with the `change_id`) on the stack. Undo sends the
+ * change_id; redo sends the original request again, which returns a new change_id for the next undo.
+ */
+export function pushServerChange(label: string, changeId: number, resend: () => Promise<number | null | undefined>, run: (id: number) => Promise<void>): void {
+  let id = changeId;
+  useUndo.setState({ enabled: true });
+  useUndo.getState().push({
+    label,
+    undo: () => run(id),
+    async redo() {
+      const next = await resend();
+      if (typeof next === 'number') id = next;
+    },
+  });
+}

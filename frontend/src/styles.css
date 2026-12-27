@@ -716,3 +716,11 @@ html.busy-progress, html.busy-progress * { cursor: progress !important; }
 .viewer-play .playback-notice .video-note { font-size: 1.1em; }
 .viewer-video { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; object-fit: contain; background: #000; z-index: 2; }
 @media (forced-colors: active) { .cell.video::after { border-color: CanvasText; } }
+
+/* A video listed only because a person is probably in it: a small "?" apart from the play button. */
+.guess-mark { position: absolute; z-index: 2; inset-block-start: 3px; inset-inline-start: 3px; inline-size: 1.25em; block-size: 1.25em; border-radius: 50%; display: grid; place-items: center; background: rgba(0, 0, 0, 0.7); color: #ffd166; border: 1px solid #ffd166; font-size: 0.7em; font-weight: 700; line-height: 1; pointer-events: none; }
+.cell:hover .guess-mark, .cell.selected .guess-mark, .cell.active .guess-mark { inset-block-start: 32px; } /* the select circle takes the corner */
+.cell.crowded:hover .guess-mark, .cell.crowded.selected .guess-mark, .cell.crowded.active .guess-mark { inset-block-start: auto; inset-block-end: 3px; }
+.film-item .guess-mark { font-size: 0.6em; }
+.person-row .counts { display: block; font-size: 0.8em; opacity: 0.75; }
+.info .probable-list { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 4px; }
