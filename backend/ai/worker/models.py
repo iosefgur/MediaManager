@@ -26,7 +26,7 @@ import onnxruntime as ort
 from PIL import Image, UnidentifiedImageError
 from tokenizers import Tokenizer
 
-from backend.ai.worker import clustering
+from backend.ai.worker import clustering, tracks
 from backend.ai.worker.config import Config
 from backend.ai.worker.errors import ImageUnreadable
 
@@ -150,6 +150,46 @@ class FaceEngine:
         return out
 
 
+    def video_faces(self, image: Image.Image) -> list[dict]:
+        """Faces of one video frame for the video method: the photo recipe, plus the video-only filters.
+
+        Each entry: `box`, `detection_score`, `embedding` as for photos, and `px` (shorter side of the
+        box in pixels) and `sharp` (variance of the Laplacian of the face, 64 x 64 grey). Faces too
+        small or too blurry are left out (`tracks.MIN_FACE_PIXELS`, `tracks.MIN_SHARPNESS`)."""
+        rgb = np.asarray(image)
+        height, width = rgb.shape[:2]
+        out: list[dict] = []
+        for score, box, points in self.detect(rgb):
+            x1, y1 = max(0.0, float(box[0])), max(0.0, float(box[1]))
+            x2, y2 = min(float(width), float(box[2])), min(float(height), float(box[3]))
+            px = min(x2 - x1, y2 - y1)
+            if px < max(MIN_FACE_PIXELS, tracks.MIN_FACE_PIXELS):
+                continue
+            grey = cv2.cvtColor(rgb[int(y1) : max(int(y2), int(y1) + 1), int(x1) : max(int(x2), int(x1) + 1)],
+                                cv2.COLOR_RGB2GRAY)
+            sharp = float(cv2.Laplacian(cv2.resize(grey, (64, 64), interpolation=cv2.INTER_AREA),
+                                        cv2.CV_64F).var())
+            if sharp < tracks.MIN_SHARPNESS:
+                continue
+            emb = self.embed(rgb, points)
+            if emb is None:
+                continue
+            out.append(
+                {
+                    "box": {
+                        "x": x1 / width, "y": y1 / height, "w": (x2 - x1) / width, "h": (y2 - y1) / height,
+                    },
+                    "detection_score": min(1.0, max(0.0, float(score))),
+                    "embedding": np.round(emb, 8).tolist(),
+                    "px": px,
+                    "sharp": sharp,
+                }
+            )
+            if len(out) == MAX_FACES:
+                break
+        return out
+
+
 class Siglip2:
     def __init__(self, model_dir: Path, threads: int) -> None:
         self.base = model_dir / "siglip2"
@@ -224,6 +264,14 @@ class OnnxModels:
     def detect_faces(self, image: bytes) -> list[dict]:
         assert self.face is not None
         return self.face.faces(decode(image))
+
+    def detect_video_frame(self, image: bytes) -> list[dict]:
+        """Candidate faces of one frame (see `FaceEngine.video_faces`)."""
+        assert self.face is not None
+        return self.face.video_faces(decode(image))
+
+    def build_tracks(self, candidates: list[dict]) -> list[dict]:
+        return tracks.build_tracks(candidates)
 
     def embed_image(self, image: bytes) -> list[float]:
         return self.siglip.image_vector(decode(image))

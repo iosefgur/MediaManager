@@ -777,6 +777,11 @@ const en = {
   pickPersonLoadFailed: 'The people could not be loaded, so nobody can be added now.',
   faceOutdated: 'Some faces changed meanwhile and were skipped. The list was reloaded.',
   infoFacesTitle: 'People in this photo',
+  infoFacesVideoTitle: 'Faces seen in this video',
+  facePlayFrom: 'Play from {time}',
+  facePlayFromHint: 'Play the video from the moment this face appears',
+  faceFromVideo: 'From a video, at {time}',
+  faceFromVideoBadge: 'Video',
   // List title bar and navigation
   err_asset_not_in_list: 'That photo is not in this list.',
   err_server_too_old: 'The server is older than this app and cannot page through the list in both directions. Update the server.',

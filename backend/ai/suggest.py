@@ -28,6 +28,7 @@ from backend.core.jobs import JobContext, JobError
 log = logging.getLogger(__name__)
 
 DEFAULT_MATCH_MIN = 0.50
+DEFAULT_VIDEO_MATCH_MIN = 0.55
 ASSET_NEIGHBOURS = 20
 PERSON_SOURCE_BATCH = 500  # confirmed faces of a person read per round; all of them are used
 PERSON_NEIGHBOURS = 50
@@ -42,6 +43,16 @@ def match_min() -> float:
     except ValueError:
         return DEFAULT_MATCH_MIN
     return value if -1.0 <= value <= 1.0 else DEFAULT_MATCH_MIN
+
+
+def video_match_min() -> float:
+    """`MM_VIDEO_FACE_MATCH_MIN`: cosine similarity needed for a suggestion on a face of a video."""
+    raw = os.environ.get("MM_VIDEO_FACE_MATCH_MIN")
+    try:
+        value = float(raw) if raw else DEFAULT_VIDEO_MATCH_MIN
+    except ValueError:
+        return DEFAULT_VIDEO_MATCH_MIN
+    return value if -1.0 <= value <= 1.0 else DEFAULT_VIDEO_MATCH_MIN
 
 
 @dataclass
@@ -81,15 +92,17 @@ async def _set_suggestion(
 # ------------------------------------------------------------------ one photo
 
 
-_NEAREST_CONFIRMED = text(
-    """SELECT person_id, max(sim) AS sim FROM (
+_NEAREST_CONFIRMED_SQL = """SELECT person_id, max(sim) AS sim FROM (
          SELECT person_id,
                 1 - (embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512))) AS sim
-         FROM faces WHERE person_status = 'confirmed' AND model_id = :m
+         FROM faces WHERE person_status = 'confirmed' AND model_id = :m{photo_only}
          ORDER BY embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512))
          LIMIT :n) near
        GROUP BY person_id"""
-)
+# A photo face is compared with confirmed photo faces only (photos keep their behaviour); a face of a
+# video with every confirmed face, photos and videos ("Faces in videos", Suggestions).
+_NEAREST_CONFIRMED = text(_NEAREST_CONFIRMED_SQL.format(photo_only=" AND video_ms IS NULL"))
+_NEAREST_CONFIRMED_ANY = text(_NEAREST_CONFIRMED_SQL.format(photo_only=""))
 
 
 async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
@@ -100,8 +113,11 @@ async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
     hidden = (await conn.execute(text("SELECT " + hidden_sql(":a")), {"a": asset_id})).scalar_one()
     if hidden:
         return out
+    is_video = (
+        await conn.execute(text("SELECT asset_type = 'video' FROM assets WHERE id = :a"), {"a": asset_id})
+    ).scalar_one_or_none() is True
     await _prepare(conn)
-    threshold = match_min()
+    threshold = video_match_min() if is_video else match_min()
 
     faces = (
         (
@@ -118,14 +134,28 @@ async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
     )
     if not faces:
         return out
-    on_photo = set(
-        (
-            await conn.execute(
-                text("SELECT person_id FROM faces WHERE asset_id = :a AND person_status = 'confirmed'"),
-                {"a": asset_id},
-            )
-        ).scalars()
-    )
+    # A photo: a person confirmed on it is not suggested again. A video: one person may be on several
+    # of its faces (the worker could not join their tracks); only a person removed from the video is
+    # barred, as the database demands (faces_check_person).
+    if is_video:
+        on_photo = set(
+            (
+                await conn.execute(
+                    text("SELECT person_id FROM video_people WHERE asset_id = :a AND status = 'removed'"),
+                    {"a": asset_id},
+                )
+            ).scalars()
+        )
+    else:
+        on_photo = set(
+            (
+                await conn.execute(
+                    text("SELECT person_id FROM faces WHERE asset_id = :a AND person_status = 'confirmed'"),
+                    {"a": asset_id},
+                )
+            ).scalars()
+        )
+    nearest = _NEAREST_CONFIRMED_ANY if is_video else _NEAREST_CONFIRMED
     rejected: set[tuple[int, int]] = {
         (r[0], r[1])
         for r in await conn.execute(
@@ -136,7 +166,7 @@ async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
 
     candidates: list[tuple[float, int, int]] = []  # (similarity, face id, person id)
     for f in faces:
-        near = await conn.execute(_NEAREST_CONFIRMED, {"q": f["emb"], "m": model, "n": ASSET_NEIGHBOURS})
+        near = await conn.execute(nearest, {"q": f["emb"], "m": model, "n": ASSET_NEIGHBOURS})
         for person_id, sim in near:
             if sim >= threshold and person_id not in on_photo and (f["id"], person_id) not in rejected:
                 candidates.append((float(sim), f["id"], person_id))
@@ -144,7 +174,7 @@ async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
     chosen: dict[int, tuple[int, float]] = {}  # face id -> (person id, score); higher score first
     used_people: set[int] = set()
     for sim, face_id, person_id in sorted(candidates, key=lambda c: (-c[0], c[1], c[2])):
-        if face_id in chosen or person_id in used_people:
+        if face_id in chosen or (person_id in used_people and not is_video):
             continue
         chosen[face_id] = (person_id, sim)
         used_people.add(person_id)
@@ -171,13 +201,13 @@ async def suggest_for_asset(conn: AsyncConnection, asset_id: int) -> Outcome:
 # ------------------------------------------------------------------ one person
 
 
-_NEAREST_UNDECIDED = text(
-    """SELECT id, asset_id, 1 - d AS sim FROM (
+_NEAREST_UNDECIDED_SQL = """SELECT id, asset_id, 1 - d AS sim FROM (
          SELECT id, asset_id, embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512)) AS d
-         FROM faces WHERE decided_by IS NULL AND model_id = :m
+         FROM faces WHERE decided_by IS NULL AND model_id = :m AND video_ms IS {kind}
          ORDER BY embedding::halfvec(512) <=> CAST(CAST(:q AS text) AS halfvec(512))
          LIMIT :n) near"""
-)
+_NEAREST_UNDECIDED = text(_NEAREST_UNDECIDED_SQL.format(kind="NULL"))  # photo faces
+_NEAREST_UNDECIDED_VIDEO = text(_NEAREST_UNDECIDED_SQL.format(kind="NOT NULL"))  # faces of videos
 
 
 async def surviving_person(conn: AsyncConnection, person_id: int) -> int | None:
@@ -205,6 +235,16 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
         return out
     await _prepare(conn)
     threshold = match_min()
+    video_threshold = video_match_min()
+    any_video = bool(
+        (
+            await conn.execute(
+                text("SELECT EXISTS (SELECT 1 FROM faces WHERE video_ms IS NOT NULL AND decided_by IS NULL"
+                     " AND model_id = :m)"),
+                {"m": model},
+            )
+        ).scalar_one()
+    )
 
     # Lock order: this job locks no face while it reads (one vector query per confirmed face of the
     # person, in batches). Decisions lock faces `ORDER BY id`, so all faces that may change are locked
@@ -218,7 +258,8 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
         sources = (
             await conn.execute(
                 text(
-                    "SELECT id, embedding::text AS emb FROM faces WHERE person_id = :p"
+                    "SELECT id, embedding::text AS emb, video_ms IS NOT NULL AS from_video FROM faces"
+                    " WHERE person_id = :p"
                     " AND person_status = 'confirmed' AND model_id = :m AND id > :after ORDER BY id LIMIT :n"
                 ),
                 {"p": pid, "m": model, "after": last_id, "n": PERSON_SOURCE_BATCH},
@@ -227,12 +268,20 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
         if not sources:
             break
         last_id = sources[-1][0]
-        for _sid, emb in sources:
-            for face_id, asset_id, sim in await conn.execute(
-                _NEAREST_UNDECIDED, {"q": emb, "m": model, "n": PERSON_NEIGHBOURS}
-            ):
-                if sim >= threshold and (face_id not in best or sim > best[face_id][0]):
-                    best[face_id] = (float(sim), asset_id)
+        for _sid, emb, from_video in sources:
+            # Photo faces: only photo sources, as before. Faces of videos: every source, a higher cut-off.
+            if not from_video:
+                for face_id, asset_id, sim in await conn.execute(
+                    _NEAREST_UNDECIDED, {"q": emb, "m": model, "n": PERSON_NEIGHBOURS}
+                ):
+                    if sim >= threshold and (face_id not in best or sim > best[face_id][0]):
+                        best[face_id] = (float(sim), asset_id)
+            if any_video:
+                for face_id, asset_id, sim in await conn.execute(
+                    _NEAREST_UNDECIDED_VIDEO, {"q": emb, "m": model, "n": PERSON_NEIGHBOURS}
+                ):
+                    if sim >= video_threshold and (face_id not in best or sim > best[face_id][0]):
+                        best[face_id] = (float(sim), asset_id)
     assets_of_best = list({a for _s, a in best.values()})
     # Every face this run may change, locked in one statement in ID order (as decisions do): the
     # suggestions a confirmation has made pointless, the candidates, and this person's suggestions on
@@ -243,7 +292,7 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
                 text(
                     "SELECT f.id FROM faces f WHERE f.decided_by IS NULL AND ("  # noqa: S608
                     " f.id = ANY(CAST(:best AS bigint[]))"
-                    " OR (f.person_id = :p AND f.person_status = 'suggested' AND ("
+                    " OR (f.person_id = :p AND f.person_status = 'suggested' AND f.video_ms IS NULL AND ("
                     "   f.asset_id = ANY(CAST(:assets AS bigint[]))"
                     "   OR EXISTS (SELECT 1 FROM faces c WHERE c.asset_id = f.asset_id AND c.person_id = :p"
                     "              AND c.person_status = 'confirmed'))))"
@@ -264,7 +313,8 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
                 "UPDATE faces f SET person_id = NULL, person_status = 'none', match_score = NULL"
                 " WHERE f.id = ANY(CAST(:locked AS bigint[]))"
                 " AND f.person_id = :p AND f.person_status = 'suggested' AND f.decided_by IS NULL"
-                " AND EXISTS (SELECT 1 FROM faces c WHERE c.asset_id = f.asset_id AND c.person_id = :p"
+                " AND f.video_ms IS NULL AND EXISTS (SELECT 1 FROM faces c"
+                "             WHERE c.asset_id = f.asset_id AND c.person_id = :p"
                 "             AND c.person_status = 'confirmed') RETURNING f.asset_id"
             ),
             {"p": pid, "locked": lock_list},
@@ -282,7 +332,8 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
         for r in (
             await conn.execute(
                 text(
-                    "SELECT f.id, f.asset_id, f.person_id, f.match_score FROM faces f"  # noqa: S608
+                    "SELECT f.id, f.asset_id, f.person_id, f.match_score, f.video_ms IS NOT NULL AS is_video"  # noqa: S608
+                    " FROM faces f"
                     " WHERE f.id = ANY(:ids) AND f.decided_by IS NULL AND f.model_id = :m"
                     " AND NOT " + hidden_sql("f.asset_id")
                 ),
@@ -310,6 +361,16 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
             )
         ).scalars()
     )
+    # Videos where this person was removed: never suggested there (the database refuses it too).
+    removed_in = set(
+        (
+            await conn.execute(
+                text("SELECT asset_id FROM video_people WHERE person_id = :p AND status = 'removed'"
+                     " AND asset_id = ANY(:a)"),
+                {"p": pid, "a": asset_ids},
+            )
+        ).scalars()
+    )
     # This person's suggestions that already sit on those photos, on other (locked) faces.
     existing = {
         (r["asset_id"], r["id"]): r["match_score"]
@@ -317,8 +378,8 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
             await conn.execute(
                 text(
                     "SELECT id, asset_id, match_score FROM faces WHERE person_id = :p"
-                    " AND person_status = 'suggested' AND decided_by IS NULL AND asset_id = ANY(:a)"
-                    " AND id = ANY(CAST(:locked AS bigint[]))"
+                    " AND person_status = 'suggested' AND decided_by IS NULL AND video_ms IS NULL"
+                    " AND asset_id = ANY(:a) AND id = ANY(CAST(:locked AS bigint[]))"
                 ),
                 {"p": pid, "a": asset_ids, "locked": lock_list},
             )
@@ -331,6 +392,25 @@ async def suggest_for_person(conn: AsyncConnection, person_id: int) -> Outcome:
         if row is None or face_id in rejected:
             continue
         asset_id = row["asset_id"]
+        if row["is_video"]:
+            # Faces of one video: the same person may be suggested on several (and may be confirmed on
+            # another); only a removal bars it.
+            if asset_id in removed_in:
+                continue
+            if row["person_id"] not in (None, pid) and (row["match_score"] or 0.0) >= sim:
+                continue
+            if (
+                row["person_id"] == pid
+                and row["match_score"] is not None
+                and abs(row["match_score"] - sim) < _SCORE_EPS
+            ):
+                continue
+            await _set_suggestion(conn, face_id, pid, sim)
+            out.persons.add(pid)
+            out.assets.add(asset_id)
+            if row["person_id"] not in (None, pid):
+                out.persons.add(row["person_id"])
+            continue
         if asset_id in confirmed_assets or asset_id in taken_assets:
             continue
         if row["person_id"] not in (None, pid) and (row["match_score"] or 0.0) >= sim:

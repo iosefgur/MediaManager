@@ -73,6 +73,8 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   // A video whose playback copy could not be read just now: shown as failed until the server says otherwise.
   const [playFailed, setPlayFailed] = useState<number | null>(null);
   const player = useRef<PlayerApi | null>(null);
+  // Where the video starts when a face of it was clicked (ms); 0 = the beginning.
+  const [startMs, setStartMs] = useState(0);
   // Leaving a video stops it: coming back shows the poster with Play, it does not start again by itself.
   useEffect(() => setPlayingId((p) => (p !== null && p !== id ? null : p)), [id]);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
@@ -210,8 +212,24 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
   const copy: 'ready' | 'pending' | 'failed' = playFailed === id || playback === 'failed' ? 'failed' : playback === 'pending' ? 'pending' : 'ready';
   const playing = video && copy === 'ready' && playingId === id;
   const startPlaying = useCallback(() => {
-    if (video && copy === 'ready') setPlayingId(id);
+    if (video && copy === 'ready') {
+      setStartMs(0);
+      setPlayingId(id);
+    }
   }, [video, copy, id]);
+  // A face of the video was clicked: play from the moment it appears (seek when already playing).
+  const playFrom = useCallback(
+    (ms: number) => {
+      if (!video || copy !== 'ready') return;
+      if (playingId === id && player.current) {
+        player.current.seek(ms);
+        return;
+      }
+      setStartMs(ms);
+      setPlayingId(id);
+    },
+    [video, copy, playingId, id],
+  );
   // The link could not be made. A server that cannot be reached (or any other answer than "the copy
   // is not ready") is not a failed copy: say so and keep Play for a retry.
   const onPlayProblem = useCallback(
@@ -656,7 +674,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
         onDoubleClickCapture={video ? onVideoDouble : undefined}
       >
         {playing ? (
-          <VideoPlayer key={id} assetId={id} poster={src} apiRef={player} onProblem={onPlayProblem} />
+          <VideoPlayer key={id} assetId={id} poster={src} apiRef={player} onProblem={onPlayProblem} startMs={startMs} />
         ) : src ? (
           <ZoomImage
             key={id}
@@ -796,7 +814,7 @@ export function Viewer({ items, startId, hasMore, loadMore, hasPrev = false, loa
             ×
           </button>
           {detail && detail.id === id ? (
-            <InfoPanel asset={detail} tagInput={tagInput} onChanged={() => setReloadDetail((n) => n + 1)} />
+            <InfoPanel asset={detail} tagInput={tagInput} onChanged={() => setReloadDetail((n) => n + 1)} onPlayFrom={playFrom} />
           ) : (
             <div className="stage-ph" role="status">{t('loading')}</div>
           )}

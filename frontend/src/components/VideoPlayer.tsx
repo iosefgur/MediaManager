@@ -8,6 +8,8 @@ export interface PlayerApi {
   /** Pause when playing, play when paused (the Space key). */
   toggle: () => void;
   pause: () => void;
+  /** Go to a moment (in ms) and play. */
+  seek: (ms: number) => void;
 }
 
 /** The poster with what to do when the copy for the app is not there (yet). */
@@ -30,11 +32,11 @@ export function PlaybackNotice({ state, onExternal }: { state: 'pending' | 'fail
  * reading. An error while playing (a link that ended, or a gone file) makes one new link and
  * goes on at the same second; a second error, or a refused link, is reported to `onProblem`.
  */
-export function VideoPlayer({ assetId, poster, apiRef, onProblem }: { assetId: number; poster: string | null; apiRef: React.RefObject<PlayerApi | null>; onProblem: (e?: unknown) => void }) {
+export function VideoPlayer({ assetId, poster, apiRef, onProblem, startMs = 0 }: { assetId: number; poster: string | null; startMs?: number; apiRef: React.RefObject<PlayerApi | null>; onProblem: (e?: unknown) => void }) {
   const el = useRef<HTMLVideoElement>(null);
   const [src, setSrc] = useState<string | null>(null);
   const retried = useRef(false);
-  const resumeAt = useRef(0);
+  const resumeAt = useRef(startMs / 1000);
   const problem = useRef(onProblem);
   problem.current = onProblem;
 
@@ -68,6 +70,12 @@ export function VideoPlayer({ assetId, poster, apiRef, onProblem }: { assetId: n
   useEffect(() => {
     apiRef.current = {
       pause: () => el.current?.pause(),
+      seek: (ms) => {
+        const v = el.current;
+        if (!v) return;
+        v.currentTime = Math.max(0, ms / 1000);
+        void v.play().catch(() => undefined);
+      },
       toggle: () => {
         const v = el.current;
         if (!v || !v.src) return;

@@ -36,6 +36,7 @@ import { useSelection } from '../state/selection';
 import { useSession } from '../state/session';
 import { toast, toastError } from '../state/toast';
 import { Dialog } from './Dialog';
+import { formatMoment } from '../lib/video';
 import { FaceThumb, LazyFaceThumb, NameDialog, PersonPicker } from './FaceParts';
 import { SuggestBar, SuggestBulkCtx, SuggestTick, useSuggestBulk } from './SuggestBulk';
 import { UnknownBar, UnknownBulkCtx, UnknownTick, useUnknownBulk } from './UnknownBulk';
@@ -177,7 +178,20 @@ const PickCtx = createContext<{ chosenHere: boolean } | null>(null);
 function FacePick({ face, index }: { face: Face; index: number }) {
   const ctx = useContext(PickCtx);
   const chosen = useFaceFocus((s) => s.chosen === face.id);
-  const thumb = <LazyFaceThumb faceId={face.id} revision={face.revision} label={t('faceCrop', { n: index + 1 })} />;
+  const moment = face.video_ms !== null && face.video_ms !== undefined ? formatMoment(face.video_ms) : null;
+  const crop = <LazyFaceThumb faceId={face.id} revision={face.revision} label={t('faceCrop', { n: index + 1 })} />;
+  // A face found in a video is marked, with the moment it appears.
+  const thumb =
+    moment === null ? (
+      crop
+    ) : (
+      <span className="face-video" data-testid="face-from-video" title={t('faceFromVideo', { time: moment })}>
+        {crop}
+        <span className="face-video-badge" aria-label={t('faceFromVideo', { time: moment })}>
+          {t('faceFromVideoBadge')} {moment}
+        </span>
+      </span>
+    );
   if (!ctx) return thumb;
   return (
     <button
@@ -621,7 +635,8 @@ function GroupDetail({ id, count, photos, suggestion, onBack, onChanged, onRefre
           {t('groupIgnore')}
         </button>
       </div>
-      <FaceGrid faces={faces.items} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={groupScope}>
+      {/* Video faces are never in groups; the server leaves them out, this keeps a stray one away too. */}
+      <FaceGrid faces={faces.items.filter((f) => f.video_ms == null)} loading={faces.loading} hasMore={faces.hasMore} loadMore={faces.loadMore} scope={groupScope}>
         {(f, i) => (
           <>
             <FacePick face={f} index={i} />

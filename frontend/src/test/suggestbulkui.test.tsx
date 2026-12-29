@@ -21,7 +21,7 @@ import { useToasts } from '../state/toast';
 const ok = (data: unknown) => Promise.resolve({ data, response: { ok: true } });
 const PEOPLE: Record<number, string> = { 5: 'Dana', 6: 'אורי' };
 const face = (id: number, person = 5, score = 0.8): Face =>
-  ({ id, asset_id: id + 1000, box: { x: 0, y: 0, w: 1, h: 1 }, person_id: person, person_name: PEOPLE[person], person_status: 'suggested', match_score: score, cluster_id: null, decided_by: null, revision: 1 }) as Face;
+  ({ id, asset_id: id + 1000, box: { x: 0, y: 0, w: 1, h: 1 }, person_id: person, person_name: PEOPLE[person], person_status: 'suggested', match_score: score, cluster_id: null, video_ms: null, video_track: null, decided_by: null, revision: 1 }) as Face;
 
 let faces: Face[];
 /** What the server answers for a decision; default: applied. */

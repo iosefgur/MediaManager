@@ -26,7 +26,7 @@ import { useToasts } from '../state/toast';
 
 const ok = (data: unknown) => Promise.resolve({ data, response: { ok: true } });
 const face = (id: number, status: Face['person_status'] = 'ignored'): Face =>
-  ({ id, asset_id: id + 1000, box: { x: 0, y: 0, w: 1, h: 1 }, person_id: null, person_name: null, person_status: status, match_score: null, cluster_id: null, decided_by: 1, revision: id + 10 }) as Face;
+  ({ id, asset_id: id + 1000, box: { x: 0, y: 0, w: 1, h: 1 }, person_id: null, person_name: null, person_status: status, match_score: null, cluster_id: null, video_ms: null, video_track: null, decided_by: 1, revision: id + 10 }) as Face;
 
 let faces: Face[];
 const PAGE = 60;
@@ -396,4 +396,15 @@ describe('one face in the info panel', () => {
     await userEvent.click(screen.getByTestId('face-bring-back'));
     await waitFor(() => expect(bodies()).toEqual([[{ face_id: 4, revision: 14, action: 'clear' }]]));
   });
+
+describe('faces from a video', () => {
+  it('marks a video face with its moment and leaves photo faces plain', async () => {
+    faces = [face(1), { ...face(2), video_ms: 83000, video_track: 1 }];
+    await openUnknown();
+    const marks = screen.getAllByTestId('face-from-video');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveTextContent('1:23');
+  });
+});
+
 });

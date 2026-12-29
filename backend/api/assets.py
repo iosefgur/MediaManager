@@ -335,10 +335,10 @@ async def load_asset_detail(
         " WHERE x.asset_id = :id AND x.status <> 'rejected' ORDER BY t.name LIMIT 500"
     )
     faces = await many(
-        "SELECT f.id, f.asset_id, f.x, f.y, f.w, f.h, f.person_id, pe.name AS person_name,"
-        " f.person_status, f.match_score, f.cluster_id, f.decided_by, f.revision"
+        "SELECT f.id, f.asset_id, f.x, f.y, f.w, f.h, f.video_ms, f.video_track, f.person_id,"
+        " pe.name AS person_name, f.person_status, f.match_score, f.cluster_id, f.decided_by, f.revision"
         " FROM faces f LEFT JOIN persons pe ON pe.id = f.person_id"
-        " WHERE f.asset_id = :id ORDER BY f.id LIMIT 300"
+        " WHERE f.asset_id = :id ORDER BY f.video_ms, f.id LIMIT 300"
     )
     video_people = (
         await many(
@@ -435,6 +435,8 @@ async def load_asset_detail(
                 "id": f["id"],
                 "asset_id": f["asset_id"],
                 "box": {"x": f["x"], "y": f["y"], "w": f["w"], "h": f["h"]},
+                "video_ms": f["video_ms"],
+                "video_track": f["video_track"],
                 "person_id": f["person_id"],
                 "person_name": f["person_name"],
                 "person_status": f["person_status"],

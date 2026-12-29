@@ -7,7 +7,7 @@ import { decideFaces } from '../data/people';
 import { rejectNearbyPlace, setVideoPeople, type VideoPeopleAction } from '../data/videoPeople';
 import { t, type StringKey } from '../i18n/strings';
 import { baseName, formatBytes, formatTaken } from '../lib/format';
-import { formatDuration } from '../lib/video';
+import { formatDuration, formatMoment } from '../lib/video';
 import { sourceName, useNames } from '../state/names';
 import { toastError } from '../state/toast';
 import { FaceThumb, PersonPicker } from './FaceParts';
@@ -44,8 +44,21 @@ export function TagChip({ tag, onReject, onConfirm }: { tag: AssetTag; onReject:
   );
 }
 
-function FacesSection({ faces, onChanged }: { faces: Face[]; onChanged: () => void }) {
+/** The faces of a video, grouped by person: confirmed faces by person, the others by the worker's track number. */
+export function groupVideoFaces(faces: Face[]): { key: string; faces: Face[] }[] {
+  const groups = new Map<string, Face[]>();
+  for (const f of faces) {
+    const key = f.person_status === 'confirmed' && f.person_id !== null ? `p${f.person_id}` : `t${f.video_track ?? `f${f.id}`}`;
+    const list = groups.get(key);
+    if (list) list.push(f);
+    else groups.set(key, [f]);
+  }
+  return [...groups.entries()].map(([key, list]) => ({ key, faces: [...list].sort((x, y) => (x.video_ms ?? 0) - (y.video_ms ?? 0) || x.id - y.id) }));
+}
+
+function FacesSection({ faces, onChanged, onPlayFrom }: { faces: Face[]; onChanged: () => void; onPlayFrom?: (ms: number) => void }) {
   const [assigning, setAssigning] = useState<Face | null>(null);
+  const fromVideo = faces.some((f) => f.video_ms !== null && f.video_ms !== undefined);
 
   async function run(face: Face, action: 'confirm' | 'reject' | 'clear' | 'ignore', personId?: number) {
     try {
@@ -57,56 +70,73 @@ function FacesSection({ faces, onChanged }: { faces: Face[]; onChanged: () => vo
     onChanged();
   }
 
+  function row(f: Face, i: number) {
+    const name = f.person_name ?? null;
+    const suggested = f.person_status === 'suggested' && f.person_id !== null && name;
+    const label = t('faceCrop', { n: i + 1 });
+    const moment = f.video_ms !== null && f.video_ms !== undefined ? formatMoment(f.video_ms) : null;
+    return (
+      <li key={f.id} className="face-row" data-testid="info-face" data-face-id={f.id} data-video-ms={f.video_ms ?? undefined}>
+        <FaceThumb faceId={f.id} revision={f.revision} label={label} />
+        <span className="face-main">
+          <span dir="auto" className="face-name">
+            {f.person_status === 'confirmed' && name ? name : f.person_status === 'ignored' ? t('faceIsUnknown') : suggested ? t('faceSuggestedAs', { name }) : t('faceUnnamed')}
+          </span>
+          {moment !== null && (
+            <button type="button" className="link face-moment" data-testid="face-play-from" title={t('facePlayFromHint')} aria-label={t('facePlayFrom', { time: moment })} onClick={() => onPlayFrom?.(f.video_ms!)} disabled={!onPlayFrom}>
+              ▶ {moment}
+            </button>
+          )}
+          <span className="face-actions">
+            {suggested && (
+              <>
+                <button type="button" className="chip-btn" aria-label={t('faceConfirm', { name })} title={t('faceConfirm', { name })} onClick={() => void run(f, 'confirm', f.person_id!)}>
+                  ✓
+                </button>
+                <button type="button" className="chip-btn" aria-label={t('faceReject', { name })} title={t('faceReject', { name })} onClick={() => void run(f, 'reject', f.person_id!)}>
+                  ×
+                </button>
+              </>
+            )}
+            {f.person_status === 'confirmed' ? (
+              <button type="button" className="link" onClick={() => void run(f, 'clear')}>
+                {t('faceClear')}
+              </button>
+            ) : null}
+            {f.person_status === 'ignored' && (
+              <button type="button" className="link" data-testid="face-bring-back" aria-label={`${t('faceBringBack')} (${label})`} onClick={() => void run(f, 'clear')}>
+                {t('faceBringBack')}
+              </button>
+            )}
+            {(f.person_status === 'none' || f.person_status === 'suggested') && (
+              <button type="button" className="link" data-testid="face-unknown" title={t('faceUnknownHint')} aria-label={`${t('faceUnknown')} (${label})`} onClick={() => void run(f, 'ignore')}>
+                {t('faceUnknown')}
+              </button>
+            )}
+            <button type="button" className="link" aria-label={`${t('faceAssign')} (${label})`} onClick={() => setAssigning(f)}>
+              {t('faceAssign')}
+            </button>
+          </span>
+        </span>
+      </li>
+    );
+  }
+
+  let n = 0;
   return (
     <section data-testid="info-faces">
-      <h3>{t('infoFacesTitle')}</h3>
-      <ul className="plain face-list">
-        {faces.map((f, i) => {
-          const name = f.person_name ?? null;
-          const suggested = f.person_status === 'suggested' && f.person_id !== null && name;
-          const label = t('faceCrop', { n: i + 1 });
-          return (
-            <li key={f.id} className="face-row" data-testid="info-face" data-face-id={f.id}>
-              <FaceThumb faceId={f.id} revision={f.revision} label={label} />
-              <span className="face-main">
-                <span dir="auto" className="face-name">
-                  {f.person_status === 'confirmed' && name ? name : f.person_status === 'ignored' ? t('faceIsUnknown') : suggested ? t('faceSuggestedAs', { name }) : t('faceUnnamed')}
-                </span>
-                <span className="face-actions">
-                  {suggested && (
-                    <>
-                      <button type="button" className="chip-btn" aria-label={t('faceConfirm', { name })} title={t('faceConfirm', { name })} onClick={() => void run(f, 'confirm', f.person_id!)}>
-                        ✓
-                      </button>
-                      <button type="button" className="chip-btn" aria-label={t('faceReject', { name })} title={t('faceReject', { name })} onClick={() => void run(f, 'reject', f.person_id!)}>
-                        ×
-                      </button>
-                    </>
-                  )}
-                  {f.person_status === 'confirmed' ? (
-                    <button type="button" className="link" onClick={() => void run(f, 'clear')}>
-                      {t('faceClear')}
-                    </button>
-                  ) : null}
-                  {f.person_status === 'ignored' && (
-                    <button type="button" className="link" data-testid="face-bring-back" aria-label={`${t('faceBringBack')} (${label})`} onClick={() => void run(f, 'clear')}>
-                      {t('faceBringBack')}
-                    </button>
-                  )}
-                  {(f.person_status === 'none' || f.person_status === 'suggested') && (
-                    <button type="button" className="link" data-testid="face-unknown" title={t('faceUnknownHint')} aria-label={`${t('faceUnknown')} (${label})`} onClick={() => void run(f, 'ignore')}>
-                      {t('faceUnknown')}
-                    </button>
-                  )}
-                  <button type="button" className="link" aria-label={`${t('faceAssign')} (${label})`} onClick={() => setAssigning(f)}>
-                    {t('faceAssign')}
-                  </button>
-                </span>
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+      <h3>{fromVideo ? t('infoFacesVideoTitle') : t('infoFacesTitle')}</h3>
+      {fromVideo ? (
+        <div data-testid="info-face-groups">
+          {groupVideoFaces(faces).map((g) => (
+            <ul key={g.key} className="plain face-list face-group" data-testid="info-face-group" data-group={g.key}>
+              {g.faces.map((f) => row(f, n++))}
+            </ul>
+          ))}
+        </div>
+      ) : (
+        <ul className="plain face-list">{faces.map((f, i) => row(f, i))}</ul>
+      )}
       {assigning && <PersonPicker title={t('pickPerson')} onPick={(p: Person) => run(assigning, 'confirm', p.id)} onClose={() => setAssigning(null)} />}
     </section>
   );
@@ -176,9 +206,11 @@ interface Props {
   asset: AssetDetail;
   onChanged: () => void;
   tagInput: React.Ref<HTMLInputElement>;
+  /** Play the video from this moment (a video's face was clicked). */
+  onPlayFrom?: (ms: number) => void;
 }
 
-export function InfoPanel({ asset, onChanged, tagInput }: Props) {
+export function InfoPanel({ asset, onChanged, tagInput, onPlayFrom }: Props) {
   async function change(add: number[], remove: number[]) {
     try {
       await call(api.POST('/assets/bulk-tags', { body: { selection: { asset_ids: [asset.id] }, add_tag_ids: add, remove_tag_ids: remove } }));
@@ -322,7 +354,7 @@ export function InfoPanel({ asset, onChanged, tagInput }: Props) {
 
       {asset.asset_type === 'video' && <VideoPeopleSection assetId={asset.id} people={asset.video_people ?? []} onChanged={onChanged} />}
 
-      {asset.faces.length > 0 && <FacesSection faces={asset.faces} onChanged={onChanged} />}
+      {asset.faces.length > 0 && <FacesSection faces={asset.faces} onChanged={onChanged} onPlayFrom={asset.asset_type === 'video' ? onPlayFrom : undefined} />}
     </aside>
   );
 }

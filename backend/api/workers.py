@@ -17,6 +17,7 @@ import time
 import uuid
 from typing import Annotated, Literal
 
+from fastapi import Path as FPath
 from fastapi import Query, Request, Response
 from pydantic import Field, StringConstraints, field_validator, model_validator
 from sqlalchemy import text
@@ -26,17 +27,20 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from backend.api.common import Body, Id, PathId, audit, visible_asset
 from backend.api.errors import ApiError
 from backend.api.guard import Config, Engine, User, Worker, new_router, role
-from backend.core.jobs import fail_job, keep_first
+from backend.core import videofaces
+from backend.core.jobs import enqueue, fail_job, keep_first
 from backend.core.security import new_token
 from backend.core.serialize import iso
 
 router = new_router()
 
 WorkerJobType = Literal[
-    "embed_text", "answer_question", "detect_faces", "embed_image", "cluster_faces", "describe_image"
+    "embed_text", "answer_question", "detect_faces", "detect_video_faces", "embed_image", "cluster_faces",
+    "describe_image",
 ]
 _KIND_OF_JOB = {
     "detect_faces": "face",
+    "detect_video_faces": "face",
     "cluster_faces": "face",
     "embed_image": "embedding",
     "embed_text": "embedding",
@@ -128,7 +132,7 @@ class Models(Body):
 
 
 class ClaimBody(Body):
-    job_types: Annotated[list[WorkerJobType], Field(min_length=1, max_length=6)]
+    job_types: Annotated[list[WorkerJobType], Field(min_length=1, max_length=7)]
     models: Models
     limit: Annotated[int, Field(ge=1, le=32)] = 1
     wait_seconds: Annotated[int, Field(ge=0, le=25)] = 25
@@ -191,13 +195,44 @@ async def _job_input(conn: AsyncConnection, row, face_model: int | None) -> dict
                     text(
                         "SELECT count(*) FROM faces f JOIN assets a ON a.id = f.asset_id"
                         " WHERE f.model_id = :m AND f.person_status IN ('none', 'suggested')"
-                        f" AND {visible_asset('a')}"
+                        f" AND f.video_ms IS NULL AND {visible_asset('a')}"
                     ),
                     {"m": face_model},
                 )
             ).scalar_one()
         return {"job_type": job_type, "face_count": count}
+    if job_type == "detect_video_faces":
+        duration = (
+            await conn.execute(text("SELECT duration_ms FROM assets WHERE id = :a"), {"a": row["asset_id"]})
+        ).scalar_one_or_none()
+        frames = [
+            {"index": i, "ms": f["ms"], "width": f["width"], "height": f["height"]}
+            for i, f in enumerate((row["payload"] or {}).get("frames") or [])
+        ]
+        return {
+            "job_type": job_type, "asset_id": row["asset_id"],
+            "duration_ms": duration if duration and duration > 0 else None, "frames": frames,
+        }
     return {"job_type": job_type, "asset_id": row["asset_id"]}
+
+
+async def _drop_without_frames(conn: AsyncConnection, settings, rows: list) -> list:
+    """A `detect_video_faces` job whose frames are gone from the server's disk (cleaned up, the
+    folder moved) is not handed out: it fails at once without a retry (`frames_missing`) and the
+    frames are taken again (`sample_video_frames`). Returns the rows that are left."""
+    kept = []
+    for r in rows:
+        if r["job_type"] == "detect_video_faces" and not await asyncio.to_thread(
+            videofaces.frames_present, settings.data_dir, r["asset_id"], (r["payload"] or {}).get("frames") or []
+        ):
+            await conn.execute(
+                text("SELECT fail_job(:id, :tok, 'frames_missing', 'the frames are gone', false, false)"),
+                {"id": r["id"], "tok": r["lease_token"]},
+            )
+            await enqueue(conn, "sample_video_frames", f"asset:{r['asset_id']}", r["asset_id"])
+        else:
+            kept.append(r)
+    return kept
 
 
 _OFFER_SECONDS = 60  # a type offered in the last minute still counts (search needs `embed_text`)
@@ -236,7 +271,7 @@ async def _record_offer(
 
 @router.post("/worker/jobs/claim", operation_id="claimJobs", **role("worker"))
 async def claim_jobs_route(
-    body: ClaimBody, request: Request, worker: Worker, engine: Engine
+    body: ClaimBody, request: Request, worker: Worker, engine: Engine, settings: Config
 ) -> dict:
     types = list(dict.fromkeys(body.job_types))
     offers = request.app.state.offers
@@ -272,6 +307,7 @@ async def claim_jobs_route(
                     )
                 ).mappings().all()
                 rows = await keep_first(conn, rows, body.limit)  # SQL may lease too many
+                rows = await _drop_without_frames(conn, settings, rows)
                 if rows:
                     face = await _active_model(conn, "face")
                     jobs = [
@@ -351,7 +387,9 @@ class FailBody(Body):
 
 
 @router.post("/worker/jobs/{id}/fail", operation_id="failJob", status_code=204, **role("worker"))
-async def fail_job_route(id: PathId, body: FailBody, worker: Worker, engine: Engine) -> Response:
+async def fail_job_route(
+    id: PathId, body: FailBody, worker: Worker, engine: Engine, settings: Config
+) -> Response:
     token = body.lease_token
     async with engine.connect() as conn:
         owned = await _own_running(conn, id, worker.id, token)
@@ -363,6 +401,13 @@ async def fail_job_route(id: PathId, body: FailBody, worker: Worker, engine: Eng
     )
     if status is None:
         raise _lease_lost()
+    if status == "failed":  # failed for good: the frames of a video are not needed any more
+        async with engine.connect() as conn:
+            job = (
+                await conn.execute(text("SELECT job_type, asset_id FROM jobs WHERE id = :id"), {"id": id})
+            ).first()
+        if job is not None and job.job_type == "detect_video_faces":
+            await asyncio.to_thread(videofaces.delete_frames, settings.data_dir, job.asset_id)
     return Response(status_code=204)
 
 
@@ -410,6 +455,48 @@ class DetectFacesResult(Body):
     faces: Annotated[list[FoundFace], Field(max_length=300)]
 
 
+class FoundVideoFace(Body):
+    frame: Annotated[int, Field(ge=0)]
+    track: Annotated[int, Field(ge=0, le=32767)]
+    box: FaceBox
+    detection_score: Annotated[float, Field(ge=0, le=1)]
+    embedding: list[float]
+
+    @field_validator("embedding")
+    @classmethod
+    def _embedding(cls, v: list[float]) -> list[float]:
+        return _unit_vector(v, 512)
+
+
+class DetectVideoFacesResult(Body):
+    job_type: Literal["detect_video_faces"]
+    model: ModelRef
+    method: Annotated[str, Field(min_length=1, max_length=100)]
+    frames_read: Annotated[int, Field(ge=0)]
+    faces: Annotated[list[FoundVideoFace], Field(max_length=300)]
+
+
+MAX_FACES_PER_TRACK = 3
+MIN_TRACK_GAP_MS = 1000
+
+
+def _check_video_result(result: DetectVideoFacesResult, frames: list[dict]) -> None:
+    """The rules of `completeJob` for `detect_video_faces` that need the job's frames: 422 `validation_failed`."""
+    by_track: dict[int, list[tuple[int, int]]] = {}
+    for face in result.faces:
+        if face.frame >= len(frames):
+            raise ApiError(422, "validation_failed", "a face names a frame that is not in the job's input")
+        by_track.setdefault(face.track, []).append((frames[face.frame]["ms"], face.frame))
+    for seen in by_track.values():
+        if len(seen) > MAX_FACES_PER_TRACK:
+            raise ApiError(422, "validation_failed", f"more than {MAX_FACES_PER_TRACK} faces in one track")
+        if len({frame for _, frame in seen}) < len(seen):
+            raise ApiError(422, "validation_failed", "two faces of one frame in one track")
+        times = sorted(ms for ms, _ in seen)
+        if any(b - a < MIN_TRACK_GAP_MS for a, b in zip(times, times[1:], strict=False)):
+            raise ApiError(422, "validation_failed", "two faces of one track less than a second apart")
+
+
 class EmbeddingResult(Body):
     job_type: Literal["embed_image", "embed_text"]
     model: ModelRef
@@ -441,7 +528,8 @@ class ClusterFacesResult(Body):
 
 
 JobResult = Annotated[
-    DetectFacesResult | EmbeddingResult | ClusterFacesResult, Field(discriminator="job_type")
+    DetectFacesResult | DetectVideoFacesResult | EmbeddingResult | ClusterFacesResult,
+    Field(discriminator="job_type"),
 ]
 
 
@@ -459,7 +547,9 @@ def _store():
 
 
 @router.post("/worker/jobs/{id}/complete", operation_id="completeJob", status_code=204, **role("worker"))
-async def complete_job(id: PathId, body: CompleteBody, worker: Worker, engine: Engine) -> Response:
+async def complete_job(
+    id: PathId, body: CompleteBody, worker: Worker, engine: Engine, settings: Config
+) -> Response:
     token = body.lease_token
     result = body.result
     async with engine.connect() as conn:
@@ -476,6 +566,8 @@ async def complete_job(id: PathId, body: CompleteBody, worker: Worker, engine: E
         raise _lease_lost()
     if result.job_type != job["job_type"]:
         raise ApiError(422, "validation_failed", "the result is for another job type")
+    if isinstance(result, DetectVideoFacesResult):
+        _check_video_result(result, (job["payload"] or {}).get("frames") or [])
 
     kind = _KIND_OF_JOB[result.job_type]
     async with engine.begin() as conn:
@@ -495,10 +587,32 @@ async def complete_job(id: PathId, body: CompleteBody, worker: Worker, engine: E
                 {"kind": kind, "active": _ref(model) if model else None},
             )
         store = _store()
+        stored = None
+        content_hash = b""
         try:
             if isinstance(result, DetectFacesResult):
                 await store.store_detect_faces(
                     conn, job["asset_id"], model["id"], [f.model_dump() for f in result.faces]
+                )
+            elif isinstance(result, DetectVideoFacesResult):
+                if not hasattr(store, "store_detect_video_faces"):
+                    raise ApiError(503, "unavailable", "storing faces of videos is not installed")
+                frames = job["payload"]["frames"]
+                content_hash = bytes(
+                    (await conn.execute(
+                        text("SELECT content_hash FROM assets WHERE id = :a"), {"a": job["asset_id"]}
+                    )).scalar_one()
+                )
+
+                async def crop(face_id: int, frame: int, box: tuple[float, float, float, float]) -> None:
+                    # before the commit; a frame or disk that fails aborts the transaction (the job retries)
+                    await asyncio.to_thread(
+                        videofaces.write_face_crop, settings.data_dir, content_hash, job["asset_id"],
+                        face_id, frames[frame]["ms"], box,
+                    )
+
+                stored = await store.store_detect_video_faces(
+                    conn, job["asset_id"], model["id"], result.model_dump(), frames, crop=crop,
                 )
             elif result.job_type == "embed_image":
                 await store.store_embed_image(conn, job["asset_id"], model["id"], result.embedding)
@@ -511,7 +625,16 @@ async def complete_job(id: PathId, body: CompleteBody, worker: Worker, engine: E
                 await store.store_clusters(conn, model["id"], result.clusters)
         except store.ResultInvalid as exc:  # raising rolls back finish_job and everything stored
             raise ApiError(422, "validation_failed", str(exc)) from exc
+    if isinstance(result, DetectVideoFacesResult):  # committed: the frames and the crops of removed faces go
+        await asyncio.to_thread(_after_video_faces, settings.data_dir, job["asset_id"], content_hash, stored)
     return Response(status_code=204)
+
+
+def _after_video_faces(data_dir, asset_id: int, content_hash: bytes, stored) -> None:
+    """After the commit of `completeJob` for `detect_video_faces`: the crops of `stored.deleted_face_ids`
+    and the job's frames folder go."""
+    videofaces.delete_face_crops(data_dir, content_hash, getattr(stored, "deleted_face_ids", None) or [])
+    videofaces.delete_frames(data_dir, asset_id)
 
 
 # ---------------------------------------------------------------- Image and embeddings
@@ -547,6 +670,33 @@ async def get_worker_image(id: PathId, worker: Worker, engine: Engine, settings:
     return Response(data, media_type="image/webp", headers={"Cache-Control": "no-store"})
 
 
+@router.get("/worker/jobs/{id}/frames/{index}", operation_id="getWorkerVideoFrame", **role("worker"))
+async def get_worker_video_frame(
+    id: PathId, index: Annotated[int, FPath(ge=0, le=399)], worker: Worker, engine: Engine, settings: Config
+) -> Response:
+    async with engine.connect() as conn:
+        job = (
+            await conn.execute(
+                text(
+                    "SELECT asset_id, payload FROM jobs WHERE id = :id AND worker_id = :w"
+                    " AND status = 'running' AND job_type = 'detect_video_faces'"
+                ),
+                {"id": id, "w": worker.id},
+            )
+        ).first()
+    if job is None:
+        raise ApiError(403, "forbidden", "this worker holds no running detect_video_faces job with that ID")
+    frames = (job.payload or {}).get("frames") or []
+    if index >= len(frames):
+        raise ApiError(404, "not_found", "no such frame")
+    path = videofaces.frame_path(settings.data_dir, job.asset_id, frames[index]["ms"])
+    try:
+        data = await asyncio.to_thread(path.read_bytes)
+    except OSError:
+        raise ApiError(404, "not_found", "the frame is gone") from None
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 _RECORD = struct.Struct("<q512f")  # 2,056 bytes
 
 
@@ -579,7 +729,7 @@ async def get_face_embeddings(
                     "SELECT f.id, f.embedding::real[] AS v FROM faces f JOIN assets a ON a.id = f.asset_id"
                     " JOIN ai_models m ON m.id = f.model_id AND m.kind = 'face' AND m.is_active"
                     " WHERE f.id > :after AND f.person_status IN ('none', 'suggested')"
-                    f" AND {visible_asset('a')} ORDER BY f.id LIMIT :lim"
+                    f" AND f.video_ms IS NULL AND {visible_asset('a')} ORDER BY f.id LIMIT :lim"
                 ),
                 {"after": after_id, "lim": limit},
             )

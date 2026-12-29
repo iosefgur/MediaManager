@@ -75,6 +75,20 @@ _PLAYBACK_HEAL = """
                       AND j.status IN ('queued', 'running'))
       AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND f.missing_since IS NULL)
       AND a.id > :after ORDER BY a.id LIMIT :n"""
+# Faces in videos (`MM_VIDEO_FACES=on`): a visible video with a playback copy, its faces never looked
+# for, and no live sample or detect job. A video whose last sampling found no frame at all
+# (`cannot_sample`) is not tried again at every start.
+_SAMPLE_HEAL = f"""
+    SELECT a.id FROM assets a
+    WHERE a.asset_type = 'video' AND a.playback_at IS NOT NULL AND a.video_faces_at IS NULL
+      AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id = a.id AND f.status = 'present'
+                  AND {visible_file('f')})
+      AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.status IN ('queued', 'running')
+                      AND j.job_type IN ('sample_video_frames', 'detect_video_faces'))
+      AND coalesce((SELECT j.error_code FROM jobs j WHERE j.asset_id = a.id
+                    AND j.job_type = 'sample_video_frames' ORDER BY j.id DESC LIMIT 1)
+                   IS DISTINCT FROM 'cannot_sample', true)
+      AND a.id > :after ORDER BY a.id LIMIT :n"""  # noqa: S608 - fixed SQL fragments only
 _VIDEO_PLANS = [
     ("extract_metadata", _VIDEO_HEAL.format(column="metadata_at", job="extract_metadata")),
     ("make_previews", _VIDEO_HEAL.format(column="previews_at", job="make_previews")),
@@ -103,7 +117,7 @@ async def _run_plans(engine: AsyncEngine, plans: list, dry_run: bool) -> dict[st
 
 
 async def requeue_missing(
-    engine: AsyncEngine, dry_run: bool = False, *, videos: bool = True
+    engine: AsyncEngine, dry_run: bool = False, *, videos: bool = True, video_faces: bool = False
 ) -> dict[str, int]:
     """Queue the missing previews and AI jobs; returns the count per job type.
 
@@ -115,9 +129,17 @@ async def requeue_missing(
     ]
     if videos:
         plans += [(jt, sql, {}) for jt, sql in _VIDEO_PLANS]
+        if video_faces:
+            plans.append(("sample_video_frames", _SAMPLE_HEAL, {}))
     return await _run_plans(engine, plans, dry_run)
 
 
-async def requeue_videos(engine: AsyncEngine, dry_run: bool = False) -> dict[str, int]:
-    """At start, once ffmpeg and ffprobe work: videos missing metadata or a poster frame, and only those."""
-    return await _run_plans(engine, [(jt, sql, {}) for jt, sql in _VIDEO_PLANS], dry_run)
+async def requeue_videos(
+    engine: AsyncEngine, dry_run: bool = False, *, video_faces: bool = False
+) -> dict[str, int]:
+    """At start, once ffmpeg and ffprobe work: videos missing metadata or a poster frame, and only those
+    (and, with `MM_VIDEO_FACES=on`, the videos whose faces were never looked for)."""
+    plans = [(jt, sql, {}) for jt, sql in _VIDEO_PLANS]
+    if video_faces:
+        plans.append(("sample_video_frames", _SAMPLE_HEAL, {}))
+    return await _run_plans(engine, plans, dry_run)

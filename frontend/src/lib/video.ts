@@ -29,6 +29,15 @@ export function formatDuration(ms: number | null | undefined): string | null {
   return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
 }
 
+/** A moment in a video: "0:00", "0:42", "1:02:03" (whole seconds, rounded down). */
+export function formatMoment(ms: number): string {
+  const total = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${two(m)}:${two(total % 60)}` : `${m}:${two(total % 60)}`;
+}
+
 /** The filter's media kind, `all` when none is set. */
 export const mediaKindOf = (filter: AssetFilter): MediaKind => filter.media_kind ?? 'all';
 

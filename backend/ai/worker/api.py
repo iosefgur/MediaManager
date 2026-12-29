@@ -141,6 +141,12 @@ class Api:
     async def image(self, asset_id: int) -> bytes:
         return (await self._request("GET", f"/worker/assets/{asset_id}/image", timeout=60.0)).content
 
+    async def video_frame(self, job_id: int, index: int) -> bytes:
+        """One frame of a `detect_video_faces` job (JPEG); 403/404 become ApiError."""
+        return (
+            await self._request("GET", f"/worker/jobs/{job_id}/frames/{index}", timeout=60.0)
+        ).content
+
     async def face_embeddings(self, after_id: int, limit: int) -> bytes:
         r = await self._request(
             "GET",

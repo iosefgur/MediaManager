@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -56,3 +57,7 @@ class Settings(BaseSettings):
     ffprobe: str = r"D:\MediaManagerData\tools\ffmpeg\bin\ffprobe.exe"  # metadata
     # IANA name for the UTC creation time of MP4/QuickTime files; empty: the server's own zone.
     video_timezone: str = ""
+    # Faces in videos (docs/architecture.md, "Faces in videos"). "off": only the admin's trial
+    # (`reprocessAssets` detect_video_faces) takes frames; "on": the start-up rule, `requeue` and
+    # `make_playback` queue `sample_video_frames` for every visible video whose faces were not looked for.
+    video_faces: Literal["off", "on"] = "off"

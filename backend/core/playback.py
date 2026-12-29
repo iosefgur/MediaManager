@@ -119,20 +119,20 @@ def playback_command(
     ]  # fmt: skip
 
 
-class Conversion:
-    """One running ffmpeg. `seconds` is how much of the video is converted (from `out_time_us`)."""
+class FfmpegRun:
+    """One running ffmpeg (the command must ask for `-progress pipe:1`). `seconds` is how much of the
+    video is done (from `out_time_us`)."""
 
-    def __init__(self, settings: Any, src: Path, tmp: Path, field_order: str) -> None:
-        ffmpeg = tool_path(settings, "ffmpeg")
-        if ffmpeg is None:
-            raise VideoToolMissing
+    def __init__(self, command: list[str], stderr: Any = None) -> None:
+        """`stderr`: an open binary file for ffmpeg's messages (default: thrown away)."""
         self.seconds = 0.0
         self._stopped = False
         self.started = time.monotonic()
         try:
             self.proc = subprocess.Popen(  # noqa: S603 - fixed arguments, no shell
-                playback_command(ffmpeg, src, tmp, field_order),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                command,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL if stderr is None else stderr,
                 creationflags=_NO_WINDOW,
             )
         except FileNotFoundError as exc:
@@ -185,6 +185,16 @@ class Conversion:
         self._reader.join(timeout=5)
         if self.proc.stdout is not None:
             self.proc.stdout.close()
+
+
+class Conversion(FfmpegRun):
+    """The playback copy: one running ffmpeg."""
+
+    def __init__(self, settings: Any, src: Path, tmp: Path, field_order: str) -> None:
+        ffmpeg = tool_path(settings, "ffmpeg")
+        if ffmpeg is None:
+            raise VideoToolMissing
+        super().__init__(playback_command(ffmpeg, src, tmp, field_order))
 
 
 def flush_file(path: Path) -> None:

@@ -136,7 +136,9 @@ async def _requeue(settings: Settings, dry_run: bool) -> dict[str, int]:
 
     engine = make_engine(settings)
     try:
-        return await requeue_missing(engine, dry_run, videos=await check_tools(settings))
+        return await requeue_missing(
+            engine, dry_run, videos=await check_tools(settings), video_faces=settings.video_faces == "on"
+        )
     finally:
         await engine.dispose()
 

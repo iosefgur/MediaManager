@@ -59,12 +59,12 @@ async def _status_monitor(app: FastAPI, stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), _STATUS_EVERY)
 
 
-async def _queue_videos(engine) -> None:
+async def _queue_videos(engine, video_faces: bool = False) -> None:
     """Videos missing metadata or a poster frame (the tools were not there before) get their jobs."""
     from backend.core.requeue import requeue_videos
 
     try:
-        counts = await requeue_videos(engine)
+        counts = await requeue_videos(engine, video_faces=video_faces)
         if any(counts.values()):
             log.info("videos queued: %s", counts)
     except Exception as exc:
@@ -135,7 +135,7 @@ def create_app(settings: Settings, *, run_background: bool = True) -> FastAPI:
         if runner:
             tasks.append(asyncio.create_task(runner.run()))
             if tools:
-                tasks.append(asyncio.create_task(_queue_videos(engine)))
+                tasks.append(asyncio.create_task(_queue_videos(engine, settings.video_faces == "on")))
             if settings.watch_enabled:
                 from backend.sync.watcher import LibraryWatcher
 

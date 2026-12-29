@@ -154,8 +154,15 @@ async def test_faces_count_no_change_and_plan_uses_index(client, users, engine):
     await query(client, users, {"face_cluster_id": c})
     async with engine.connect() as conn:
         assert (await conn.execute(text("SELECT count(*), count(person_id), count(decided_by) FROM faces"))).one() == before
+    async with engine.connect() as conn:
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await conn.execute(text("ANALYZE faces"))
+        await conn.execute(text("ANALYZE assets"))
+    async with engine.connect() as conn:
         await conn.execute(text("SET LOCAL enable_seqscan = off"))
-        plan = "\n".join(r[0] for r in await conn.execute(text(
+        # tiny table: faces_asset and faces_cluster tie; hide the rival (rolled back with the connection)
+        await conn.execute(text("DROP INDEX faces_asset"))
+        plan ="\n".join(r[0] for r in await conn.execute(text(
             "EXPLAIN SELECT a.id FROM assets a WHERE EXISTS (SELECT 1 FROM faces f WHERE f.cluster_id = :c"
             " AND f.asset_id = a.id AND f.decided_by IS NULL)"), {"c": c}))
     assert "faces_cluster" in plan, plan

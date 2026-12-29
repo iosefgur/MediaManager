@@ -70,7 +70,7 @@ BEGIN
   PERFORM pg_temp.fails(format('SELECT enqueue_job(''detect_faces'', ''asset:%s'', %s)', vid, vid), '23514', 'no face job for a video');
   PERFORM pg_temp.fails(format('SELECT enqueue_job(''embed_image'', ''asset:%s'', %s)', vid, vid), '23514', 'no embedding job for a video');
   PERFORM pg_temp.fails(format('SELECT enqueue_job(''describe_image'', ''asset:%s'', %s)', vid, vid), '23514', 'no caption job for a video');
-  PERFORM pg_temp.fails(format('SELECT enqueue_job(''suggest_people'', ''asset:%s'', %s)', vid, vid), '23514', 'no people suggestions for a video');
+  -- suggest_people for a video: refused by 0017, allowed since 0022 for the faces of videos (19_video_faces.sql).
   PERFORM pg_temp.fails(format('SELECT enqueue_job(''answer_question'', ''question:1'', %s)', vid), '23514', 'no AI answers about a video');
   PERFORM enqueue_job('extract_metadata', 'asset:' || vid, vid);
   PERFORM enqueue_job('make_previews', 'asset:' || vid, vid);

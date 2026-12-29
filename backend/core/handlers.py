@@ -11,7 +11,7 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from backend.core import playback
+from backend.core import playback, videofaces
 from backend.core.events import MAX_LISTED_ASSETS, publish
 from backend.core.jobs import Handler, JobContext, JobError, enqueue
 from backend.core.previews import PreviewError, render_poster, render_previews
@@ -96,6 +96,32 @@ def _roots_reachable(settings, loc) -> bool:
         except OSError:
             return False
     return True
+
+
+_VISIBLE_VIDEO = (  # a present file outside [Originals], in a source in use and in scope
+    "EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = a.id AND vf.status = 'present'"
+    f" AND {visible_file('vf')})"
+)
+
+
+async def queue_sample_if_wanted(conn: AsyncConnection, settings, asset_id: int) -> None:
+    """`MM_VIDEO_FACES=on`: a visible video with a playback copy whose faces were never looked for
+    gets `sample_video_frames` (docs/architecture.md, "Faces in videos", Queued)."""
+    if settings.video_faces != "on":
+        return
+    wanted = (
+        await conn.execute(
+            text(
+                f"SELECT 1 FROM assets a WHERE a.id = :id AND a.asset_type = 'video'"  # noqa: S608 - fixed fragments
+                f" AND a.video_faces_at IS NULL AND {_VISIBLE_VIDEO}"
+                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.status IN ('queued', 'running')"
+                "  AND j.job_type IN ('sample_video_frames', 'detect_video_faces'))"
+            ),
+            {"id": asset_id},
+        )
+    ).first()
+    if wanted:
+        await enqueue(conn, "sample_video_frames", f"asset:{asset_id}", asset_id)
 
 
 async def make_previews(ctx: JobContext) -> None:
@@ -354,6 +380,123 @@ async def make_playback(ctx: JobContext) -> None:
             {"id": ctx.asset_id},
         )
         await publish(conn, "asset.changed", {"asset_ids": [ctx.asset_id], "aspects": ["playback"]})
+        await queue_sample_if_wanted(conn, ctx.settings, ctx.asset_id)
+
+
+# ---- sample_video_frames (docs/architecture.md, "Faces in videos", Frames)
+
+SAMPLE_BEAT_SECONDS = 30.0
+SAMPLE_POLL_SECONDS = 0.5
+
+
+def _sample_failure(ctx: JobContext, code: str, retry: bool = False) -> JobError:
+    return JobError(code, f"asset {ctx.asset_id}", retry=retry)
+
+
+async def sample_video_frames(ctx: JobContext) -> None:
+    """Frames from the playback copy into `<data_dir>/video-frames/<asset id>/<ms>.jpg`, then, in the
+    transaction that finishes the job, `detect_video_faces` with the list of frames. Reads only the
+    local copy: no source, no NAS."""
+    async with ctx.engine.connect() as conn:
+        asset = (
+            await conn.execute(
+                text(
+                    f"SELECT a.content_hash, a.asset_type, a.duration_ms, a.playback_at, {_VISIBLE_VIDEO} AS visible,"  # noqa: S608
+                    " EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.job_type = 'detect_video_faces'"
+                    "  AND j.status IN ('queued', 'running')) AS busy"
+                    " FROM assets a WHERE a.id = :id"
+                ),
+                {"id": ctx.asset_id},
+            )
+        ).first()
+    if asset is None:
+        raise JobError("not_found", f"asset {ctx.asset_id} does not exist", retry=False)
+    if asset.asset_type != "video":
+        raise JobError("not_a_video", f"asset {ctx.asset_id} is not a video", retry=False)
+    if not asset.visible or asset.busy:  # hidden, or its faces are being found: nothing to do
+        async with ctx.finish():
+            pass
+        return
+    s = ctx.settings
+    src = playback.playback_path(s.data_dir, bytes(asset.content_hash))
+    if asset.playback_at is None or not src.is_file():
+        raise _sample_failure(ctx, "playback_not_ready")
+    if tool_path(s, "ffmpeg") is None or tool_path(s, "ffprobe") is None:
+        raise JobError("video_tools_missing", "ffmpeg or ffprobe is not available", retry=False)
+    try:
+        _order, probed = await asyncio.to_thread(playback.probe, s, src)
+    except VideoToolMissing:
+        raise JobError("video_tools_missing", "ffmpeg or ffprobe is not available", retry=False) from None
+    except VideoTimeout:
+        raise JobError("io_error", f"asset {ctx.asset_id}: probe timed out", retry=True) from None
+    except playback.NoVideoStream:
+        raise _sample_failure(ctx, "cannot_sample") from None
+    duration = probed or (asset.duration_ms / 1000 if asset.duration_ms else None)
+    limit = videofaces.time_limit(duration)
+
+    tmp = videofaces.temp_frames_dir(s.data_dir, ctx.asset_id, ctx.job_id)
+    log_file = tmp.with_name(tmp.name + ".log")
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(tmp).free < playback.MIN_FREE_BYTES:
+            raise OSError("the data disk is full")
+    except OSError:
+        raise JobError("io_error", "the data folder is full or cannot be written", retry=True) from None
+
+    frames: list[videofaces.Frame] = []
+    try:
+        async with _playback_slot:  # one ffmpeg at a time, as for the copies
+            verdict = "ok"
+            run = None
+            try:
+                ffmpeg = tool_path(s, "ffmpeg")
+                with open(log_file, "wb") as messages:
+                    run = playback.FfmpegRun(videofaces.sample_command(ffmpeg, src, tmp), messages)
+                    last_beat = time.monotonic()
+                    while run.running():
+                        await asyncio.sleep(SAMPLE_POLL_SECONDS)
+                        if run.elapsed > limit:
+                            verdict = "timed_out"
+                            break
+                        if time.monotonic() - last_beat >= SAMPLE_BEAT_SECONDS:
+                            last_beat = time.monotonic()
+                            await ctx.heartbeat({"done": round(run.seconds, 1), "total": round(duration or 0, 1)})
+                    await asyncio.to_thread(run.kill)
+            except VideoToolMissing:
+                raise JobError("video_tools_missing", "ffmpeg is not available", retry=False) from None
+            finally:  # a lost lease or a shutdown: ffmpeg stops at once
+                if run is not None:
+                    run.kill()
+        if verdict == "timed_out":
+            raise _sample_failure(ctx, "cannot_sample")
+        times = await asyncio.to_thread(videofaces.parse_times, log_file)
+        if run is not None and run.returncode == 0:
+            frames = await asyncio.to_thread(videofaces.keep_frames, tmp, times)
+        if len(frames) < videofaces.MIN_FRAMES:  # a short or still clip: three frames by position
+            ms = round(duration * 1000) if duration else asset.duration_ms
+            if ms:
+                try:
+                    frames = await asyncio.to_thread(videofaces.fallback_frames, s, src, tmp, ms)
+                except VideoToolMissing:
+                    raise JobError("video_tools_missing", "ffmpeg is not available", retry=False) from None
+                except VideoTimeout:
+                    raise JobError("io_error", f"asset {ctx.asset_id}: seek timed out", retry=True) from None
+        if not frames:
+            raise _sample_failure(ctx, "cannot_sample")
+        try:
+            await asyncio.to_thread(videofaces.publish_frames, s.data_dir, ctx.asset_id, tmp)
+        except OSError:
+            raise JobError("io_error", f"asset {ctx.asset_id}: write failed", retry=True) from None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        log_file.unlink(missing_ok=True)
+
+    async with ctx.finish() as conn:
+        await enqueue(
+            conn, "detect_video_faces", f"asset:{ctx.asset_id}", ctx.asset_id,
+            {"frames": [f.entry() for f in frames]},
+        )
 
 
 # ---- borrow_from_photos (docs/architecture.md, "People in videos")
@@ -400,5 +543,6 @@ async def borrow_from_photos(ctx: JobContext) -> None:
 HANDLERS: dict[str, Handler] = {
     "make_previews": make_previews,
     "make_playback": make_playback,
+    "sample_video_frames": sample_video_frames,
     "borrow_from_photos": borrow_from_photos,
 }

@@ -8,7 +8,9 @@ job is not finished and nothing is stored.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import inspect
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import text
@@ -28,6 +30,10 @@ from backend.core.jobs import enqueue
 FACE_DIMS = 512
 EMBEDDING_DIMS = 768
 MATCH_IOU = 0.5  # "Faces again": 50% overlap or more
+MATCH_MS = 1000  # "Faces again" on a video: the new face is within 1 s of the old one
+MAX_TRACK = 32767
+KEEP_PER_TRACK = 3
+MIN_TRACK_GAP_MS = 1000
 MAX_FACES = 300
 MAX_GROUPS = 100_000
 MAX_QUERY_KEY = 500
@@ -184,6 +190,198 @@ async def _queue_suggestions(conn: AsyncConnection, asset_id: int, model_id: int
     return bool(useful)
 
 
+# ------------------------------------------------------------------ faces in videos
+
+# Writes the crop of a stored face from its frame: (face id, frame index, box (x, y, w, h) as fractions).
+# Called before the commit (temporary name, then rename); backend/core provides it (architecture.md,
+# "Faces in videos", Crops). A failure aborts the transaction.
+CropWriter = Callable[[int, int, tuple[float, float, float, float]], Awaitable[None] | None]
+
+
+def match_video_faces(
+    old: list[tuple[int, int, tuple[float, float, float, float]]],
+    new: list[tuple[int, tuple[float, float, float, float]]],
+    min_iou: float = MATCH_IOU,
+    max_ms: int = MATCH_MS,
+) -> dict[int, int]:
+    """Pair new faces `(video_ms, box)` with old faces `(id, video_ms, box)`: within `max_ms` of each
+    other and `min_iou` overlap, best overlap first. Returns {new index: old face id}."""
+    pairs = []
+    for i, (ms, box) in enumerate(new):
+        for face_id, old_ms, old_box in old:
+            if abs(ms - old_ms) > max_ms:
+                continue
+            overlap = iou(box, old_box)
+            if overlap >= min_iou:
+                pairs.append((-overlap, abs(ms - old_ms), i, face_id))
+    pairs.sort()
+    taken_new: set[int] = set()
+    taken_old: set[int] = set()
+    matched: dict[int, int] = {}
+    for _, _, i, face_id in pairs:
+        if i in taken_new or face_id in taken_old:
+            continue
+        matched[i] = face_id
+        taken_new.add(i)
+        taken_old.add(face_id)
+    return matched
+
+
+@dataclass
+class VideoFacesStored:
+    inserted: int = 0
+    updated: int = 0
+    deleted: int = 0
+    deleted_face_ids: list[int] = field(default_factory=list)  # delete their crops after the commit
+    face_ids: list[int] = field(default_factory=list)  # every face of this result (crops written)
+    suggest_queued: bool = False
+
+
+def check_video_faces(result: dict[str, Any], frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate the `faces` of a `detect_video_faces` result against the job's frames.
+
+    Returns dicts with `frame`, `ms`, `track`, `box`, `score`, `embedding`. The rules of the contract:
+    at most 300 faces; at most 3 per track, at least 1 s apart in a track, two faces of one frame
+    never in one track."""
+    faces = result.get("faces")
+    if not isinstance(faces, list) or len(faces) > MAX_FACES:
+        raise ResultInvalid(f"at most {MAX_FACES} faces")
+    out: list[dict[str, Any]] = []
+    for f in faces:
+        try:
+            frame, track = f["frame"], f["track"]
+            if isinstance(frame, bool) or not isinstance(frame, int) or not 0 <= frame < len(frames):
+                raise ResultInvalid("frame is not in the job's list")
+            if isinstance(track, bool) or not isinstance(track, int) or not 0 <= track <= MAX_TRACK:
+                raise ResultInvalid("track must be between 0 and 32767")
+            out.append(
+                {
+                    "frame": frame,
+                    "ms": int(frames[frame]["ms"]),
+                    "track": track,
+                    "box": check_box(f["box"]),
+                    "score": check_score(f["detection_score"]),
+                    "embedding": check_embedding(f["embedding"], FACE_DIMS),
+                }
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, ResultInvalid):
+                raise
+            raise ResultInvalid("a face needs frame, track, box, detection_score and embedding") from exc
+    by_track: dict[int, list[dict[str, Any]]] = {}
+    for f in out:
+        by_track.setdefault(f["track"], []).append(f)
+    for members in by_track.values():
+        if len(members) > KEEP_PER_TRACK:
+            raise ResultInvalid("at most 3 faces per track")
+        if len({m["frame"] for m in members}) != len(members):
+            raise ResultInvalid("two faces of one frame in one track")
+        times = sorted(m["ms"] for m in members)
+        if any(b - a < MIN_TRACK_GAP_MS for a, b in zip(times, times[1:], strict=False)):
+            raise ResultInvalid("faces of one track must be 1 second apart")
+    return out
+
+
+async def store_detect_video_faces(
+    conn: AsyncConnection,
+    asset_id: int,
+    model_id: int,
+    result: dict[str, Any],
+    frames: list[dict[str, Any]],
+    crop: CropWriter | None = None,
+) -> VideoFacesStored:
+    """Apply a `detect_video_faces` result ("Faces again" with time; docs: "Faces in videos", Storing).
+
+    `frames` is the job's `payload.frames` (each with `ms`); `crop` writes the crop of every face stored
+    (before the commit; the caller deletes the crops of `deleted_face_ids` after it). Matched faces
+    keep their names, suggestions and refusals; the unmatched old faces without a decision or a
+    refusal go; new track numbers start past the tracks of old faces that stay."""
+    kind = (
+        await conn.execute(text("SELECT asset_type FROM assets WHERE id = :a"), {"a": asset_id})
+    ).scalar_one_or_none()
+    if kind != "video":
+        raise ResultInvalid("video faces are only for videos")
+    method = result.get("method")
+    read = result.get("frames_read")
+    if not isinstance(method, str) or not 1 <= len(method) <= 100:
+        raise ResultInvalid("method must be a short text")
+    if isinstance(read, bool) or not isinstance(read, int) or read < 0:
+        raise ResultInvalid("frames_read must be a number")
+    parsed = check_video_faces(result, frames)
+
+    rows = (
+        (
+            await conn.execute(
+                text(
+                    "SELECT id, video_ms, video_track, x, y, w, h, decided_by IS NOT NULL AS decided,"
+                    " EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = faces.id) AS rejected"
+                    " FROM faces WHERE asset_id = :a ORDER BY id FOR UPDATE"
+                ),
+                {"a": asset_id},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    matched = match_video_faces(
+        [(r["id"], r["video_ms"], (r["x"], r["y"], r["w"], r["h"])) for r in rows],
+        [(p["ms"], p["box"]) for p in parsed],
+    )
+    used = set(matched.values())
+    stays = [r for r in rows if r["id"] in used or r["decided"] or r["rejected"]]
+    unmatched_kept = [r["video_track"] for r in stays if r["id"] not in used]
+    offset = max(unmatched_kept) + 1 if unmatched_kept else 0
+    if offset + max((p["track"] for p in parsed), default=-1) > MAX_TRACK:
+        raise ResultInvalid("too many tracks")
+
+    out = VideoFacesStored()
+    for i, p in enumerate(parsed):
+        box = p["box"]
+        params = {
+            "x": box[0], "y": box[1], "w": box[2], "h": box[3], "s": p["score"],
+            "e": vector_literal(p["embedding"]), "m": model_id, "ms": p["ms"], "t": p["track"] + offset,
+        }  # fmt: skip
+        if i in matched:
+            face_id = matched[i]
+            await conn.execute(
+                text(
+                    "UPDATE faces SET x = :x, y = :y, w = :w, h = :h, detection_score = :s,"
+                    " embedding = CAST(CAST(:e AS text) AS vector), model_id = :m,"
+                    " video_ms = :ms, video_track = :t WHERE id = :id"
+                ),
+                {**params, "id": face_id},
+            )
+            out.updated += 1
+        else:
+            face_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO faces (asset_id, model_id, x, y, w, h, detection_score, embedding,"
+                        " video_ms, video_track) VALUES (:a, :m, :x, :y, :w, :h, :s,"
+                        " CAST(CAST(:e AS text) AS vector), :ms, :t) RETURNING id"
+                    ),
+                    {**params, "a": asset_id},
+                )
+            ).scalar_one()
+            out.inserted += 1
+        out.face_ids.append(face_id)
+        if crop is not None:
+            done = crop(face_id, p["frame"], box)
+            if inspect.isawaitable(done):
+                await done
+
+    for r in rows:
+        if r["id"] not in used and not r["decided"] and not r["rejected"]:
+            await conn.execute(text("DELETE FROM faces WHERE id = :id"), {"id": r["id"]})
+            out.deleted += 1
+            out.deleted_face_ids.append(r["id"])
+
+    await conn.execute(text("UPDATE assets SET video_faces_at = now() WHERE id = :a"), {"a": asset_id})
+    await publish_asset_changes(conn, [asset_id], ["faces"])
+    out.suggest_queued = await _queue_suggestions(conn, asset_id, model_id)
+    return out
+
+
 # ------------------------------------------------------------------ embeddings
 
 
@@ -257,7 +455,7 @@ async def store_clusters(conn: AsyncConnection, model_id: int, clusters: list[li
         rows = await conn.execute(
             text(
                 "SELECT f.id FROM faces f WHERE f.id = ANY(:ids) AND f.decided_by IS NULL"  # noqa: S608
-                " AND f.model_id = :m AND NOT " + hidden_sql("f.asset_id")
+                " AND f.video_ms IS NULL AND f.model_id = :m AND NOT " + hidden_sql("f.asset_id")
             ),
             {"ids": all_ids[start : start + _CHUNK], "m": model_id},
         )

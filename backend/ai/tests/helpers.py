@@ -142,15 +142,22 @@ async def make_face(
     status: str = "none",
     user_id: int | None = None,
     score: float | None = None,
+    video_ms: int | None = None,
+    track: int = 0,
 ) -> int:
-    """`status` confirmed/ignored needs `user_id`; suggested needs `person_id` (and `score`)."""
+    """`status` confirmed/ignored needs `user_id`; suggested needs `person_id` (and `score`).
+    A face on a video needs `video_ms` (and has `track`)."""
     face_id = (
         await conn.execute(
             text(
-                "INSERT INTO faces (asset_id, model_id, x, y, w, h, detection_score, embedding)"
-                " VALUES (:a, :m, :x, :y, :w, :h, 0.9, CAST(CAST(:e AS text) AS vector)) RETURNING id"
+                "INSERT INTO faces (asset_id, model_id, x, y, w, h, detection_score, embedding,"
+                " video_ms, video_track)"
+                " VALUES (:a, :m, :x, :y, :w, :h, 0.9, CAST(CAST(:e AS text) AS vector), :vms,"
+                " CASE WHEN CAST(:vms AS integer) IS NULL THEN NULL ELSE CAST(:vt AS smallint) END)"
+                " RETURNING id"
             ),
-            {"a": asset_id, "m": model_id, "e": vector_literal(vec), **dict(zip("xywh", box, strict=True))},
+            {"a": asset_id, "m": model_id, "e": vector_literal(vec), "vms": video_ms, "vt": track,
+             **dict(zip("xywh", box, strict=True))},
         )
     ).scalar_one()
     if status != "none":
@@ -170,7 +177,7 @@ async def face_row(conn, face_id: int):
         await conn.execute(
             text(
                 "SELECT id, asset_id, person_id, person_status, match_score, decided_by, revision,"
-                " x, y, cluster_id, model_id FROM faces WHERE id = :f"
+                " x, y, cluster_id, model_id, video_ms, video_track FROM faces WHERE id = :f"
             ),
             {"f": face_id},
         )

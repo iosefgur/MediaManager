@@ -49,6 +49,8 @@ class FakeServer:
         self.claim_error: dict[str, httpx.Response] = {}  # by job type in the claim
         self.pages: list[bytes] = []
         self.page_calls: list[int] = []
+        self.frame_calls: list[tuple[int, int]] = []
+        self.frame_response: dict[tuple[int, int], httpx.Response] = {}
 
     def add(self, job_type: str, n: int = 1, lease: float = 300, **input_) -> list[int]:
         ids = []
@@ -90,6 +92,10 @@ class FakeServer:
             await asyncio.sleep(0.005)
             return reply(200, {"jobs": []})
         parts = path.strip("/").split("/")
+        if path.startswith("/worker/jobs/") and parts[3] == "frames":
+            jid, index = int(parts[2]), int(parts[4])
+            self.frame_calls.append((jid, index))
+            return self.frame_response.get((jid, index), reply(200, content=f"frame{index}".encode()))
         if path.startswith("/worker/jobs/"):
             jid, action = int(parts[2]), parts[3]
             body = json.loads(request.content)
@@ -144,6 +150,18 @@ class FakeModels:
     def embed_image(self, image: bytes) -> list[float]:
         time.sleep(self.delay)
         return VEC768
+
+    def detect_video_frame(self, image: bytes) -> list[dict]:
+        self.calls.append("frame:" + image.decode())
+        if image == b"unreadable":
+            raise ImageUnreadable("x")
+        return [{"box": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}, "detection_score": 0.9,
+                 "embedding": VEC512, "px": 50.0, "sharp": 100.0}]
+
+    def build_tracks(self, candidates: list[dict]) -> list[dict]:
+        self.merged = candidates
+        return [{"frame": c["frame"], "track": 0, "box": c["box"], "detection_score": c["detection_score"],
+                 "embedding": c["embedding"]} for c in candidates[:1]]
 
     def cluster(self, pages, cancelled) -> list[list[int]]:
         self.cluster_pages = pages
@@ -221,10 +239,10 @@ async def test_batches_in_turn(server, models):
     assert [c for c in models.calls if c.startswith("use:")][:2] == ["use:face", "use:vision"]
 
 
-async def test_idle_claim_offers_all_three(server, models):
-    await run_until(server, models, lambda: any(len(c["job_types"]) == 3 for c in server.claims))
-    combined = next(c for c in server.claims if len(c["job_types"]) == 3)
-    assert set(combined["job_types"]) == {"detect_faces", "embed_image", "cluster_faces"}
+async def test_idle_claim_offers_all_four(server, models):
+    await run_until(server, models, lambda: any(len(c["job_types"]) == 4 for c in server.claims))
+    combined = next(c for c in server.claims if len(c["job_types"]) == 4)
+    assert set(combined["job_types"]) == {"detect_faces", "embed_image", "cluster_faces", "detect_video_faces"}
     assert combined["models"] == {"face": FACE_MODEL, "embedding": EMBEDDING_MODEL}
 
 
@@ -384,3 +402,65 @@ def test_config(monkeypatch, tmp_path):
         Config.from_env({"MM_WORKER_TOKEN": "t", "MM_WORKER_THREADS": "0"})
     with pytest.raises(ConfigError):
         Config.from_env({"MM_WORKER_TOKEN": "t", "MM_SERVER_URL": "ftp://x"})
+
+
+FRAMES = [{"index": i, "ms": 1000 + 10000 * i, "width": 640, "height": 480} for i in range(3)]
+
+
+async def test_video_job_comes_after_the_photo_round_and_returns_tracks(server, models):
+    (photo,) = server.add("detect_faces")
+    (video,) = server.add("detect_video_faces", duration_ms=40000, frames=FRAMES)
+    await run_until(server, models, lambda: len(server.completed) == 2)
+    done = dict(server.completed)
+    assert done[video] == {
+        "job_type": "detect_video_faces", "model": FACE_MODEL, "method": "tracks-1", "frames_read": 3,
+        "faces": [{"frame": 0, "track": 0, "box": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
+                   "detection_score": 0.9, "embedding": VEC512}],
+    }
+    assert photo in done
+    assert [i for _, i in server.frame_calls] == [0, 1, 2]  # one request per frame, in order
+    assert [c["ms"] for c in models.merged] == [1000, 11000, 21000]
+    # the photo job was claimed (and finished) before the first claim of a video job
+    order = [c["job_types"] for c in server.claims if c["wait_seconds"] == 0]
+    first_video = order.index(["detect_video_faces"])
+    assert ["detect_faces"] in order[:first_video] and ["cluster_faces"] in order[:first_video]
+    video_claim = next(c for c in server.claims if c["job_types"] == ["detect_video_faces"])
+    assert video_claim["limit"] == 1 and video_claim["models"] == {"face": FACE_MODEL}
+    assert "use:face" in models.calls
+
+
+async def test_video_job_is_not_claimed_while_photo_work_remains(server, models):
+    server.add("detect_faces", 3)
+    server.add("detect_video_faces", frames=FRAMES)
+    await run_until(server, models, lambda: len(server.completed) == 4)
+    claims = [c["job_types"] for c in server.claims if c["wait_seconds"] == 0]
+    # a video claim only after a round that offered all three photo types and leased nothing
+    first_video = claims.index(["detect_video_faces"])
+    last_photo_lease = max(i for i, c in enumerate(claims) if c == ["detect_faces"])
+    assert first_video > last_photo_lease
+
+
+async def test_video_job_skips_unreadable_frames(server, models):
+    (video,) = server.add("detect_video_faces", frames=FRAMES)
+    server.frame_response[(video, 1)] = reply(200, content=b"unreadable")
+    models.delay = 0
+    await run_until(server, models, lambda: server.completed)
+    result = dict(server.completed)[video]
+    assert result["frames_read"] == 2
+    assert len(models.merged) == 2
+
+
+async def test_video_job_with_no_readable_frame_gives_up(server, models):
+    (video,) = server.add("detect_video_faces", frames=FRAMES[:1])
+    server.frame_response[(video, 0)] = reply(200, content=b"unreadable")
+    await run_until(server, models, lambda: server.failed)
+    assert (server.failed[0][1]["action"], server.failed[0][1]["code"]) == ("give_up", "image_unreadable")
+
+
+async def test_video_job_with_a_missing_frame_is_dropped_and_wrong_model_is_released(server, models):
+    gone, rejected = server.add("detect_video_faces", 2, frames=FRAMES[:1])
+    server.frame_response[(gone, 0)] = error(404, "not_found")
+    server.complete_response[rejected] = error(422, "validation_failed")
+    await run_until(server, models, lambda: server.failed)
+    failed = {jid: (b["action"], b["code"]) for jid, b in server.failed}
+    assert failed == {rejected: ("give_up", "result_rejected")}  # `gone` is not ours any more: nothing to report

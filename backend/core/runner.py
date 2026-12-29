@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import logging
 import time
+from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -24,6 +25,7 @@ from backend.core.jobs import (
     fail_job,
     limit_claim,
 )
+from backend.core.videofaces import MAX_LIVE_DETECT_JOBS, clean_stale_frames
 
 log = logging.getLogger(__name__)
 
@@ -33,7 +35,7 @@ HANDLER_MODULES = (
     "backend.ai.handlers",
     "backend.editor.handlers",
 )
-LANE_JOB_TYPES = ("make_playback",)  # claimed by a loop of their own, one at a time
+LANE_JOB_TYPES = ("make_playback", "sample_video_frames")  # a loop of their own, one at a time; copies first
 _CLEANUP_EVERY = 3600.0
 _HISTORY_CLEANUP_EVERY = 86400.0
 _CLUSTER_CHECK_EVERY = 6 * 3600.0
@@ -101,12 +103,27 @@ class JobRunner:
         types = [t for t in LANE_JOB_TYPES if t in self.handlers]
         if not types or self._lane_running:
             return False
+        if "sample_video_frames" in types and await self._frames_waiting():
+            types.remove("sample_video_frames")  # frames never pile up on the disk while the worker is off
         rows = await limit_claim(self.engine, await claim_jobs(self.engine, types, 1), 1)
         for row in rows:
             task = asyncio.create_task(self._execute(row, leases.get(row["job_type"], 300)))
             self._lane_running.add(task)
             task.add_done_callback(self._finished)
         return bool(rows)
+
+    async def _frames_waiting(self) -> bool:
+        """20 or more `detect_video_faces` jobs are live: the lane takes no more frames (a disk cap)."""
+        async with self.engine.connect() as conn:
+            live = (
+                await conn.execute(
+                    text(
+                        "SELECT count(*) FROM jobs WHERE job_type = 'detect_video_faces'"
+                        " AND status IN ('queued', 'running')"
+                    )
+                )
+            ).scalar_one()
+        return live >= MAX_LIVE_DETECT_JOBS
 
     async def run(self) -> None:
         """Run until `stop()`; then give running jobs a moment, and hand back what is left."""
@@ -279,14 +296,15 @@ class JobRunner:
             return
         self._next_history_cleanup = time.monotonic() + _HISTORY_CLEANUP_EVERY
         try:
-            await clean_history(self.engine)
+            await clean_history(self.engine, self.settings.data_dir)
         except Exception as exc:
             log.warning("history cleanup failed (%s)", type(exc).__name__)
             self._next_history_cleanup = time.monotonic() + _CLEANUP_EVERY
 
 
-async def clean_history(engine: AsyncEngine) -> None:
-    """Daily: old file batches, undo journals, and sets and views deleted a month ago."""
+async def clean_history(engine: AsyncEngine, data_dir: Path | None = None) -> None:
+    """Daily: old file batches, undo journals, and sets and views deleted a month ago, and the frames of
+    videos older than 7 days whose faces are not being found."""
     async with engine.begin() as conn:
         # Operations and the undo batches of a deleted batch go with it (cascade), so a batch
         # stays while it, or a batch that undoes it, has a pending operation.
@@ -303,3 +321,16 @@ async def clean_history(engine: AsyncEngine) -> None:
         await conn.execute(text("DELETE FROM sets WHERE deleted_at < now() - interval '30 days'"))
         await conn.execute(text("DELETE FROM saved_views WHERE deleted_at < now() - interval '30 days'"))
     await clean_query_embeddings(engine)
+    if data_dir is not None:
+        async with engine.connect() as conn:
+            live = set(
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT asset_id FROM jobs WHERE job_type = 'detect_video_faces'"
+                            " AND status IN ('queued', 'running')"
+                        )
+                    )
+                ).scalars()
+            )
+        await asyncio.to_thread(clean_stale_frames, data_dir, live)

@@ -10,9 +10,12 @@ from pathlib import Path
 # Change a recipe only together with its version (and the model change that is not designed yet).
 FACE_MODEL = {"provider": "local", "name": "buffalo_l", "version": "fp32-det640-1"}
 EMBEDDING_MODEL = {"provider": "local", "name": "siglip2-base-patch16-224", "version": "fp32-1"}
+# The worker's video method (filters, tracks, the clearest faces; `tracks.py`), reported as `result.method`.
+VIDEO_METHOD = "tracks-1"
 MODEL_OF_KIND = {"face": FACE_MODEL, "embedding": EMBEDDING_MODEL}
 KIND_OF_JOB = {
     "detect_faces": "face",
+    "detect_video_faces": "face",
     "cluster_faces": "face",
     "embed_image": "embedding",
     "embed_text": "embedding",

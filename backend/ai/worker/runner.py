@@ -2,8 +2,9 @@
 
 Two loops run in one process:
 - the search loop: `embed_text`, one job per claim, long poll 25 s, the text model stays loaded;
-- the batch loop: `detect_faces` (8), `embed_image` (8) and `cluster_faces` (1) in turn without waiting, and
-  when a whole round finds nothing one claim of all three with a 25 s wait.
+- the batch loop: `detect_faces` (8), `embed_image` (8) and `cluster_faces` (1) in turn without waiting;
+  when a whole round finds nothing, one claim of `detect_video_faces` (1, no wait: videos come after all
+  photo work), and if that finds nothing too, one claim of all four with a 25 s wait.
 
 Nothing here imports numpy or onnxruntime: `models` is any object with the methods listed in `Models`.
 """
@@ -21,7 +22,13 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from backend.ai.worker.api import Api, ApiError, Stopping
-from backend.ai.worker.config import EMBEDDING_MODEL, FACE_MODEL, KIND_OF_JOB, MODEL_OF_KIND
+from backend.ai.worker.config import (
+    EMBEDDING_MODEL,
+    FACE_MODEL,
+    KIND_OF_JOB,
+    MODEL_OF_KIND,
+    VIDEO_METHOD,
+)
 from backend.ai.worker.errors import Cancelled, ImageUnreadable
 
 log = logging.getLogger("worker")
@@ -29,6 +36,7 @@ log = logging.getLogger("worker")
 RECORD_BYTES = 2056  # int64 face ID + 512 float32, little-endian (getFaceEmbeddings)
 PAGE_FACES = 5000
 BATCH_ORDER = (("detect_faces", 8), ("embed_image", 8), ("cluster_faces", 1))
+VIDEO_JOB = "detect_video_faces"  # claimed only after a round of BATCH_ORDER leased nothing
 IDLE_WAIT = 25
 
 
@@ -40,6 +48,12 @@ class Models(Protocol):
 
     def detect_faces(self, image: bytes) -> list[dict]: ...
     def embed_image(self, image: bytes) -> list[float]: ...
+    def detect_video_frame(self, image: bytes) -> list[dict]:
+        """Candidate faces of one frame: `box`, `detection_score`, `embedding`, `px`, `sharp`."""
+
+    def build_tracks(self, candidates: list[dict]) -> list[dict]:
+        """Result `faces` of `detect_video_faces` from candidates that also carry `frame` and `ms`."""
+
     def cluster(self, pages: list[bytes], cancelled: Callable[[], bool]) -> list[list[int]]: ...
 
 
@@ -186,7 +200,8 @@ class Worker:
     # ------------------------------------------------------------------ batch loop
 
     def _enabled(self) -> list[str]:
-        return [t for t, _ in BATCH_ORDER if t not in self.disabled]
+        """Job types the idle claim offers: the three of the photo round and the video job."""
+        return [t for t in [*(t for t, _ in BATCH_ORDER), VIDEO_JOB] if t not in self.disabled]
 
     async def batch_loop(self) -> None:
         failures = [0]
@@ -202,6 +217,11 @@ class Worker:
                 if jobs:
                     got = True
                     await self._run_batch(job_type, jobs)
+            if not got and not self.stop.is_set() and VIDEO_JOB not in self.disabled:
+                jobs = await self._claim([VIDEO_JOB], 1, 0, failures)
+                if jobs:
+                    got = True
+                    await self._run_batch(VIDEO_JOB, jobs)
             if not got and not self.stop.is_set() and self._enabled():
                 jobs = await self._claim(self._enabled(), 8, self.idle_wait, failures)
                 if jobs:
@@ -212,7 +232,7 @@ class Worker:
         states = [JobState(j, now) for j in jobs]
         beat = asyncio.create_task(self._heartbeats(states))
         try:
-            kind = {"detect_faces": "face", "embed_image": "vision"}.get(job_type)
+            kind = {"detect_faces": "face", VIDEO_JOB: "face", "embed_image": "vision"}.get(job_type)
             try:
                 await asyncio.to_thread(self.models.use_batch, kind)
             except Exception as exc:
@@ -228,6 +248,8 @@ class Worker:
                     continue
                 if job_type == "cluster_faces":
                     work = self._cluster_job(st)
+                elif job_type == VIDEO_JOB:
+                    work = self._video_job(st)
                 else:
                     work = self._image_job(job_type, st)
                 await self._finish_job(st, work)
@@ -343,6 +365,46 @@ class Worker:
             log.warning("job %s: model failed (%s)", st.id, type(exc).__name__)
             await self._fail(st, "retry", "model_error", type(exc).__name__)
         return None
+
+    async def _video_job(self, st: JobState) -> dict | None:
+        """Read the frames one by one, find the faces, merge them into tracks (`tracks.py`)."""
+        frames = st.job["input"]["frames"]
+        total = len(frames)
+        st.progress = {"done": 0, "total": total}
+        candidates: list[dict] = []
+        read = 0
+        for frame in frames:
+            if st.lost:
+                return None
+            image = await self._until_stop(self.api.video_frame(st.id, frame["index"]))
+            try:
+                found = await asyncio.to_thread(self.models.detect_video_frame, image)
+            except ImageUnreadable:
+                log.warning("job %s: frame %s is unreadable; skipped", st.id, frame["index"])
+                continue
+            except Exception as exc:
+                log.warning("job %s: model failed (%s)", st.id, type(exc).__name__)
+                await self._fail(st, "retry", "model_error", type(exc).__name__)
+                return None
+            read += 1
+            st.progress = {"done": read, "total": total}
+            candidates += [{**f, "frame": frame["index"], "ms": frame["ms"]} for f in found]
+        if read == 0:
+            await self._fail(st, "give_up", "image_unreadable", "no frame could be read")
+            return None
+        try:
+            faces = await asyncio.to_thread(self.models.build_tracks, candidates)
+        except Exception as exc:
+            log.warning("job %s: merging failed (%s)", st.id, type(exc).__name__)
+            await self._fail(st, "retry", "model_error", type(exc).__name__)
+            return None
+        return {
+            "job_type": VIDEO_JOB,
+            "model": FACE_MODEL,
+            "method": VIDEO_METHOD,
+            "frames_read": read,
+            "faces": faces,
+        }
 
     async def _cluster_job(self, st: JobState) -> dict | None:
         total = int(st.job["input"].get("face_count", 0))

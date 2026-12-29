@@ -39,6 +39,7 @@ from backend.core.scans import (
     start_scan,
 )
 from backend.core.serialize import JOB_COLUMNS, SCAN_COLUMNS, iso, job_dict, scan_dict
+from backend.core.visibility import visible_file
 
 router = new_router()
 WEBSOCKET_ROLES = {"/events": "member"}  # checked in the socket itself, see docs/events.md
@@ -47,6 +48,7 @@ JobType = Literal[
     "move_files", "undo_file_batch", "extract_metadata", "make_previews", "derive_tags", "write_xmp",
     "suggest_people", "suggest_groups", "suggest_places", "scan_library", "embed_text", "answer_question",
     "detect_faces", "embed_image", "cluster_faces", "describe_image", "make_playback", "borrow_from_photos",
+    "sample_video_frames", "detect_video_faces",
 ]
 JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]
 Cursor = Annotated[str | None, Query(max_length=2000)]
@@ -310,7 +312,8 @@ async def list_scan_issues(
 # One rule for "failed jobs that still count", used by the summary and the list. A failed
 # job is left out when (1) a newer job row with the same type and key exists, or (2) its
 # photo got the result after the failure (make_previews -> assets.previews_at,
-# extract_metadata -> assets.metadata_at, embed_image -> asset_embeddings.created_at).
+# extract_metadata -> assets.metadata_at, embed_image -> asset_embeddings.created_at,
+# detect_video_faces -> assets.video_faces_at).
 # Joins and anti-joins, not correlated subqueries per row (those took minutes).
 LIVE_FAILED_FROM = (
     "jobs j"
@@ -323,6 +326,7 @@ LIVE_FAILED_FROM = (
     " AND NOT coalesce(j.job_type = 'make_previews' AND a.previews_at > j.finished_at, false)"
     " AND NOT coalesce(j.job_type = 'extract_metadata' AND a.metadata_at > j.finished_at, false)"
     " AND NOT coalesce(j.job_type = 'embed_image' AND e.at > j.finished_at, false)"
+    " AND NOT coalesce(j.job_type = 'detect_video_faces' AND a.video_faces_at > j.finished_at, false)"
 )
 
 JOB_SUMMARY_SQL = (
@@ -418,7 +422,7 @@ async def retry_job(id: PathId, user: User, engine: Engine, settings: Config) ->
 class ReprocessBody(Body):
     job_type: Literal[
         "extract_metadata", "make_previews", "make_playback", "derive_tags", "suggest_places",
-        "detect_faces", "embed_image", "describe_image",
+        "detect_faces", "detect_video_faces", "embed_image", "describe_image",
     ]
     selection: Selection
     provider: Literal["local", "gemini"] = "local"
@@ -426,9 +430,12 @@ class ReprocessBody(Body):
 
 @router.post("/jobs/reprocess", operation_id="reprocessAssets", status_code=202, **role("admin"))
 async def reprocess_assets(body: ReprocessBody, user: User, engine: Engine) -> dict:
-    """Only `make_playback` is built so far: the other job types answer 422 `validation_failed`."""
-    if body.job_type != "make_playback":
+    """`make_playback` and `detect_video_faces` are built so far: the other job types answer 422
+    `validation_failed`."""
+    if body.job_type not in ("make_playback", "detect_video_faces"):
         raise ApiError(422, "validation_failed", "this job type cannot be run again from here yet")
+    if body.job_type == "detect_video_faces":
+        return await _reprocess_video_faces(body, user, engine)
     async with engine.begin() as conn:
         ids = await resolve_selection(conn, body.selection, user)
         videos = list(
@@ -453,6 +460,35 @@ async def reprocess_assets(body: ReprocessBody, user: User, engine: Engine) -> d
             for asset_id in videos:
                 await enqueue(conn, "make_playback", f"asset:{asset_id}", asset_id, created_by=user.id)
             await publish_asset_changes(conn, videos, ["playback"])
+    return {"matched": len(ids), "changed": len(videos), "skipped": len(ids) - len(videos)}
+
+
+async def _reprocess_video_faces(body: ReprocessBody, user, engine) -> dict:
+    """The trial of faces in videos and its re-runs: `sample_video_frames` for each video that is not
+    hidden, has a ready playback copy and has neither job queued or running. Images, hidden videos,
+    videos without a ready copy and videos in progress are counted in `skipped`. Faces already found
+    stay until the new result is stored."""
+    async with engine.begin() as conn:
+        ids = await resolve_selection(conn, body.selection, user)
+        videos = list(
+            (
+                await conn.execute(
+                    text(
+                        "SELECT a.id FROM assets a WHERE a.id = ANY(CAST(:ids AS bigint[]))"  # noqa: S608
+                        " AND a.asset_type = 'video' AND a.playback_at IS NOT NULL"
+                        " AND EXISTS (SELECT 1 FROM asset_files vf WHERE vf.asset_id = a.id"
+                        f"  AND vf.status = 'present' AND {visible_file('vf')})"
+                        " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id"
+                        "  AND j.status IN ('queued', 'running')"
+                        "  AND j.job_type IN ('sample_video_frames', 'detect_video_faces'))"
+                        " ORDER BY a.id"
+                    ),
+                    {"ids": ids},
+                )
+            ).scalars()
+        )
+        for asset_id in videos:
+            await enqueue(conn, "sample_video_frames", f"asset:{asset_id}", asset_id, created_by=user.id)
     return {"matched": len(ids), "changed": len(videos), "skipped": len(ids) - len(videos)}
 
 

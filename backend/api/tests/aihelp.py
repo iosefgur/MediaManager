@@ -126,11 +126,22 @@ class FakeStore(types.ModuleType):
         super().__init__("backend.ai.store")
         self.calls = []
         self.fail = False
+        self.deleted_face_ids = []
 
     async def store_detect_faces(self, conn, asset_id, model_id, faces):
         if self.fail:
             raise self.ResultInvalid("bad faces")
         self.calls.append(("faces", asset_id, model_id, len(faces)))
+
+    async def store_detect_video_faces(self, conn, asset_id, model_id, result, frames, crop=None):
+        if self.fail:
+            raise self.ResultInvalid("bad video faces")
+        self.calls.append(("video_faces", asset_id, model_id, len(result["faces"]), len(frames),
+                           result["method"], result["frames_read"]))
+        for i, f in enumerate(result["faces"]):
+            if crop is not None:
+                await crop(9000 + i, f["frame"], (f["box"]["x"], f["box"]["y"], f["box"]["w"], f["box"]["h"]))
+        return types.SimpleNamespace(deleted_face_ids=list(self.deleted_face_ids))
 
     async def store_embed_image(self, conn, asset_id, model_id, embedding):
         self.calls.append(("image", asset_id, model_id, len(embedding)))

@@ -5,7 +5,7 @@ import type { Face } from '../api/types';
 import { DECISION_CHUNK, faceBulkText, pickFaceRange, pickOfFace, runFaceBulk, strongFaces, summarizeFaces, type FaceOutcome, type FacePick } from '../lib/suggestBulk';
 
 const face = (id: number, over: Partial<Face> = {}): Face =>
-  ({ id, asset_id: id + 1000, box: { x: 0, y: 0, w: 1, h: 1 }, person_id: 5, person_name: 'Dana', person_status: 'suggested', match_score: 0.8, cluster_id: null, decided_by: null, revision: 1, ...over }) as Face;
+  ({ id, asset_id: id + 1000, box: { x: 0, y: 0, w: 1, h: 1 }, person_id: 5, person_name: 'Dana', person_status: 'suggested', match_score: 0.8, cluster_id: null, video_ms: null, video_track: null, decided_by: null, revision: 1, ...over }) as Face;
 
 describe('picking suggested faces', () => {
   it('only a suggested face with a person can be picked', () => {

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
 import os
 import threading
 from typing import Annotated, Literal
@@ -43,7 +42,11 @@ from backend.api.errors import ApiError
 from backend.api.guard import Config, Engine, User, new_router, role
 from backend.core.db import is_retryable, run_transaction
 from backend.core.events import publish, publish_asset_changes
+from backend.core.facecrop import crop_webp
+from backend.core import videofaces
 from backend.core.jobs import enqueue, queue_group_suggestions
+from backend.core.playback import playback_path
+from backend.core.video import VideoTimeout, VideoToolMissing
 from backend.core.visibility import visible_file
 
 router = new_router()
@@ -78,7 +81,7 @@ WITH RECURSIVE grp(root, id) AS (
 -- does not depend on table statistics. The visible-file rule is the one of `_listed` and of the
 -- photo count (a present file outside [Originals], in a source in use).
 fr0 AS MATERIALIZED (
-  SELECT f.id, f.person_id, f.person_status, f.asset_id, f.detection_score,
+  SELECT f.id, f.person_id, f.person_status, f.asset_id, f.detection_score, f.video_ms,
          (f.model_id = {_ACTIVE_FACE_MODEL}) AS active
   FROM faces f
   WHERE f.person_id IN (SELECT id FROM grp) AND f.person_status IN ('confirmed', 'suggested')),
@@ -97,19 +100,24 @@ counts AS (
   SELECT person_id,
     count(*) FILTER (WHERE person_status = 'confirmed' AND active) AS confirmed_count,
     count(*) FILTER (WHERE person_status = 'suggested' AND active) AS suggested_count,
-    max(detection_score) FILTER (WHERE person_status = 'confirmed' AND active) AS top
+    max(detection_score) FILTER (WHERE person_status = 'confirmed' AND active AND video_ms IS NULL) AS top_photo,
+    max(detection_score) FILTER (WHERE person_status = 'confirmed' AND active) AS top_any
   FROM fr GROUP BY person_id),
--- The cover: the best confirmed face, then the lowest id (aggregates, no sorting of 45,000 rows).
+-- The cover: the best confirmed face on a photo, then the lowest id (aggregates, no sorting of 45,000
+-- rows); a face on a video only for a person with no confirmed face on a photo.
 covers AS (
   SELECT c.person_id, min(c.id) AS id
-  FROM fr c JOIN counts t ON t.person_id = c.person_id AND c.detection_score = t.top
+  FROM fr c JOIN counts t ON t.person_id = c.person_id
+    AND c.detection_score = coalesce(t.top_photo, t.top_any)
+    AND (t.top_photo IS NULL OR c.video_ms IS NULL)
   WHERE c.person_status = 'confirmed' AND c.active
   GROUP BY c.person_id),
+-- Photos only: a confirmed face on a video counts for the video (video_counts), never as a photo.
 -- Counting by grouping (hash), not by count(DISTINCT), which sorts.
 photo_counts AS (
   SELECT root, count(*) AS n FROM (
     SELECT g.root, fr.asset_id
-    FROM grp g JOIN fr ON fr.person_id = g.id AND fr.person_status = 'confirmed'
+    FROM grp g JOIN fr ON fr.person_id = g.id AND fr.person_status = 'confirmed' AND fr.video_ms IS NULL
     GROUP BY g.root, fr.asset_id) d
   GROUP BY root),
 -- Videos once per surviving person; only probable when no merged person is confirmed in it.
@@ -396,6 +404,8 @@ _DECIDE_VIDEO_PEOPLE = """
 INSERT INTO video_people AS vp (asset_id, person_id, source, status, decided_by, decided_at)
 SELECT a, p, 'human', :status, :u, clock_timestamp()
 FROM unnest(CAST(:aids AS bigint[])) AS a CROSS JOIN unnest(CAST(:pids AS bigint[])) AS p
+WHERE CAST(:status AS text) <> 'removed' OR NOT EXISTS (
+  SELECT 1 FROM faces f WHERE f.asset_id = a AND f.person_id = p AND f.person_status = 'confirmed')
 ON CONFLICT ON CONSTRAINT video_people_pkey DO UPDATE
   SET status = EXCLUDED.status, decided_by = EXCLUDED.decided_by, decided_at = EXCLUDED.decided_at
   WHERE vp.status <> EXCLUDED.status
@@ -464,6 +474,18 @@ async def bulk_set_video_people(body: BulkVideoPeopleBody, user: User, engine: E
         )
         # The lock of the background rule, so the two never interleave (before the first row is read).
         await conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('borrow_from_photos', 0))"))
+        suggested: set[tuple[int, int]] = set()
+        if status == "removed":  # a removal takes back the person's suggestions on the video's faces
+            suggested = {
+                (r.asset_id, r.person_id)
+                for r in await conn.execute(
+                    text(
+                        "SELECT DISTINCT asset_id, person_id FROM faces WHERE person_status = 'suggested'"
+                        " AND asset_id = ANY(CAST(:aids AS bigint[])) AND person_id = ANY(CAST(:pids AS bigint[]))"
+                    ),
+                    {"aids": aids, "pids": pids},
+                )
+            }
         rows = (
             await conn.execute(
                 text(_DECIDE_VIDEO_PEOPLE),
@@ -475,7 +497,10 @@ async def bulk_set_video_people(body: BulkVideoPeopleBody, user: User, engine: E
             await abandon_change(conn)
             return {"matched": matched, "changed": 0, "skipped": matched, "change_id": None}
         await end_change(conn)
-        await publish_asset_changes(conn, sorted({r.asset_id for r in rows}), ["people"])
+        changed = {(r.asset_id, r.person_id) for r in rows}
+        with_faces = sorted({a for a, _ in changed & suggested})  # suggestions taken back: `faces` too
+        await publish_asset_changes(conn, sorted({a for a, _ in changed} - set(with_faces)), ["people"])
+        await publish_asset_changes(conn, with_faces, ["people", "faces"])
         for person_id in sorted({r.person_id for r in rows}):
             await _announce_person(conn, person_id)
         return {
@@ -488,7 +513,8 @@ async def bulk_set_video_people(body: BulkVideoPeopleBody, user: User, engine: E
 # ---------------------------------------------------------------- Faces
 
 _FACE_COLUMNS = (
-    "f.id, f.asset_id, f.x, f.y, f.w, f.h, f.person_id, pe.name AS person_name, f.person_status,"
+    "f.id, f.asset_id, f.x, f.y, f.w, f.h, f.video_ms, f.video_track, f.person_id, pe.name AS person_name,"
+    " f.person_status,"
     " f.match_score, f.cluster_id, f.decided_by, f.revision"
 )
 # Faces of the active model on photos that are not hidden.
@@ -508,6 +534,8 @@ def face_dict(row) -> dict:
         "id": row["id"],
         "asset_id": row["asset_id"],
         "box": {"x": row["x"], "y": row["y"], "w": row["w"], "h": row["h"]},
+        "video_ms": row["video_ms"],
+        "video_track": row["video_track"],
         "person_id": row["person_id"],
         "person_name": row["person_name"],
         "person_status": row["person_status"],
@@ -548,8 +576,8 @@ async def list_faces(
         if value is not None:
             where.append(f"{column} = :{name}")
             p[name] = value
-    if ungrouped:
-        where.append("f.cluster_id IS NULL")
+    if ungrouped:  # faces on videos are never grouped: they are not "outside any group", they are left out
+        where.append("f.cluster_id IS NULL AND f.video_ms IS NULL")
     if undecided:  # `none` and `suggested`: whoever carries a suggestion is still undecided
         where.append("f.decided_by IS NULL")
     if after is not None:
@@ -595,29 +623,7 @@ async def list_faces(
     return {"items": [face_dict(r) for r in page], "next_cursor": next_cursor}
 
 
-_CROP_SIDE_FACTOR = 1.6  # the crop is the face with some room around it
-_CROP_PIXELS = 256
-
-
-def _crop(data: bytes, box: tuple[float, float, float, float]) -> bytes:
-    from PIL import Image
-
-    x, y, w, h = box
-    with Image.open(io.BytesIO(data)) as image:
-        image.load()
-        width, height = image.size
-        side = min(max(w * width, h * height) * _CROP_SIDE_FACTOR, width, height)
-        side = max(side, 1.0)
-        left = min(max((x + w / 2) * width - side / 2, 0), width - side)
-        top = min(max((y + h / 2) * height - side / 2, 0), height - side)
-        piece = image.convert("RGB").crop(
-            (round(left), round(top), round(left + side), round(top + side))
-        )
-        if piece.width > _CROP_PIXELS:
-            piece = piece.resize((_CROP_PIXELS, _CROP_PIXELS), Image.Resampling.LANCZOS)
-        out = io.BytesIO()
-        piece.save(out, "WEBP", quality=80)
-        return out.getvalue()
+_crop = crop_webp  # one rule for photos and videos (backend/core/facecrop.py); tests replace `_crop`
 
 
 def _crop_cache_path(data_dir, face_id: int, revision: int, box, mtime_ns: int):
@@ -650,6 +656,32 @@ def _cached_crop(cached, preview, box) -> bytes:
     return body
 
 
+async def _video_face_image(id: int, request: Request, settings, row) -> Response:
+    """The crop of a face on a video: the file the server kept when the face was stored; if it is gone,
+    cut again from the playback copy at `video_ms` (and kept), or 404 `preview_not_ready`."""
+    box = (row["x"], row["y"], row["w"], row["h"])
+    etag = _etag("face", id, row["revision"], *box, row["video_ms"])
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    if _not_modified(request, etag):
+        return Response(status_code=304, headers=headers)
+    content_hash = bytes(row["content_hash"])
+    stored = videofaces.crop_path(settings.data_dir, content_hash, id)
+    try:
+        body = await asyncio.to_thread(stored.read_bytes)
+    except OSError:
+        body = b""
+    if not body:
+        copy = playback_path(settings.data_dir, content_hash)
+        try:
+            body = await asyncio.to_thread(videofaces.recut_crop, settings, copy, row["video_ms"], box)
+        except FileNotFoundError:
+            raise ApiError(404, "preview_not_ready", "the playback copy is not ready") from None
+        except (VideoToolMissing, VideoTimeout, videofaces.CannotSample, OSError) as exc:
+            raise ApiError(404, "image_unreadable", "the face cannot be cut from the video") from exc
+        await asyncio.to_thread(videofaces.store_crop, stored, body)
+    return Response(body, media_type="image/webp", headers=headers)
+
+
 @router.get("/faces/{id}/image", operation_id="getFaceImage", **role("member"))
 async def get_face_image(
     id: PathId, request: Request, engine: Engine, settings: Config, user: User
@@ -660,7 +692,7 @@ async def get_face_image(
         row = (
             await conn.execute(
                 text(
-                    f"SELECT f.x, f.y, f.w, f.h, f.revision, a.content_hash {_FACE_FROM}"
+                    f"SELECT f.x, f.y, f.w, f.h, f.revision, f.video_ms, a.content_hash {_FACE_FROM}"
                     f" WHERE f.id = :id AND {_FACE_VISIBLE}"
                 ),
                 {"id": id},
@@ -668,6 +700,8 @@ async def get_face_image(
         ).mappings().first()
     if row is None:
         raise ApiError(404, "not_found", "no such face")
+    if row["video_ms"] is not None:
+        return await _video_face_image(id, request, settings, row)
     path = preview_path(settings.data_dir, bytes(row["content_hash"]), "preview")
     try:
         stat = path.stat()
@@ -724,7 +758,7 @@ async def _decide_one(conn: AsyncConnection, user_id: int, d: Decision, touched:
     face = (
         await conn.execute(
             text(
-                f"SELECT f.id, f.asset_id, f.revision, f.person_id, f.person_status {_FACE_FROM}"
+                f"SELECT f.id, f.asset_id, f.revision, f.person_id, f.person_status, f.video_ms {_FACE_FROM}"
                 f" WHERE f.id = :id AND {_FACE_VISIBLE} FOR UPDATE OF f"
             ),
             {"id": d.face_id},
@@ -789,6 +823,8 @@ async def _decide_one(conn: AsyncConnection, user_id: int, d: Decision, touched:
     if old_person is not None and old_person != d.person_id:
         touched["people"].add(old_person)
     touched["assets"].add(face["asset_id"])
+    if face["video_ms"] is not None:  # the triggers changed the video's people too
+        touched["video_assets"].add(face["asset_id"])
     return {"face_id": d.face_id, "result": "applied", "face": await _load_face(conn, d.face_id)}
 
 
@@ -802,13 +838,17 @@ async def _follow_up(conn: AsyncConnection, user_id: int, touched: dict, *, grou
         await enqueue(conn, "suggest_people", f"asset:{asset_id}", asset_id, created_by=user_id)
     for person_id in sorted(touched["people"]):
         await _announce_person(conn, person_id)
-    await publish_asset_changes(conn, sorted(touched["assets"]), ["faces"])
+    videos = touched["video_assets"]
+    await publish_asset_changes(conn, sorted(touched["assets"] - videos), ["faces"])
+    await publish_asset_changes(conn, sorted(videos), ["faces", "people"])
     if groups:  # the suggested names of the groups; one job, a few seconds after the first decision
         await queue_group_suggestions(conn, user_id)
 
 
 def _touched() -> dict:
-    return {"people": set(), "assets": set(), "suggest_people": set(), "suggest_assets": set()}
+    return {
+        "people": set(), "assets": set(), "video_assets": set(), "suggest_people": set(), "suggest_assets": set(),
+    }
 
 
 @router.post("/faces/decisions", operation_id="decideFaces", **role("member"))

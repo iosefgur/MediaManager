@@ -479,7 +479,9 @@ export interface paths {
          *       Already confirmed: skipped.
          *     - `remove`: the person is not in the video. A guess or a confirmation becomes `removed` in
          *       your name, and a person who was not listed gets a `removed` row too, so the guess never
-         *       comes for this video. Already removed: skipped.
+         *       comes for this video, and the person is no longer suggested for the video's faces (their
+         *       suggestions there are taken back). Already removed: skipped. A person with a confirmed
+         *       face in the video: skipped (clear or change the face with `decideFaces` first).
          *
          *     The latest decision wins, whoever made it; no revision is needed. `matched` is the number of
          *     pairs, `changed` the rows changed, `skipped` the rest. Runs in one transaction: if any ID is
@@ -489,8 +491,8 @@ export interface paths {
          *     a merged person is 409 `person_merged` with `details.person_id` and `details.merged_into_id`
          *     (send the surviving person). Videos whose files are all missing are accepted. Undo with
          *     `undoChange` and the `change_id` (null when nothing changed). Sends `asset.changed` with
-         *     `people` for the videos changed (`resync` with `bulk_change` over 200) and `person.changed`
-         *     for each person whose rows changed. The server takes the lock of the background rule
+         *     `people` for the videos changed, also `faces` where suggestions were taken back (`resync`
+         *     with `bulk_change` over 200), and `person.changed` for each person whose rows changed. The server takes the lock of the background rule
          *     (docs/architecture.md, "People in videos") first, so the two never interleave.
          */
         post: operations["bulkSetVideoPeople"];
@@ -1015,7 +1017,7 @@ export interface paths {
         };
         /**
          * Faces to review, best match first, then newest. Give at least one condition.
-         * @description Conditions combine with AND; none at all is 422 `validation_failed`. Typical uses: a person's confirmed faces (`person_id`, `status=confirmed`), suggestions for a person to review (`person_id`, `status=suggested`), all suggestions (`status=suggested`), a group to review (`cluster_id`, `undecided=true`; not `status=none`, which leaves out faces that carry a suggestion), the faces of one photo (`asset_id`, also in `getAsset`), and unnamed faces outside any group (`status=none`, `ungrouped=true`). `suggested` faces come by `match_score`, highest first; all others newest first. Only faces of the active face model, on photos that are not hidden. A cluster ID from before a regrouping is 404.
+         * @description Conditions combine with AND; none at all is 422 `validation_failed`. Typical uses: a person's confirmed faces (`person_id`, `status=confirmed`), suggestions for a person to review (`person_id`, `status=suggested`), all suggestions (`status=suggested`), a group to review (`cluster_id`, `undecided=true`; not `status=none`, which leaves out faces that carry a suggestion), the faces of one photo (`asset_id`, also in `getAsset`), and unnamed faces outside any group (`status=none`, `ungrouped=true`). `suggested` faces come by `match_score`, highest first; all others newest first. Only faces of the active face model, on photos that are not hidden. A cluster ID from before a regrouping is 404. Faces on videos (`video_ms` set) are included like photo faces (suggestions, a person's faces, Unknown people with `status=ignored`, `asset_id` of a video), except with `ungrouped=true`: they are never grouped, so that lists photo faces only.
          */
         get: operations["listFaces"];
         put?: never;
@@ -1035,7 +1037,10 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** Square crop around a face (up to 256 px, WebP), cut from the preview. */
+        /**
+         * Square crop around a face (up to 256 px, WebP), cut from the preview.
+         * @description For a face on a video the crop is cut from its frame when the face is stored and kept by the server; if that file is gone it is cut again from the playback copy, or 404 `preview_not_ready` while the copy is not ready. 404 `not_found` for an unknown face or one on a hidden photo.
+         */
         get: operations["getFaceImage"];
         put?: never;
         post?: never;
@@ -1056,7 +1061,7 @@ export interface paths {
         put?: never;
         /**
          * Name faces, reject suggestions, or mark strangers and false detections.
-         * @description Each item succeeds or fails on its own, so the answer is 200 even if some failed. `confirm` and `reject` need `person_id`; `reject` means "not this person" and is remembered. `clear` removes the decision. In the same transaction the server queues new suggestions (`suggest_people`): for each person a face was confirmed as, and for the photo of each face rejected or cleared. They arrive later, with `person.changed` (docs/architecture.md, "AI worker"). It also queues `suggest_groups`, which brings the suggested names of the groups up to date. A suggestion that arrives while somebody reviews a face changes its revision: on `revision_conflict` with a returned face that is still undecided, the client may send the decision again with the new revision.
+         * @description Each item succeeds or fails on its own, so the answer is 200 even if some failed. `confirm` and `reject` need `person_id`; `reject` means "not this person" and is remembered. `clear` removes the decision. In the same transaction the server queues new suggestions (`suggest_people`): for each person a face was confirmed as, and for the photo of each face rejected or cleared. They arrive later, with `person.changed` (docs/architecture.md, "AI worker"). It also queues `suggest_groups`, which brings the suggested names of the groups up to date. A face on a video works the same way; confirming it also makes its person confirmed in the video (`VideoPerson.source: video_face`, replacing a guess), and when the person's last confirmed face in the video stops being confirmed, a confirmation that came from faces goes again (the guess from nearby photos may come back later). Such decisions send `asset.changed` with `faces` and `people` for the video and `person.changed`. A suggestion that arrives while somebody reviews a face changes its revision: on `revision_conflict` with a returned face that is still undecided, the client may send the decision again with the new revision.
          */
         post: operations["decideFaces"];
         delete?: never;
@@ -1074,7 +1079,7 @@ export interface paths {
         };
         /**
          * Groups of unnamed faces that look alike, those with a suggested name first.
-         * @description Made by `cluster_faces` on the AI worker; each run replaces every group and sends `face_clusters.changed`, after which old IDs are 404. Groups with fewer than two faces still undecided are left out. `sample_face_ids` are undecided faces of the group, highest detection score first. Faces found after the last run belong to no group until the next one.
+         * @description Made by `cluster_faces` on the AI worker; each run replaces every group and sends `face_clusters.changed`, after which old IDs are 404. Groups with fewer than two faces still undecided are left out. `sample_face_ids` are undecided faces of the group, highest detection score first. Faces found after the last run belong to no group until the next one. Faces on videos are never in a group.
          *
          *     A group with a `suggestion` comes first, highest `score` first; the others follow, largest first; ties by ID. A suggestion names nobody: "yes" is `decideFaceCluster` with `confirm`, "no" is `reject`, both with its `person_id`. Suggestions are brought up to date after faces are decided, people merged and groups replaced: usually within 30 seconds, in the background, with `face_cluster_suggestions.changed`. New groups have none until then. If that happens between two pages, groups can be repeated or left out; start again at the first page.
          *
@@ -1531,7 +1536,7 @@ export interface paths {
         };
         /**
          * How much background work is left, per job type.
-         * @description `failed` leaves out failed jobs that were made up for since: a newer job with the same `job_type` and `dedupe_key` exists (a job queued again replaces its old failure), or, for `make_previews`, `extract_metadata`, `make_playback` and `embed_image`, the photo got that result (previews, metadata, a playback copy, an embedding) after the job failed. A failure later than the last result counts.
+         * @description `failed` leaves out failed jobs that were made up for since: a newer job with the same `job_type` and `dedupe_key` exists (a job queued again replaces its old failure), or, for `make_previews`, `extract_metadata`, `make_playback`, `embed_image` and `detect_video_faces`, the photo got that result (previews, metadata, a playback copy, an embedding, its faces looked for) after the job failed. A failure later than the last result counts.
          */
         get: operations["getJobSummary"];
         put?: never;
@@ -1589,7 +1594,7 @@ export interface paths {
         put?: never;
         /**
          * Run one kind of processing again, for example after changing a model.
-         * @description Decisions made by people are kept. A selection may cover the whole library. For `detect_faces`, `embed_image` and `describe_image` videos are left out and counted in `skipped`; the other job types run for videos too. `make_playback` is for videos only: images are left out and counted in `skipped`; it makes the playback copy again, also after a failure, and sets `playback` back to `pending` until the new copy is made (an `asset.changed` with `playback`, or `resync` for more than 200 videos). `provider: gemini` is accepted only for describe_image; it sends those photos, without names or places, to Google, and fails with 409 `gemini_disabled` unless enabled in settings.
+         * @description Decisions made by people are kept. A selection may cover the whole library. For `detect_faces`, `embed_image` and `describe_image` videos are left out and counted in `skipped`; the other job types run for videos too. `make_playback` is for videos only: images are left out and counted in `skipped`; it makes the playback copy again, also after a failure, and sets `playback` back to `pending` until the new copy is made (an `asset.changed` with `playback`, or `resync` for more than 200 videos). `detect_video_faces` (the trial of faces in videos, then re-runs) is for videos only: it takes frames again and then the faces, for each video that is not hidden, has a ready playback copy and has neither job queued or running; the others, and images, are counted in `skipped`. Faces already found stay until the new result is stored, and names stay with them. `provider: gemini` is accepted only for describe_image; it sends those photos, without names or places, to Google, and fails with 409 `gemini_disabled` unless enabled in settings.
          */
         post: operations["reprocessAssets"];
         delete?: never;
@@ -1689,9 +1694,9 @@ export interface paths {
          * Lease jobs. Waits up to wait_seconds if there are none.
          * @description All jobs in one answer have the same type, so one model can do the batch: of the types asked for, the one whose best queued job has the highest priority (then the oldest), and up to `limit` of its jobs by priority, then age. An empty list is normal. Every call sets the worker's `last_seen_at`, and its `job_types` to the types offered in the last 60 seconds by all its loops together; a worker seen in the last 60 seconds counts as online. Loops, batch sizes and rotation: docs/architecture.md, "AI worker".
          *
-         *     `models` names the model the worker uses for each kind its job types need: `face` for `detect_faces` and `cluster_faces`, `embedding` for `embed_image` and `embed_text` (missing: 422 `validation_failed`). Before leasing, the server calls `use_ai_model` for each: the first model of a kind becomes the active one; if another model of that kind is active and already has results, the answer is 409 `model_mismatch` with `details` `{"kind", "active": ModelRef}`, no job is leased, and the worker must stop offering those job types until it is reconfigured. Captions (`caption`) are specified later.
+         *     `models` names the model the worker uses for each kind its job types need: `face` for `detect_faces`, `detect_video_faces` and `cluster_faces`, `embedding` for `embed_image` and `embed_text` (missing: 422 `validation_failed`). Before leasing, the server calls `use_ai_model` for each: the first model of a kind becomes the active one; if another model of that kind is active and already has results, the answer is 409 `model_mismatch` with `details` `{"kind", "active": ModelRef}`, no job is leased, and the worker must stop offering those job types until it is reconfigured. Captions (`caption`) are specified later.
          *
-         *     The database transaction ends before the server waits, so a waiting claim holds no locks.
+         *     The database transaction ends before the server waits, so a waiting claim holds no locks. A `detect_video_faces` job whose frames are gone from the server is not handed out: it fails (`frames_missing`) and the frames are taken again.
          */
         post: operations["claimJobs"];
         delete?: never;
@@ -1735,9 +1740,9 @@ export interface paths {
         put?: never;
         /**
          * Deliver results. Storing them and finishing the job is one transaction.
-         * @description Safe to repeat after a network error. Results that arrive after the lease was taken over get 409 `lease_lost` and are discarded. `result.model` must be the active model of its kind (`face` for `detect_faces` and `cluster_faces`, `embedding` for `embed_image` and `embed_text`); otherwise 409 `model_mismatch`, nothing is stored, and the worker gives the job back (`failJob` with `release`) and stops offering that type. A `job_type` other than the job's, an embedding that is not 512 or 768 finite numbers of length 1 (within 0.01), a box outside the image, or a face ID listed twice in clusters is 422 `validation_failed` and stores nothing.
+         * @description Safe to repeat after a network error. Results that arrive after the lease was taken over get 409 `lease_lost` and are discarded. `result.model` must be the active model of its kind (`face` for `detect_faces`, `detect_video_faces` and `cluster_faces`, `embedding` for `embed_image` and `embed_text`); otherwise 409 `model_mismatch`, nothing is stored, and the worker gives the job back (`failJob` with `release`) and stops offering that type. A `job_type` other than the job's, an embedding that is not 512 or 768 finite numbers of length 1 (within 0.01), a box outside the image, a face ID listed twice in clusters, or, for `detect_video_faces`, a `frame` that is not in the job's input, more than 3 faces of one track, two faces of one track less than a second apart or two faces of one frame in one track is 422 `validation_failed` and stores nothing.
          *
-         *     What the server stores, and which jobs it queues in the same transaction, is in docs/architecture.md, "AI worker": faces (matched in place, so names stay) and then `suggest_people` for the photo; the photo embedding; the query embedding; the new groups.
+         *     What the server stores, and which jobs it queues in the same transaction, is in docs/architecture.md, "AI worker": faces (matched in place, so names stay) and then `suggest_people` for the photo; the faces of a video, with a crop of each and then `suggest_people` for the video ("Faces in videos"); the photo embedding; the query embedding; the new groups.
          */
         post: operations["completeJob"];
         delete?: never;
@@ -1790,6 +1795,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/worker/jobs/{id}/frames/{index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+                index: number;
+            };
+            cookie?: never;
+        };
+        /**
+         * One frame of a video for detect_video_faces, as JPEG, upright.
+         * @description The frame the server took from the video's playback copy (docs/architecture.md, "Faces in videos"): JPEG, upright, square pixels, sRGB, at most 1600 px on the long side; its size is the `width` and `height` of the job's input, and face boxes are fractions of it. `index` is the position in the job's `frames`. Allowed only while this worker holds the running `detect_video_faces` job `id`; otherwise 403. 404 `not_found` if the index is outside the list or the frame is gone (drop the job; the server takes the frames again when it comes back). Sent with `Cache-Control: no-store`.
+         */
+        get: operations["getWorkerVideoFrame"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/worker/face-embeddings": {
         parameters: {
             query?: never;
@@ -1799,7 +1827,7 @@ export interface paths {
         };
         /**
          * Embeddings of all faces without a decision, in ID order, for grouping.
-         * @description Binary, to spare the NAS: each record is 2,056 bytes, an int64 face ID and 512 float32 values, all little-endian. An empty body means the end; a short page does not. Page with `after_id` set to the last ID received. Faces are those with no decision (`none` or `suggested`), of the active face model, on photos that are not hidden. Allowed only while this worker holds a running cluster_faces job; otherwise 403.
+         * @description Binary, to spare the NAS: each record is 2,056 bytes, an int64 face ID and 512 float32 values, all little-endian. An empty body means the end; a short page does not. Page with `after_id` set to the last ID received. Faces are those with no decision (`none` or `suggested`), of the active face model, on photos that are not hidden, never faces on videos. Allowed only while this worker holds a running cluster_faces job; otherwise 403.
          */
         get: operations["getFaceEmbeddings"];
         put?: never;
@@ -2067,7 +2095,7 @@ export interface components {
             files: components["schemas"]["AssetFile"][];
             /** @description Without rejected ones. */
             tags: components["schemas"]["AssetTag"][];
-            /** @description Always empty for a video. */
+            /** @description The photo's faces. For a video, the faces found in it, by `video_ms`, then ID (empty until its faces were looked for). */
             faces: components["schemas"]["Face"][];
             /** @description Always empty for an image. For a video, its confirmed and probable people (removed ones are left out), confirmed first, then by name and ID. Change them with `bulkSetVideoPeople`. */
             video_people: components["schemas"]["VideoPerson"][];
@@ -2303,22 +2331,22 @@ export interface components {
             name: string;
             /**
              * Format: int64
-             * @description The chosen cover face, or else the confirmed face with the highest detection score; null without confirmed faces.
+             * @description The chosen cover face, or else the confirmed photo face with the highest detection score (a face on a video only if there is none); null without confirmed faces.
              */
             cover_face_id: number | null;
-            /** @description Confirmed faces. */
+            /** @description Confirmed faces, on photos and videos. */
             confirmed_count: number;
-            /** @description Faces waiting for confirmation. */
+            /** @description Faces waiting for confirmation, on photos and videos. */
             suggested_count: number;
-            /** @description Images that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: image`: confirmed faces only, each photo once, without photos whose files are all missing. Videos are never in it. */
+            /** @description Images that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: image`: confirmed faces only, each photo once, without photos whose files are all missing. Videos are never in it, also not through their faces. */
             photo_count: number;
-            /** @description Videos that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: video`: the person is confirmed or probable in them (`VideoPerson`), without hidden videos and videos whose files are all missing. */
+            /** @description Videos that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: video`: the person is confirmed or probable in them (`VideoPerson`; a confirmed face makes a confirmation), without hidden videos and videos whose files are all missing. */
             video_count: number;
             /** @description Of `video_count`, the videos in which the person is only probable (a guess). */
             probable_video_count: number;
             revision: components["schemas"]["Revision"];
         };
-        /** @description A person in a video. `probable`: a guess, because the person is confirmed on photos taken within 30 minutes of the video in the same folder; it counts in filters, search and the People list at once, and clients show it as "Probably: <name>" with Yes / No. `confirmed`: a member said yes, or added the person by hand. Removed people are not listed. See docs/architecture.md, "People in videos". */
+        /** @description A person in a video. `probable`: a guess, because the person is confirmed on photos taken within 30 minutes of the video in the same folder; it counts in filters, search and the People list at once, and clients show it as "Probably: <name>" with Yes / No. `confirmed`: a member said yes, added the person by hand, or confirmed one of their faces in the video. Removed people are not listed. See docs/architecture.md, "People in videos" and "Faces in videos". */
         VideoPerson: {
             /** @description Never a merged person. */
             person_id: components["schemas"]["Id"];
@@ -2326,10 +2354,10 @@ export interface components {
             /** @enum {string} */
             status: "probable" | "confirmed";
             /**
-             * @description `same_folder_photos`: first found on the nearby photos. `human`: added by hand.
+             * @description `same_folder_photos`: first found on the nearby photos. `human`: added by hand. `video_face`: confirmed because a member confirmed a face of the person in this video; it stays while such a face is confirmed and goes with the last one. Clients must show an unknown source like `human`.
              * @enum {string}
              */
-            source: "same_folder_photos" | "human";
+            source: "same_folder_photos" | "human" | "video_face";
             /** @description Nearby photos on which the person is confirmed, as last counted; for a decision, when it was made (0 if added by hand). */
             photo_count: number;
             /** @description Up to 10 of those photos, closest in time first. They may be hidden or gone since; clients skip those. */
@@ -2359,7 +2387,7 @@ export interface components {
             /** @description Never a merged person. */
             person_id: components["schemas"]["Id"];
             person_name: string;
-            /** @description Cosine similarity of the group and the person's most similar confirmed face; at least the limit for suggestions (0.50 by default). */
+            /** @description Cosine similarity of the group and the person's most similar confirmed face on a photo; at least the limit for suggestions (0.50 by default). */
             score: number;
         };
         /** @enum {string} */
@@ -2374,13 +2402,21 @@ export interface components {
         Face: {
             id: components["schemas"]["Id"];
             asset_id: components["schemas"]["Id"];
+            /** @description On a video: fractions of the frame the face was found in (clients draw no boxes on videos). */
             box: components["schemas"]["Box"];
+            /** @description Null for a face on a photo. For a face on a video, the time of its frame from the start, in milliseconds: the app plays the video from there, and marks the face "from a video". */
+            video_ms: number | null;
+            /** @description Null for a face on a photo. On a video, faces with the same number are, as far as the worker could tell, the same person (one entry per person, with 2 or 3 faces); one person can still have two numbers. Numbers are only for grouping the faces of one video. */
+            video_track: number | null;
             /** Format: int64 */
             person_id: number | null;
             person_name?: string | null;
             person_status: components["schemas"]["PersonStatus"];
             match_score: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Always null for a face on a video.
+             */
             cluster_id: number | null;
             /** Format: int64 */
             decided_by: number | null;
@@ -2698,7 +2734,7 @@ export interface components {
                 videos_added: number;
                 videos_changed: number;
             }[];
-            /** @description Of the counted photos, those with a queued or running `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for "still processing 5 of the new photos". AI jobs wait while the worker is offline (`Status.worker_online`); captions are not counted. Failed jobs do not count. Videos count too, while their metadata, poster frame or rule tags are being made; playback copies (`make_playback`) are not counted. */
+            /** @description Of the counted photos, those with a queued or running `extract_metadata`, `make_previews`, `derive_tags`, `detect_faces`, `embed_image` or `suggest_people` job, for "still processing 5 of the new photos". AI jobs wait while the worker is offline (`Status.worker_online`); captions are not counted. Failed jobs do not count. Videos count too, while their metadata, poster frame or rule tags are being made; playback copies (`make_playback`) and faces in videos (`sample_video_frames`, `detect_video_faces`) are not counted. */
             photos_processing: number;
             /**
              * Format: date-time
@@ -2711,7 +2747,7 @@ export interface components {
             queued: boolean;
         };
         /** @enum {string} */
-        JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "make_playback" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_groups" | "suggest_places" | "borrow_from_photos" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
+        JobType: "move_files" | "undo_file_batch" | "extract_metadata" | "make_previews" | "make_playback" | "sample_video_frames" | "derive_tags" | "write_xmp" | "suggest_people" | "suggest_groups" | "suggest_places" | "borrow_from_photos" | "scan_library" | "embed_text" | "answer_question" | "detect_faces" | "detect_video_faces" | "embed_image" | "cluster_faces" | "describe_image";
         /** @enum {string} */
         JobStatus: "queued" | "running" | "done" | "failed" | "cancelled";
         Job: {
@@ -2746,7 +2782,7 @@ export interface components {
             revoked_at: string | null;
         };
         /** @enum {string} */
-        WorkerJobType: "embed_text" | "answer_question" | "detect_faces" | "embed_image" | "cluster_faces" | "describe_image";
+        WorkerJobType: "embed_text" | "answer_question" | "detect_faces" | "detect_video_faces" | "embed_image" | "cluster_faces" | "describe_image";
         /** @description Names one `ai_models` row. Compared exactly. Phase 4 uses `local` / `buffalo_l` / `fp32-det640-1` (faces) and `local` / `siglip2-base-patch16-224` / `fp32-1` (search); the recipe each version stands for is in docs/architecture.md, "AI worker". */
         ModelRef: {
             provider: components["schemas"]["Provider"];
@@ -2792,6 +2828,19 @@ export interface components {
                 text: string;
             } | {
                 /** @constant */
+                job_type: "detect_video_faces";
+                asset_id: components["schemas"]["Id"];
+                duration_ms: number | null;
+                /** @description The frames taken from the video, by time; `index` is the position in this list. */
+                frames: {
+                    index: number;
+                    /** @description Time of the frame from the start of the video. */
+                    ms: number;
+                    width: number;
+                    height: number;
+                }[];
+            } | {
+                /** @constant */
                 job_type: "cluster_faces";
                 /** @description Faces `getFaceEmbeddings` would return at the time of the claim; for progress only. */
                 face_count: number;
@@ -2815,6 +2864,27 @@ export interface components {
                 box: components["schemas"]["Box"];
                 detection_score: number;
                 /** @description The recognition embedding as float32 values written as JSON numbers, unit length (L2). */
+                embedding: number[];
+            }[];
+        } | {
+            /** @constant */
+            job_type: "detect_video_faces";
+            /** @description The active face model; the recipe of `detect_faces` on each frame. */
+            model: components["schemas"]["ModelRef"];
+            /** @description The worker's video method (filters, merging into tracks, choice of the clearest), for example "tracks-1"; recorded for the trial, not a model version. */
+            method: string;
+            /** @description Frames the worker read and searched. */
+            frames_read: number;
+            /** @description The faces kept: at most 3 per track, at least 1 second apart within a track, two faces of one frame never in one track. Empty when none were found (a result too: the video's undecided faces without a rejection are removed). */
+            faces: {
+                /** @description `index` of the frame in the job's input. */
+                frame: number;
+                /** @description The person within this video: faces of one track are the same person as far as the worker can tell. */
+                track: number;
+                /** @description Fractions of that frame, clamped so that x + w and y + h are at most 1. */
+                box: components["schemas"]["Box"];
+                detection_score: number;
+                /** @description As for detect_faces. */
                 embedding: number[];
             }[];
         } | {
@@ -2918,7 +2988,7 @@ export interface components {
         };
         AssetChangedEvent: {
             asset_ids: components["schemas"]["Id"][];
-            /** @description `playback`: `AssetSummary.playback` of these videos changed. `people`: the people of these videos changed (`probable_person_ids`, `AssetDetail.video_people`). Clients must ignore aspects they do not know. */
+            /** @description `playback`: `AssetSummary.playback` of these videos changed. `people`: the people of these videos changed (`probable_person_ids`, `AssetDetail.video_people`). `faces`: the faces of these photos or videos changed (`AssetDetail.faces`). Clients must ignore aspects they do not know. */
             aspects: ("date" | "location" | "tags" | "faces" | "people" | "description" | "edits" | "files" | "previews" | "metadata" | "playback")[];
         };
         SetChangedEvent: {
@@ -4882,7 +4952,7 @@ export interface operations {
                 status?: components["schemas"]["PersonStatus"];
                 /** @description True: only faces nobody has decided (`none` and `suggested`; `decided_by` is null). */
                 undecided?: boolean;
-                /** @description True for faces in no group only. */
+                /** @description True for faces on photos that are in no group only (faces on videos are never grouped and are left out). */
                 ungrouped?: boolean;
                 cursor?: components["parameters"]["Cursor"];
                 limit?: components["parameters"]["Limit"];
@@ -5911,7 +5981,7 @@ export interface operations {
     listJobs: {
         parameters: {
             query?: {
-                /** @description `status=failed` leaves out the same failed jobs as `failed` in `getJobSummary`: those with a newer job with the same `job_type` and `dedupe_key`, and those of `make_previews`, `extract_metadata`, `make_playback` and `embed_image` whose photo got that result after the job failed. */
+                /** @description `status=failed` leaves out the same failed jobs as `failed` in `getJobSummary`: those with a newer job with the same `job_type` and `dedupe_key`, and those of `make_previews`, `extract_metadata`, `make_playback`, `embed_image` and `detect_video_faces` whose photo got that result after the job failed. */
                 status?: components["schemas"]["JobStatus"];
                 job_type?: components["schemas"]["JobType"];
                 cursor?: components["parameters"]["Cursor"];
@@ -5969,7 +6039,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /** @enum {string} */
-                    job_type: "extract_metadata" | "make_previews" | "make_playback" | "derive_tags" | "suggest_places" | "detect_faces" | "embed_image" | "describe_image";
+                    job_type: "extract_metadata" | "make_previews" | "make_playback" | "derive_tags" | "suggest_places" | "detect_faces" | "detect_video_faces" | "embed_image" | "describe_image";
                     selection: components["schemas"]["AssetSelection"];
                     provider?: components["schemas"]["Provider"];
                 };
@@ -6334,6 +6404,33 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getWorkerVideoFrame: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+                index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The frame. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": string;
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Invalid"];
         };
     };
     getFaceEmbeddings: {

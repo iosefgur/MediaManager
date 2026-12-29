@@ -27,6 +27,8 @@ const face = (id: number, asset_id: number, extra: object = {}) => ({
   person_status: 'confirmed',
   match_score: 1,
   cluster_id: null,
+  video_ms: null,
+  video_track: null,
   decided_by: 1,
   revision: 1,
   ...extra,
