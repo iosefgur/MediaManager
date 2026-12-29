@@ -700,6 +700,7 @@ const en = {
   peopleVideo_one: '1 video',
   peopleProbableVideos: '{count} probable videos',
   peopleProbableVideo_one: '1 probable video',
+  peopleShowProbable: 'Show the probable videos of {name}',
   peopleCountsOf: '{parts}',
   guessTile: 'Probably in this video',
   infoPeople: 'People in this video',

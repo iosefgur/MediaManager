@@ -122,7 +122,7 @@ photo_counts AS (
   GROUP BY root),
 -- Videos once per surviving person; only probable when no merged person is confirmed in it.
 video_counts AS (
-  SELECT root, count(*) AS n, count(*) FILTER (WHERE NOT confirmed) AS probable FROM (
+  SELECT root, count(*) FILTER (WHERE confirmed) AS n, count(*) FILTER (WHERE NOT confirmed) AS probable FROM (
     SELECT g.root, vr.asset_id, bool_or(vr.status = 'confirmed') AS confirmed
     FROM grp g JOIN vr ON vr.person_id = g.id
     GROUP BY g.root, vr.asset_id) d

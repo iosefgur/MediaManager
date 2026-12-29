@@ -126,3 +126,12 @@ async def test_deny_by_default(client, users, key):
 def test_streaming_is_the_only_route_opened_by_a_link():
     links = [r.path for m in MODULES for r in m.router.routes if getattr(r, "by_link", False)]
     assert links == ["/stream/{token}/{name}"]
+
+
+def test_asset_filter_fields_match_spec():
+    from backend.api.filters import AssetFilter
+
+    spec = SPEC["components"]["schemas"]["AssetFilter"]["properties"]
+    assert set(AssetFilter.model_fields) == set(spec)
+    assert AssetFilter().include_probable_videos is False
+    assert spec["include_probable_videos"]["default"] is False

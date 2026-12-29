@@ -2036,9 +2036,32 @@ function PeopleList({ onOpen, onOpenUnknown, reloadKey, lastId }: { onOpen: (p: 
               <span className="count" title={personCountsText(p)}>
                 {p.confirmed_count}
               </span>
-              {(p.video_count ?? 0) > 0 && (
+              {((p.video_count ?? 0) > 0 || (p.probable_video_count ?? 0) > 0) && (
                 <span className="counts" data-testid="person-video-counts" dir="auto">
-                  {[personCountParts(p).videos, personCountParts(p).probable].filter(Boolean).join(', ')}
+                  {personCountParts(p).videos}
+                  {personCountParts(p).videos && personCountParts(p).probable ? ', ' : ''}
+                  {personCountParts(p).probable && (
+                    <span
+                      role="link"
+                      tabIndex={0}
+                      className="probable-link"
+                      data-testid="person-probable-link"
+                      aria-label={t('peopleShowProbable', { name: p.name })}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!choosing) useBrowse.getState().showPersonGuesses(p.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!choosing) useBrowse.getState().showPersonGuesses(p.id);
+                        }
+                      }}
+                    >
+                      {personCountParts(p).probable}
+                    </span>
+                  )}
                 </span>
               )}
               {p.suggested_count > 0 && (

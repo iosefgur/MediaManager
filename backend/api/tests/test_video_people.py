@@ -161,7 +161,7 @@ async def test_a_merged_person_is_refused_with_the_survivor(client, users, engin
         [(w.ids["hv1"], "probable"), (w.ids["hv3"], "probable")])
     assert await rows(engine, "SELECT count(*) FROM video_people WHERE person_id = :p", p=b) == [(0,)]
     cass = (await client.get(f"/people/{b}", headers=H(users))).json()  # a merged ID answers with the survivor
-    assert (cass["id"], cass["video_count"], cass["probable_video_count"]) == (c, 2, 2)
+    assert (cass["id"], cass["video_count"], cass["probable_video_count"]) == (c, 0, 2)
 
 
 async def test_merging_keeps_the_stronger_decision(client, users, engine, w):

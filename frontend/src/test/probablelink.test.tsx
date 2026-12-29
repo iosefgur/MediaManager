@@ -1,0 +1,46 @@
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const get = vi.hoisted(() => vi.fn());
+vi.mock('../api/client', async (orig) => ({
+  ...(await orig<object>()),
+  api: { GET: get, POST: vi.fn() },
+  call: (p: Promise<unknown>) => p.then((r: unknown) => (r as { data: unknown }).data),
+}));
+vi.mock('../data/people', async (orig) => ({ ...(await orig<object>()), useFaceImage: () => ({ url: null, failed: false }) }));
+
+import { PeoplePanel } from '../components/PeoplePanel';
+import { personCountsText } from '../lib/personCounts';
+import { useBrowse } from '../state/browse';
+
+const person = (id: number, name: string, photo_count: number, video_count: number, probable_video_count: number) => ({
+  id, name, revision: 1, photo_count, video_count, probable_video_count, confirmed_count: photo_count, suggested_count: 0, cover_face_id: null,
+});
+
+describe('probable videos of a person', () => {
+  beforeEach(() => {
+    get.mockReset();
+    useBrowse.getState().clearFilters();
+  });
+  it('the count text keeps guesses apart from videos', () => {
+    expect(personCountsText({ photo_count: 120, video_count: 3, probable_video_count: 5 })).toBe('120 photos, 3 videos, 5 probable videos');
+    expect(personCountsText({ photo_count: 4, video_count: 0, probable_video_count: 2 })).toBe('4 photos, 2 probable videos');
+  });
+  it('the link sets exactly person_ids, media_kind video and include_probable_videos', async () => {
+    get.mockImplementation(() => Promise.resolve({ data: { items: [person(1, 'Dana', 9, 0, 2), person(2, 'Ben', 5, 1, 0)], next_cursor: null } }));
+    render(<PeoplePanel />);
+    await screen.findAllByTestId('person-row');
+    expect(screen.getAllByTestId('person-probable-link')).toHaveLength(1);
+    await userEvent.click(screen.getByTestId('person-probable-link'));
+    const f = useBrowse.getState().filter;
+    expect(f.person_ids).toEqual([1]);
+    expect(f.media_kind).toBe('video');
+    expect(f.include_probable_videos).toBe(true);
+  });
+  it('showing a person plainly never sends the field', () => {
+    useBrowse.getState().showPerson(1);
+    expect(useBrowse.getState().filter.include_probable_videos).toBeUndefined();
+    expect(useBrowse.getState().filter.person_ids).toEqual([1]);
+  });
+});

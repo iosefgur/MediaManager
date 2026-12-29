@@ -523,7 +523,7 @@ export interface paths {
          *       waited for. This value comes before all others. It is not a problem to report to the user.
          *
          *     **People's names.** Names of people with at least one confirmed face, or a video in which they
-         *     are confirmed or probable, are recognised in the
+         *     are confirmed, are recognised in the
          *     query, in full or by whole words of the name, the longest match first ("Anna Levi" before
          *     "Anna"). Connecting words and punctuation around names are ignored, in English and Hebrew,
          *     also the Hebrew "and" written as a prefix of the name. The exact rules are in
@@ -531,8 +531,11 @@ export interface paths {
          *     `other_words` the rest of the query. A photo shows the people if it has, for every entry of
          *     `people`, a confirmed face of one of its persons (merged people included, as in the filter
          *     `person_ids`; `include_suggested_people` does not change this); a video shows them if, for
-         *     every entry, one of its persons is confirmed or probable in it (`VideoPerson`), exactly as
-         *     the filter `person_any`. `filter` applies to every result as well.
+         *     every entry, one of its persons is confirmed in it (`VideoPerson.status: confirmed`, which a
+         *     confirmed face in the video also makes), exactly as the filter `person_any` without
+         *     `include_probable_videos`. A guess (`probable`) never counts for names, whatever
+         *     `filter.include_probable_videos` says (since 2026-12-29); that field applies only to the
+         *     filter's own `person_ids` and `person_any`. `filter` applies to every result as well.
          *
          *     **Order.** Without recognised names: text matches of the whole query and matches by meaning
          *     together, by score. With recognised names, in this order, each photo once:
@@ -568,9 +571,10 @@ export interface paths {
          *     **Videos** are searched by text (tags, places, descriptions, file and folder names) and by
          *     their people (People in videos), in the same groups and order as photos; they have no
          *     embedding, so `matched` never holds `meaning` for a video and group 3 holds no videos. A video
-         *     in group 1 has `person` in `matched`, also when a person of the query is only probable in it;
-         *     the client tells a guess by `asset.probable_person_ids`, as for the person filters
-         *     (`AssetFilter.person_ids`).
+         *     is in group 1 (with `person` in `matched`) only where the people of the query are confirmed
+         *     in it; a video in which a person of the query is only probable is not in group 1 or 3 (it
+         *     may still be in group 2 by text). `asset.probable_person_ids` still lists the video's
+         *     guesses, which a client may show, but a guess is never the reason a video was found.
          *     `filter.media_kind` limits the results to images or videos.
          */
         post: operations["searchAssets"];
@@ -1942,15 +1946,20 @@ export interface components {
             set_id?: components["schemas"]["Id"];
             /** @description Has all of these tags (rejected ones do not count). */
             tag_ids?: components["schemas"]["Id"][];
-            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. An unknown or deleted ID is nobody, so the filter then lists nothing. For "one of these people" use person_any. A video shows a person who is confirmed or probable in it (`VideoPerson`; a removed one does not count), whatever `include_suggested_people` says: probable people count at once (decided 2026-12-25). The client marks a listed video as a guess when one of the filter's people is in its `probable_person_ids` (each person has one state per video, and merged people's rows belong to the surviving person). To list only photos, send `media_kind: image`. */
+            /** @description Shows all of these people, in any number of faces. A merged person stands for the surviving one. An unknown or deleted ID is nobody, so the filter then lists nothing. For "one of these people" use person_any. A video shows a person who is confirmed in it (`VideoPerson.status: confirmed`: a member's yes, a person added by hand, or a confirmed face in the video), whatever `include_suggested_people` says. A guess (`probable`) counts only with `include_probable_videos` (decided 2026-12-29; until then guesses counted at once); a removed person never does. With `include_probable_videos` the client marks a listed video as a guess when one of the filter's people is in its `probable_person_ids` (each person has one state per video, and merged people's rows belong to the surviving person). To list only photos, send `media_kind: image`. */
             person_ids?: components["schemas"]["Id"][];
-            /** @description For each entry, shows at least one of its people: `[[1, 2], [3]]` means (1 or 2) and 3. One person may satisfy several entries. An empty outer array is no condition. Merged people, videos with probable people and `include_suggested_people` work as in `person_ids`; unknown or deleted IDs are nobody, so they are ignored beside known ones, and an entry with no known person lists nothing. Never 404. With `person_ids`, both conditions must hold. A saved view stores it as sent, as it does `person_ids`. */
+            /** @description For each entry, shows at least one of its people: `[[1, 2], [3]]` means (1 or 2) and 3. One person may satisfy several entries. An empty outer array is no condition. Merged people, videos (confirmed people only, guesses only with `include_probable_videos`) and `include_suggested_people` work as in `person_ids`; unknown or deleted IDs are nobody, so they are ignored beside known ones, and an entry with no known person lists nothing. Never 404. With `person_ids`, both conditions must hold. A saved view stores it as sent, as it does `person_ids`. */
             person_any?: components["schemas"]["Id"][][];
             /**
-             * @description Also accept faces whose name nobody has confirmed; for person_ids and person_any. Probable people of videos count without it.
+             * @description Also accept faces whose name nobody has confirmed; for person_ids and person_any. It does not make probable people of videos count (see include_probable_videos).
              * @default false
              */
             include_suggested_people?: boolean;
+            /**
+             * @description Also accept a video in which a person of `person_ids` or `person_any` is only probable (`VideoPerson.status: probable`, a guess from the photos taken close to it), besides those in which the person is confirmed. False, the default, or left out: guesses do not count. Without `person_ids` or `person_any` it is no condition and changes nothing (also not for an `AssetSelection`, which needs another condition). It never changes names in `searchAssets`, faces (`include_suggested_people` does that) or any count of `Person`. So `queryAssets` with `person_ids` = [P], `media_kind: video` and this field lists `Person.video_count` + `Person.probable_video_count` videos, the guesses marked by `probable_person_ids`. The app sends it only for the review list of one person's guesses, opened from the People list ("5 probable"); there is no global switch. A saved view may store it; a view saved without it means false. (decided 2026-12-29)
+             * @default false
+             */
+            include_probable_videos?: boolean;
             /** @description Photos with at least one undecided face (`decided_by` is null, as `listFaceClusters` counts) in this group of unnamed faces (active face model). Each photo comes once, so the photo count can be lower than `face_count`. A group that still exists but has no undecided faces left matches nothing. Regrouping replaces every group (`face_clusters.changed`), and old IDs are then 404, also between two pages. A saved view cannot store it (422). */
             face_cluster_id?: components["schemas"]["Id"];
             /** @description This place or any place inside it. */
@@ -2016,7 +2025,7 @@ export interface components {
              * @enum {string|null}
              */
             playback: "ready" | "pending" | "failed" | null;
-            /** @description People who are probably in this video, by ID in ascending order: guesses from the photos taken close to it (`VideoPerson` with `status: probable`), never a merged person. Empty for images and for videos without guesses. Tiles mark the video ("Probably: ..."), and a video listed by a person filter or a name search is a guess when one of those people is here. Names and decisions are in `AssetDetail.video_people`. A change sends `asset.changed` with `people`. */
+            /** @description People who are probably in this video, by ID in ascending order: guesses from the photos taken close to it (`VideoPerson` with `status: probable`), never a merged person. Empty for images and for videos without guesses. Tiles mark the video ("Probably: ..."). Since 2026-12-29 a guess no longer makes the person filters, names in `searchAssets` or `Person.video_count` find the video; only `AssetFilter.include_probable_videos` does, and a video listed that way is a guess when one of the filter's people is here. The guesses stay until a member decides (`bulkSetVideoPeople`) or the rule drops them. Names and decisions are in `AssetDetail.video_people`. A change sends `asset.changed` with `people`. */
             probable_person_ids: components["schemas"]["Id"][];
             /** @description As displayed, before edits. For a video recorded on its side, already turned. */
             width: number | null;
@@ -2325,7 +2334,7 @@ export interface components {
             sort: components["schemas"]["AssetSort"];
             revision: components["schemas"]["Revision"];
         };
-        /** @description The counts follow `queryAssets` with the filter `person_ids` = [this person]: `photo_count` with `media_kind: image`, `video_count` with `media_kind: video`, so together they are what the filter lists with `media_kind: all`. Show the guesses apart, for example "120 photos, 8 videos (5 probable)". */
+        /** @description The counts follow `queryAssets` with the filter `person_ids` = [this person]: `photo_count` with `media_kind: image`, `video_count` with `media_kind: video`, so together they are what the filter lists with `media_kind: all`. Guesses are not in either count (since 2026-12-29); `probable_video_count` counts them apart, for example "120 photos, 3 videos, 5 probable videos", and the client opens that person's guesses with `include_probable_videos` (`AssetFilter`). */
         Person: {
             id: components["schemas"]["Id"];
             name: string;
@@ -2340,13 +2349,13 @@ export interface components {
             suggested_count: number;
             /** @description Images that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: image`: confirmed faces only, each photo once, without photos whose files are all missing. Videos are never in it, also not through their faces. */
             photo_count: number;
-            /** @description Videos that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: video`: the person is confirmed or probable in them (`VideoPerson`; a confirmed face makes a confirmation), without hidden videos and videos whose files are all missing. */
+            /** @description Videos that `queryAssets` lists for the filter `person_ids` = [this person] and `media_kind: video`: the person is confirmed in them (`VideoPerson.status: confirmed`; a confirmed face makes a confirmation), without hidden videos and videos whose files are all missing. Videos in which the person is only probable are not counted (since 2026-12-29; see `probable_video_count`). */
             video_count: number;
-            /** @description Of `video_count`, the videos in which the person is only probable (a guess). */
+            /** @description Videos in which the person is only probable (a guess not yet decided), with the same visibility rules; never part of `video_count`. It is what `queryAssets` with `person_ids` = [this person], `media_kind: video` and `include_probable_videos` lists beyond `video_count`. */
             probable_video_count: number;
             revision: components["schemas"]["Revision"];
         };
-        /** @description A person in a video. `probable`: a guess, because the person is confirmed on photos taken within 30 minutes of the video in the same folder; it counts in filters, search and the People list at once, and clients show it as "Probably: <name>" with Yes / No. `confirmed`: a member said yes, added the person by hand, or confirmed one of their faces in the video. Removed people are not listed. See docs/architecture.md, "People in videos" and "Faces in videos". */
+        /** @description A person in a video. `probable`: a guess, because the person is confirmed on photos taken within 30 minutes of the video in the same folder; clients show it as "Probably: <name>" with Yes / No. A guess counts in the person filters only with `include_probable_videos`, never in names in `searchAssets` or `Person.video_count` (only in `probable_video_count`; decided 2026-12-29). `confirmed`: a member said yes, added the person by hand, or confirmed one of their faces in the video. Removed people are not listed. See docs/architecture.md, "People in videos" and "Faces in videos". */
         VideoPerson: {
             /** @description Never a merged person. */
             person_id: components["schemas"]["Id"];

@@ -82,9 +82,9 @@ def _text_flags(words: list[str], params: dict) -> dict[str, str]:
         "person": "(EXISTS (SELECT 1 FROM faces fc JOIN persons pe ON pe.id = fc.person_id"
         " WHERE fc.asset_id = a.id AND fc.person_status = 'confirmed' AND "
         + _like_words(words, "pe.search_key", params) + ")"
-        # a video's people: confirmed or probable, not removed (docs/architecture.md, "People in videos")
+        # a video's people: confirmed only; a guess never counts for names (2026-12-29)
         " OR (a.asset_type = 'video' AND EXISTS (SELECT 1 FROM video_people vp"
-        " JOIN persons pv ON pv.id = vp.person_id WHERE vp.asset_id = a.id AND vp.status <> 'removed' AND "
+        " JOIN persons pv ON pv.id = vp.person_id WHERE vp.asset_id = a.id AND vp.status = 'confirmed' AND "
         + _like_words(words, "pv.search_key", params) + ")))",
         "tag": "EXISTS (SELECT 1 FROM asset_tags xt JOIN tags t ON t.id = xt.tag_id"
         " WHERE xt.asset_id = a.id AND xt.status <> 'rejected' AND "
@@ -250,7 +250,7 @@ async def _recognise(
             text(
                 "SELECT p FROM unnest(CAST(:ids AS bigint[])) AS p WHERE EXISTS"
                 " (SELECT 1 FROM faces f WHERE f.person_id = p AND f.person_status = 'confirmed')"
-                " OR EXISTS (SELECT 1 FROM video_people v WHERE v.person_id = p AND v.status <> 'removed')"
+                " OR EXISTS (SELECT 1 FROM video_people v WHERE v.person_id = p AND v.status = 'confirmed')"
             ),
             {"ids": members},
         )

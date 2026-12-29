@@ -27,23 +27,23 @@ async def plib(engine, users):
 
 # Group 1 is by score, then newest first: the three videos and three photos of Orla, by time of day.
 SCENARIOS: list[S] = [
-    N("names orla: photos and probable videos", "orla", "hv3 hv1 h2 h1 lv1 l1", people=("orla",), ordered=True,
+    N("names orla: photos, not the guesses", "orla", "h2 h1 l1", people=("orla",), ordered=True,
       kind="person"),
-    N("names orla, media_kind video", "orla", "hv3 hv1 lv1", people=("orla",), ordered=True,
+    N("names orla, media_kind video", "orla", "", people=("orla",), ordered=True,
       req={"filter": {"media_kind": "video"}}),
     N("names orla, media_kind image", "orla", "h2 h1 l1", people=("orla",), ordered=True,
       req={"filter": {"media_kind": "image"}}),
-    N("names orla and bram: the photo and the videos near it", "orla and bram", "hv3 hv1 h2",
+    N("names orla and bram: the photo only", "orla and bram", "h2",
       people=("orla", "bram"), ordered=True),
-    N("names bram", "bram", "hv3 hv1 h2", people=("bram",), ordered=True),
+    N("names bram", "bram", "h2", people=("bram",), ordered=True),
     N("names cass: her only face is on a hidden photo", "cass", "", people=("cass",)),
-    N("names orla with person_any of Bram", "orla", "hv3 hv1 h2", people=("orla",), ordered=True,
+    N("names orla with person_any of Bram", "orla", "h2", people=("orla",), ordered=True,
       req={"filter": {"person_any": [["@person:Bram Voss"]]}}),
-    N("names orla in one folder", "orla", "hv3 hv1 h2 h1", people=("orla",), ordered=True,
+    N("names orla in one folder", "orla", "h2 h1", people=("orla",), ordered=True,
       req={"filter": {"folder_id": "@folder:Harbour Steps"}}),
-    N("names orla in the other folder", "orla", "lv1 l1", people=("orla",), ordered=True,
+    N("names orla in the other folder", "orla", "l1", people=("orla",), ordered=True,
       req={"filter": {"folder_id": "@folder:Lantern Row"}}),
-    N("names orla, only the day", "orla", "hv3 hv1 h2 h1 lv1 l1", people=("orla",), ordered=True,
+    N("names orla, only the day", "orla", "h2 h1 l1", people=("orla",), ordered=True,
       req={"filter": {"taken_from": "2024-06-01", "taken_to": "2024-06-01"}}),
     N("names orla, another day", "orla", "", people=("orla",),
       req={"filter": {"taken_from": "2024-06-02", "taken_to": "2024-06-02"}}),
@@ -89,35 +89,54 @@ async def _person(client, users, person_id):
 
 async def test_probable_person_ids_in_the_results(client, users, plib):
     orla, bram = plib.persons[vpw.ORLA], plib.persons[vpw.BRAM]
-    j = await _search(client, users, "orla")
     back = {v: k for k, v in plib.ids.items()}
+    j = await _search(client, users, "orla")
     guesses = {back[i["asset"]["id"]]: i["asset"]["probable_person_ids"] for i in j["items"]}
+    assert guesses == {"h1": [], "h2": [], "l1": []}
+    assert all(i["matched"] == ["person"] for i in j["items"])
+    # the guesses are still listed, in the review list (include_probable_videos)
+    items = await _query(client, users, {"person_ids": [orla], "include_probable_videos": True})
+    guesses = {back[i["id"]]: i["probable_person_ids"] for i in items}
     assert guesses == {"h1": [], "h2": [], "hv1": sorted([orla, bram]), "hv3": sorted([orla, bram]),
                        "l1": [], "lv1": [orla]}
-    assert {k: i["matched"] for k, i in ((back[i["asset"]["id"]], i) for i in j["items"])} == {
-        k: ["person"] for k in guesses}
 
 
 async def test_person_filter_lists_the_same_files_as_the_search(client, users, plib):
     bram, orla = plib.persons[vpw.BRAM], plib.persons[vpw.ORLA]
+    cass = plib.persons[vpw.CASS]
     for flt, want in (
-        ({"person_ids": [bram]}, "h2 hv1 hv3"),
-        ({"person_ids": [bram], "media_kind": "video"}, "hv1 hv3"),
+        ({"person_ids": [bram]}, "h2"),
+        ({"person_ids": [bram], "media_kind": "video"}, ""),
         ({"person_ids": [bram], "media_kind": "image"}, "h2"),
-        ({"person_ids": [orla, bram]}, "h2 hv1 hv3"),
-        ({"person_any": [[bram, orla]]}, "h1 h2 hv1 hv3 l1 lv1"),
-        ({"person_any": [[orla], [bram]]}, "h2 hv1 hv3"),
-        ({"person_ids": [orla], "include_suggested_people": True}, "h1 h2 hv1 hv3 l1 lv1"),
-        ({"person_ids": [plib.persons[vpw.CASS]]}, ""),
+        ({"person_ids": [orla, bram]}, "h2"),
+        ({"person_any": [[bram, orla]]}, "h1 h2 l1"),
+        ({"person_any": [[orla], [bram]]}, "h2"),
+        ({"person_ids": [orla], "include_suggested_people": True}, "h1 h2 l1"),
+        ({"person_ids": [cass]}, ""),
+        # with the guesses: the old results
+        ({"person_ids": [bram], "include_probable_videos": True}, "h2 hv1 hv3"),
+        ({"person_ids": [bram], "media_kind": "video", "include_probable_videos": True}, "hv1 hv3"),
+        ({"person_ids": [bram], "media_kind": "image", "include_probable_videos": True}, "h2"),
+        ({"person_ids": [orla, bram], "include_probable_videos": True}, "h2 hv1 hv3"),
+        ({"person_any": [[bram, orla]], "include_probable_videos": True}, "h1 h2 hv1 hv3 l1 lv1"),
+        ({"person_any": [[orla], [bram]], "include_probable_videos": True}, "h2 hv1 hv3"),
+        ({"person_ids": [orla], "include_suggested_people": True, "include_probable_videos": True},
+         "h1 h2 hv1 hv3 l1 lv1"),
+        ({"person_ids": [cass], "include_probable_videos": True}, ""),
     ):
         assert _keys(plib, await _query(client, users, flt)) == sorted(want.split()), flt
 
 
+async def test_names_never_take_the_guesses(client, users, plib):
+    j = await _search(client, users, "orla", {"include_probable_videos": True})
+    assert _keys(plib, [i["asset"] for i in j["items"]]) == sorted("h2 h1 l1".split())
+
+
 async def test_person_counts(client, users, plib):
     bram = await _person(client, users, plib.persons[vpw.BRAM])
-    assert (bram["photo_count"], bram["video_count"], bram["probable_video_count"]) == (1, 2, 2)
+    assert (bram["photo_count"], bram["video_count"], bram["probable_video_count"]) == (1, 0, 2)
     orla = await _person(client, users, plib.persons[vpw.ORLA])
-    assert (orla["photo_count"], orla["video_count"], orla["probable_video_count"]) == (3, 3, 3)
+    assert (orla["photo_count"], orla["video_count"], orla["probable_video_count"]) == (3, 0, 3)
     cass = await _person(client, users, plib.persons[vpw.CASS])
     assert (cass["photo_count"], cass["video_count"], cass["probable_video_count"]) == (0, 0, 0)
     listed = {p["id"]: p for p in (await client.get("/people", headers=users["ann"][1])).json()["items"]}
@@ -130,6 +149,9 @@ async def test_counts_equal_the_filter(client, users, plib):
         for kind, field in (("image", "photo_count"), ("video", "video_count")):
             n = len(await _query(client, users, {"person_ids": [p["id"]], "media_kind": kind}))
             assert p[field] == n, (name, kind)
+        both = len(await _query(client, users, {"person_ids": [p["id"]], "media_kind": "video",
+                                                "include_probable_videos": True}))
+        assert p["video_count"] + p["probable_video_count"] == both, name
 
 
 async def test_the_borrowed_place(client, users, plib):
@@ -170,19 +192,25 @@ async def _decide(client, users, action, assets, persons, user="ann"):
 
 async def test_removing_a_guess_and_undoing_it(client, users, engine, plib):
     orla = plib.persons[vpw.ORLA]
-    after_remove = S("names orla after removing her from hv1", q("orla"), "hv3 h2 h1 lv1 l1", status="not_needed",
+    after_remove = S("names orla after removing her from hv1", q("orla"), "h2 h1 l1", status="not_needed",
                      other="", people=("orla",), ordered=True)
-    back_again = S("names orla after the undo", q("orla"), "hv3 hv1 h2 h1 lv1 l1", status="not_needed",
+    back_again = S("names orla after the undo", q("orla"), "h2 h1 l1", status="not_needed",
                    other="", people=("orla",), ordered=True)
     res = await _decide(client, users, "remove", [plib.ids["hv1"]], [orla])
     assert (res["matched"], res["changed"], res["skipped"]) == (1, 1, 0) and res["change_id"]
     await vpw.run_rule(engine)  # the rule never brings a removed person back
     assert not await ts.run(client, users, engine, plib, after_remove)
-    assert (await _person(client, users, orla))["video_count"] == 2
+    o = await _person(client, users, orla)
+    assert (o["video_count"], o["probable_video_count"]) == (0, 2)
+    assert _keys(plib, await _query(client, users, {"person_ids": [orla], "include_probable_videos": True})) == sorted(
+        "h1 h2 hv3 l1 lv1".split())
     undo = await client.post(f"/changes/{res['change_id']}/undo", headers=users["ann"][1])
     assert undo.status_code == 200 and undo.json()["changed"] == 1, undo.text
     await vpw.run_rule(engine)
     assert not await ts.run(client, users, engine, plib, back_again)
+    assert _keys(plib, await _query(client, users, {"person_ids": [orla], "include_probable_videos": True})) == sorted(
+        "h1 h2 hv1 hv3 l1 lv1".split())
+    assert (await _person(client, users, orla))["probable_video_count"] == 3
     d = (await client.get(f"/assets/{plib.ids['hv1']}", headers=users["ann"][1])).json()
     assert sorted(p["person_id"] for p in d["video_people"] if p["status"] == "probable") == sorted(
         [orla, plib.persons[vpw.BRAM]])

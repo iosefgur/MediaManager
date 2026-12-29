@@ -382,7 +382,7 @@ ffmpeg -nostdin -hide_banner -loglevel error -nostats -progress pipe:1 -fflags +
 - *Logs.* The token is a password for 6 hours: the access log writes `/api/v1/stream/***/<name>`, and neither server nor app logs the full URL.
 - *Network.* While the server runs on the PC, a video read from the NAS crosses the network twice (NAS to server, server to the player on another computer); phone videos (10 to 20 Mbit/s) are well within the measured SMB speed, 4K at 100 Mbit/s is close to it. Once the server runs on the NAS, it crosses once.
 
-**Lists and counts** (backend-core-dev). `AssetFilter.media_kind` (`all`, the default, `image`, `video`) is `assets.asset_type = ...`; `video` uses the partial index `assets_video_timeline`. `getTimeline` adds `video_count` per bucket and `undated_video_count` (a `count(*) FILTER (WHERE asset_type = 'video')` in the same query). `Folder.asset_count` counts photos and videos. `getScanReport`, `listScans` and `by_source` add `videos_added` and `videos_changed`, the videos among `photos_added` and `photos_changed`, from the same query. `AssetSummary` adds `duration_ms` and `playback` (0018, "Playback copies"); `AssetDetail.video` holds duration, codecs and `rotation` (from `orientation`: 1, 6, 3, 8 give 0, 90, 180, 270). Search by text finds videos like photos (tags, places, descriptions, file and folder names); since 0020 names and the person filters find them through their people ("People in videos"); they are never in the groups that need faces (face groups) or meaning.
+**Lists and counts** (backend-core-dev). `AssetFilter.media_kind` (`all`, the default, `image`, `video`) is `assets.asset_type = ...`; `video` uses the partial index `assets_video_timeline`. `getTimeline` adds `video_count` per bucket and `undated_video_count` (a `count(*) FILTER (WHERE asset_type = 'video')` in the same query). `Folder.asset_count` counts photos and videos. `getScanReport`, `listScans` and `by_source` add `videos_added` and `videos_changed`, the videos among `photos_added` and `photos_changed`, from the same query. `AssetSummary` adds `duration_ms` and `playback` (0018, "Playback copies"); `AssetDetail.video` holds duration, codecs and `rotation` (from `orientation`: 1, 6, 3, 8 give 0, 90, 180, 270). Search by text finds videos like photos (tags, places, descriptions, file and folder names); since 0020 names and the person filters find them through their people ("People in videos"; since 2026-12-29 only people confirmed in them, guesses only with `include_probable_videos`); they are never in the groups that need faces (face groups) or meaning.
 
 **App** (desktop-ui-dev; decided by the user on 2026-12-24, replacing the earlier filter default and the outside-player-only design).
 
@@ -420,8 +420,8 @@ Measured 2026-12-25 on the real database, read only: 8,773 videos, 479 of them w
 | `confirmed` | A member said yes, or added the person by hand (`source: human`), or confirmed one of the person's faces in the video (`source: video_face`, 0022) | `bulkSetVideoPeople` `confirm`; the trigger `faces_video_people` |
 | `removed` | A member said no. Kept, so the rule never suggests the person for this video again | `bulkSetVideoPeople` `remove` |
 
-- *Counting at once* (decision A). `person_ids` and `person_any` are `EXISTS` on confirmed faces (or suggested ones with `include_suggested_people`) OR `EXISTS (SELECT 1 FROM video_people vp WHERE vp.asset_id = a.id AND vp.person_id = ANY(:group) AND vp.status <> 'removed')`; the primary key serves the second. Search by names uses the same condition (group 1), and a person with only videos is recognised as a name. A client tells a guess by `AssetSummary.probable_person_ids` (the person's state is one row per video, so a person of the filter in that list is only probable there).
-- *People list* (`Person`, backend/api/people.py `_PERSON_SQL`). `photo_count` stays images only, `video_count` and `probable_video_count` come from one more materialized step over `video_people_person` for the people of the list (rows of `status <> 'removed'`, videos with a present, visible file, as `fr` does for faces). The rows involved are a few hundred now (559 guesses), at most one per video and person, so the step adds a few milliseconds and keeps the plan of the 2026-12-24 speed fix (the faces are still read once). Never one query per person.
+- *Only confirmed people count* (decision A, changed by the user on 2026-12-29; it replaces "counting at once" of 2026-12-25, see "Guesses count only when confirmed" below). `person_ids` and `person_any` are `EXISTS` on confirmed faces (or suggested ones with `include_suggested_people`) OR `EXISTS (SELECT 1 FROM video_people vp WHERE vp.asset_id = a.id AND vp.person_id = ANY(:group) AND vp.status = ANY(:vp_status))`, where `:vp_status` is `{confirmed}`, or `{confirmed,probable}` with `AssetFilter.include_probable_videos`; the primary key serves the second. Search by names always uses `{confirmed}` (group 1), whatever the filter says, and a person is recognised as a name with a confirmed face or a video in which they are confirmed. A client of the review list tells a guess by `AssetSummary.probable_person_ids` (the person's state is one row per video, so a person of the filter in that list is only probable there).
+- *People list* (`Person`, backend/api/people.py `_PERSON_SQL`). `photo_count` stays images only, `video_count` (confirmed rows) and `probable_video_count` (probable rows, never part of `video_count`) come from one more materialized step over `video_people_person` for the people of the list (rows of `status <> 'removed'`, videos with a present, visible file, as `fr` does for faces). The rows involved are a few hundred now (564 guesses), at most one per video and person, so the step adds a few milliseconds and keeps the plan of the 2026-12-24 speed fix (the faces are still read once). Never one query per person.
 - *Decisions* are members' (people are database state, CLAUDE.md "Roles"). `bulkSetVideoPeople` writes the audit row, calls `start_change(audit_id, 'video_people')`, takes the rule's lock (`pg_advisory_xact_lock(hashtextextended('borrow_from_photos', 0))`), then updates or inserts the rows with `decided_by` the caller and `decided_at = clock_timestamp()`. The trigger `video_people_journal` journals each changed row in `video_person_changes`, so `undoChange` puts back exactly what it changed (a confirmation or removal of a guess goes back to the guess with its evidence, a person added by hand goes away) and queues the rule for those videos, because a guess put back may be out of date.
 - *Merging* (`merge_persons`): rows move to the surviving person; if both have a row for one video, the stronger stays (confirmed, then removed, then probable; on a tie the surviving person's). *Deleting a person* (`deletePerson`): 409 `person_in_use` if they are confirmed in a video; guesses and removals go with the person (foreign key with cascade; `video_people_keep_decisions` refuses a confirmed row even then). *New content at a known path* (`carry_forward_user_data`): decisions are carried to the new video, guesses are not (the rule makes them again).
 - *Sidecars* (`write_xmp`, not built yet): they never contain people of videos or a borrowed place; a video whose place comes from `same_folder_photos` gets no place in its sidecar.
@@ -456,10 +456,10 @@ The triggers only enqueue (one `jobs` row per video, deduplicated); the work hap
 | backend-core-dev | The `borrow_from_photos` handler and its events; the start and 24-hour `library` queueing; `bulkSetVideoPeople` (lock, journal, events, 404/409 rules); `AssetSummary.probable_person_ids` (`ARRAY(SELECT person_id FROM video_people WHERE asset_id = a.id AND status = 'probable' ORDER BY person_id)` for videos, `'{}'` for images); `AssetDetail.video_people`; `same_folder_photos` in `AssetDetail.location`, `setAssetLocation`, `clearAssetLocation` and `bulkSetLocation` (`backend/api/changes.py`); the person filters and names in `searchAssets` (`backend/api/filters.py`, search); `Person.video_count` and `probable_video_count` in `_PERSON_SQL`; `deletePerson` (`person_in_use`); the job summary test that lists job types; server search scenarios (below) and a timing of `_PERSON_SQL` before and after on a copy of the real database |
 | nas-sync-engineer | No code change expected: `extract_metadata` already writes the date claims that queue the job, and `carry_forward_user_data` already runs on new content. Check that sync tests that list the jobs queued by an import still hold (a video with dated, located or named photos nearby now also queues `borrow_from_photos`) |
 | ai-pipeline-dev | No change: the AI store never confirms faces, and regrouping (`cluster_id`) and suggestions (`suggested`) do not fire `faces_queue_borrow`; a test that storing suggestions queues no `borrow_from_photos` |
-| desktop-ui-dev | "Probably: Maya, ..." with Yes / No per name in the video's info, "Add person" on a video (one or several selected), the undo stack entry, the tile mark for guesses (`probable_person_ids`, also in person lists and name searches), "120 photos, 8 videos (5 probable)" in People, "Place from nearby photos", the `people` aspect, app search scenarios |
+| desktop-ui-dev | "Probably: Maya, ..." with Yes / No per name in the video's info, "Add person" on a video (one or several selected), the undo stack entry, the tile mark for guesses (`probable_person_ids`; since 2026-12-29 only in a person's review list, "Guesses count only when confirmed"), "120 photos, 3 videos, 5 probable videos" in People, "Place from nearby photos", the `people` aspect, app search scenarios |
 | verify-runner | Migration tests, backend and frontend checks, all search scenarios, the `_PERSON_SQL` and `borrow_from_photos(NULL)` timings |
 
-**Search scenarios** (agents.md section 8). The person search now returns probable videos. No existing expected result changes: `test_search_scenarios.py` has no videos, and in `test_video_scenarios.py` the only video in the folder of a named photo (`v1`, Wharf Days, 2020-06-04 10:00) is three days from it (`p1`, 2020-06-01, Orla), so `borrow_from_photos` finds nothing there and "a person: only the photo" (`p1`) and "a person with media_kind video: nobody" (empty) stay as they are. The app scenarios do not change their expected rows; their mocks gain `probable_person_ids: []` (a new required field). New server scenarios go in a new invented library of their own (so no existing query finds its files), built with `borrow_from_photos(NULL)` run once, for example:
+**Search scenarios** (agents.md section 8). From 2026-12-25 to 2026-12-29 the person search returned probable videos; since then only with `include_probable_videos` (below). No existing expected result changes: `test_search_scenarios.py` has no videos, and in `test_video_scenarios.py` the only video in the folder of a named photo (`v1`, Wharf Days, 2020-06-04 10:00) is three days from it (`p1`, 2020-06-01, Orla), so `borrow_from_photos` finds nothing there and "a person: only the photo" (`p1`) and "a person with media_kind video: nobody" (empty) stay as they are. The app scenarios do not change their expected rows; their mocks gain `probable_person_ids: []` (a new required field). New server scenarios go in a new invented library of their own (so no existing query finds its files), built with `borrow_from_photos(NULL)` run once, for example:
 
 | Library | |
 |---|---|
@@ -469,18 +469,99 @@ The triggers only enqueue (one `jobs` row per video, deduplicated); the work hap
 
 | Search or filter | Expected (exact files; order as the scenario's sort) |
 |---|---|
-| names `orla` | `h1 h2 hv1 hv3 l1 lv1`; `hv1`, `hv3`, `lv1` with Orla in `probable_person_ids` |
-| names `orla`, `media_kind: video` | `hv1 hv3 lv1` |
+| names `orla` | `h1 h2 l1` (since 2026-12-29; before: `h1 h2 hv1 hv3 l1 lv1`) |
+| `person_ids: [Orla]`, `include_probable_videos` | `h1 h2 hv1 hv3 l1 lv1`; `hv1`, `hv3`, `lv1` with Orla in `probable_person_ids` |
+| names `orla`, `media_kind: video` | no file (before: `hv1 hv3 lv1`) |
 | names `orla`, `media_kind: image` | `h1 h2 l1` |
-| names `orla and bram` | `h2 hv1 hv3` |
-| `person_ids: [Bram]`; `Person` Bram | `h2 hv1 hv3`; `photo_count` 1, `video_count` 2, `probable_video_count` 2 |
+| names `orla and bram` | `h2` (before: `h2 hv1 hv3`) |
+| `person_ids: [Bram]`; `Person` Bram | `h2`; `photo_count` 1, `video_count` 0, `probable_video_count` 2 (before: `h2 hv1 hv3`; 1, 2, 2) |
 | names `cass` | no file: her only face is on a hidden photo, so no video gets her |
-| after `bulkSetVideoPeople` remove Orla from `hv1`, and `borrow_from_photos(NULL)` again | names `orla`: `h1 h2 hv3 l1 lv1` |
-| after `undoChange` of it | names `orla`: `h1 h2 hv1 hv3 l1 lv1` |
+| after `bulkSetVideoPeople` remove Orla from `hv1`, and `borrow_from_photos(NULL)` again | names `orla`: `h1 h2 l1`; `person_ids: [Orla]` with `include_probable_videos`: `h1 h2 hv3 l1 lv1` |
+| after `undoChange` of it | names `orla`: `h1 h2 l1`; with `include_probable_videos`: `h1 h2 hv1 hv3 l1 lv1` |
 | after `bulkSetVideoPeople` confirm Cass on `qv1` | names `cass`: `qv1`, not a guess; `Person` Cass `video_count` 1, `probable_video_count` 0 |
 | `bbox` holding A and `h2`'s position | `h1 h2 hv1 hv3` (`hv1`, `hv3` with `location.source: same_folder_photos`, approximate); `lv1` has no place |
 
-Only the user approves a changed expected result; the scenarios above are new ones.
+Only the user approves a changed expected result; the scenarios above were new ones on 2026-12-25, and the user approved the changes marked "since 2026-12-29" with the decision below.
+
+### Guesses count only when confirmed (2026-12-29)
+
+Decided by the user on 2026-12-29 ("GO ON"), replacing "counting at once" of decision A. The problem: on a trip nearly every photo shows the same people, so the 30-minute rule makes them probable on almost every video, and a search for two of them finds every video of the trip (real database, counted only: 270 videos with 564 probable rows; on one week-long trip 38 of 83 videos have both of two people; in the video-face trial 7 of 34 named video faces agreed with the guesses).
+
+**Rule.**
+
+1. A guess (`video_people.status = 'probable'`) no longer counts in `person_ids` and `person_any` (backend/api/filters.py `person_condition` and `people_with_videos`), names in `searchAssets` (backend/api/search.py, the people condition of group 1 and the check that a name is a known person) or `Person.video_count` (`_PERSON_SQL`). Only `status = 'confirmed'` counts: a member's yes, a person added by hand, or a confirmed face in the video (the trigger `faces_video_people` already writes a confirmed row).
+2. The guesses stay: `borrow_from_photos` still makes them; `AssetSummary.probable_person_ids`, `AssetDetail.video_people` and the info panel's "Probably: X? Yes / No" are unchanged, so a member can still decide each one.
+3. `Person.probable_video_count` stays (guesses not yet decided) and is no longer part of `video_count`. `AssetFilter.include_probable_videos` (boolean, default false) makes `person_ids` and `person_any` also match probable rows, as before; it never changes names in a search or any count. The app sends it only from the People list's "N probable videos" (a link to that person's review list: `person_ids: [P]`, `media_kind: video`, `include_probable_videos: true`, `video_count` + `probable_video_count` videos, the guesses marked); there is no global switch. A saved view may store it.
+4. Unchanged: merging, deleting a person (`person_in_use` only for confirmed rows), `carry_forward_user_data`, the borrow rule itself and borrowed places.
+
+No migration: `video_people_person` (`person_id`, ...) and the primary key serve the condition with `status = ANY(...)` as they served `status <> 'removed'`. `people_with_videos` takes the same statuses as the condition (`{confirmed}` by default), so a filter whose people have only guesses keeps the plain face condition (semi-join plan). `_PERSON_SQL` keeps its shape: `video_count` is `count(*) FILTER (WHERE confirmed)`, `probable_video_count` `count(*) FILTER (WHERE NOT confirmed)` of the same per-person-and-video step. `Person.video_count` must still equal `queryAssets` with `person_ids` = [P] and `media_kind: video`, and `video_count + probable_video_count` that list with `include_probable_videos`.
+
+**Search scenarios that change** (approved by the user with the decision; old -> new; exact files, order as in the test).
+
+`backend/api/tests/test_video_people_scenarios.py` (library `video_people_world.py`):
+
+| Scenario or test | Old | New |
+|---|---|---|
+| N "names orla: photos and probable videos" (rename: "names orla: photos, not the guesses") | `hv3 hv1 h2 h1 lv1 l1` | `h2 h1 l1` |
+| N "names orla, media_kind video" | `hv3 hv1 lv1` | no file (Orla still in `people`) |
+| N "names orla, media_kind image" | `h2 h1 l1` | unchanged |
+| N "names orla and bram: the photo and the videos near it" (rename: "...: the photo only") | `hv3 hv1 h2` | `h2` |
+| N "names bram" | `hv3 hv1 h2` | `h2` |
+| N "names cass: her only face is on a hidden photo" | no file | unchanged |
+| N "names orla with person_any of Bram" | `hv3 hv1 h2` | `h2` |
+| N "names orla in one folder" | `hv3 hv1 h2 h1` | `h2 h1` |
+| N "names orla in the other folder" | `lv1 l1` | `l1` |
+| N "names orla, only the day" | `hv3 hv1 h2 h1 lv1 l1` | `h2 h1 l1` |
+| N "names orla, another day"; T "hv2"; T "quay" | | unchanged |
+| `test_probable_person_ids_in_the_results` | search `orla`: `h1 h2 hv1 hv3 l1 lv1`, guesses `hv1 hv3` [Orla, Bram], `lv1` [Orla] | search `orla`: `h1 h2 l1`, all `[]`, `matched` `["person"]`; the same guesses as before checked on `queryAssets` `person_ids: [Orla]`, `include_probable_videos` (`h1 h2 hv1 hv3 l1 lv1`) |
+| `test_person_filter_lists_the_same_files_as_the_search`: `person_ids [Bram]` | `h2 hv1 hv3` | `h2` |
+| ... `[Bram]`, `media_kind video` | `hv1 hv3` | no file |
+| ... `[Bram]`, `media_kind image` | `h2` | unchanged |
+| ... `person_ids [Orla, Bram]` | `h2 hv1 hv3` | `h2` |
+| ... `person_any [[Bram, Orla]]` | `h1 h2 hv1 hv3 l1 lv1` | `h1 h2 l1` |
+| ... `person_any [[Orla], [Bram]]` | `h2 hv1 hv3` | `h2` |
+| ... `person_ids [Orla]`, `include_suggested_people` | `h1 h2 hv1 hv3 l1 lv1` | `h1 h2 l1` |
+| ... `person_ids [Cass]` | no file | unchanged |
+| new rows: each of the seven above with `include_probable_videos: true` | | the old result of that row (`h2 hv1 hv3`, `hv1 hv3`, `h2`, `h2 hv1 hv3`, `h1 h2 hv1 hv3 l1 lv1`, `h2 hv1 hv3`, `h1 h2 hv1 hv3 l1 lv1`); Cass: no file |
+| `test_person_counts` Bram (photo, video, probable) | 1, 2, 2 | 1, 0, 2 |
+| ... Orla | 3, 3, 3 | 3, 0, 3 |
+| ... Cass | 0, 0, 0 | unchanged |
+| `test_counts_equal_the_filter` | `video_count` = filter `media_kind: video` | unchanged, plus `video_count + probable_video_count` = filter `media_kind: video`, `include_probable_videos` |
+| `test_members_and_admin_find_the_same` | `SCENARIOS[:4]` | the same four, new results |
+| `test_removing_a_guess_and_undoing_it`, after remove | names `orla`: `hv3 h2 h1 lv1 l1`; Orla `video_count` 2 | names `orla`: `h2 h1 l1`; `person_ids [Orla]` + `include_probable_videos`: `h1 h2 hv3 l1 lv1`; Orla `video_count` 0, `probable_video_count` 2 |
+| ... after the undo | names `orla`: `hv3 hv1 h2 h1 lv1 l1` | names `orla`: `h2 h1 l1`; with `include_probable_videos`: `h1 h2 hv1 hv3 l1 lv1`; `probable_video_count` 3 |
+| `test_confirming_a_person_by_hand_and_undoing_it` | names `cass`: `qv1`; Cass 0, 1, 0 | unchanged |
+| new: names `orla` with `filter.include_probable_videos: true` | | `h2 h1 l1` (names never take guesses) |
+
+`backend/api/tests/test_video_face_scenarios.py` (library `video_faces_world.py`):
+
+| Scenario or test | Old | New |
+|---|---|---|
+| N "names ulf: only a video", "... media_kind image", "... media_kind video", "... in the other folder" | `kv2`, no file, `kv2`, no file | unchanged (a confirmed video face) |
+| N "names tove: photo and probable video" (rename: "names tove: the photo, not the guess") | `kv1 k1` | `k1` |
+| N "names tove, media_kind image" | `k1` | unchanged |
+| N "names tove, media_kind video" | `kv1` | no file |
+| `test_a_person_found_only_in_a_video` | Ulf: `kv2`; 0, 1, 0 | unchanged |
+| `test_video_faces_are_never_counted_as_photos`: Tove (photo, video, probable) | 1, 1, 1 | 1, 0, 1 |
+| ... `person_ids [Tove]` | `k1 kv1` | `k1`; with `include_probable_videos`: `k1 kv1` |
+| ... `person_ids [Tove]`, `include_suggested_people` | `k1 kv1 kv3` | `k1 kv3` |
+| ... search `tove` | `k1 kv1`, `total` 2 | `k1`, `total` 1 |
+| `test_a_confirmed_video_face_replaces_the_guess_and_clearing_it_brings_it_back`, before | search `tove`: {k1: [], kv1: [Tove]}; 1, 1, 1 | search `tove`: {k1: []}; `queryAssets` `person_ids [Tove]` + `include_probable_videos`: {k1: [], kv1: [Tove]}; 1, 0, 1 |
+| ... after confirming the face (also after the rule) | {k1: [], kv1: []}; 1, 1, 0; video filter `kv1` | unchanged (now the video is found because of the face) |
+| ... after clearing it and the rule | {k1: [], kv1: [Tove]}; 1, 1, 1 | search `tove`: {k1: []}; with `include_probable_videos`: {k1: [], kv1: [Tove]}; 1, 0, 1 |
+
+Other server tests whose expected values change (not scenarios, same owner): `backend/api/tests/test_video_people.py` `test_a_merged_person_is_refused_with_the_survivor` (after the merge of Bram into Cass): Cass `video_count`, `probable_video_count` 2, 2 -> 0, 2. Unchanged: `test_search_scenarios.py` (no videos), `test_video_scenarios.py` (its one video has no guesses), `test_video_faces_api.py` (its counts are of confirmed rows), `backend/core/tests/test_borrow.py` (the rule is unchanged), `backend/ai/tests/test_video_suggest.py`.
+
+App scenarios (`frontend/src/test/searchscenarios.test.tsx`, `frontend/e2e/search_scenarios.mjs`): no expected row changes (no videos, no guesses in their mocks); no request gains `include_probable_videos`, and a new scenario checks that. New app scenario (`frontend/src/test/videopeople.test.tsx` or searchscenarios): clicking "5 probable videos" of a person in People sends `queryAssets` and `getTimeline` with exactly `{person_ids: [P], media_kind: 'video', include_probable_videos: true}` (plus the list's defaults), shows the mock's videos with the guess mark, and clicking the person's name or photo count sends no `include_probable_videos`.
+
+**Who does what.**
+
+| Agent | Work |
+|---|---|
+| architect-lead | This section, openapi.yaml (`AssetFilter.include_probable_videos`, descriptions); no migration, events unchanged |
+| backend-core-dev | `include_probable_videos` in the filter model (`backend/api`), also stored by saved views; `person_condition` and `people_with_videos` take the video statuses (`{confirmed}`, or `{confirmed,probable}` with the field); search.py: the names condition (about line 86) and the known-person check (about line 253) to `status = 'confirmed'`, never taking the field; `_PERSON_SQL` `video_count` to confirmed only; the scenario and test changes above; a timing of the person filter and `_PERSON_SQL` before and after on a copy of the real database |
+| desktop-ui-dev | Regenerate `schema.d.ts`; "120 photos, 3 videos, 5 probable videos" in People with "5 probable videos" a link to the review list above (its title says it holds guesses); the tile guess mark there; nothing else sends the field; the app scenario above; `personCountsText` tests keep their wording |
+| verify-runner | Backend tests, all server search scenarios (`test_search_scenarios.py`, `test_video_scenarios.py`, `test_video_people_scenarios.py`, `test_video_face_scenarios.py`), frontend checks and app scenarios, the timings |
 
 ## Faces in videos
 
@@ -545,7 +626,7 @@ ffmpeg -nostdin -hide_banner -loglevel info -nostats -progress pipe:1 -i <playba
 | While P has a confirmed face in the video | `video_people (video, P)` cannot be removed, made a guess, deleted or moved (`video_people_keep_faces`); `bulkSetVideoPeople` `remove` skips such pairs and counts them in `skipped` |
 | Merging people | `merge_persons` moves faces and rows as before; the confirmation wins over a removal; a suggestion it would make impossible is dropped first |
 
-So a confirmed face counts at once in the person filters, names in search and `Person.video_count`, and replaces a "Probably" guess (`probable_video_count` falls). Face decisions are not undone with `undoChange`; neither is their effect on the video's people.
+So a confirmed face counts at once in the person filters, names in search and `Person.video_count`, and replaces a "Probably" guess (`probable_video_count` falls; since 2026-12-29 `video_count` rises by one, because the guess did not count before). Face decisions are not undone with `undoChange`; neither is their effect on the video's people.
 
 **Counts.** `Person.photo_count` stays images only: `_PERSON_SQL` must count only faces on images (`video_ms IS NULL`) in `photo_counts` (today it counts every confirmed face's asset). `confirmed_count` and `suggested_count` count faces, video faces included. The cover (`cover_face_id` when none is chosen) is the best confirmed photo face, and a video face only for a person with no confirmed photo face. `listFaceClusters` counts never see video faces. `ScanReport.photos_processing` does not count the two jobs.
 
@@ -559,7 +640,7 @@ So a confirmed face counts at once in the person filters, names in search and `P
 
 **App** (desktop-ui-dev). The video's info panel lists its faces (`AssetDetail.faces`, by time), one row per track with its crops (`getFaceImage`) and the moment ("0:42"); clicking a face plays the video in the app from `video_ms`. Each face offers what a photo face offers: Yes / No on a suggestion, name, Unknown person, not a face. Suggestions, Unknown people and a person's faces mark video faces "from a video" and open the video at that moment. No face boxes are drawn on a video. Groups never show them. `asset.changed` with `faces` or `people` for the shown video fetches it again.
 
-**Search scenarios** (agents.md section 8). No existing expected result changes: the existing scenario libraries have no video faces. New server scenarios, in a library of their own (exact files; `backend/api/tests/test_video_face_scenarios.py` with the library in `video_faces_world.py`, like the other video scenario files): a person found only through a confirmed video face (names and `person_ids`: the video only; `Person` with `photo_count` 0, `video_count` 1, `probable_video_count` 0); a confirmed video face replaces a guess (the video stays listed, no longer in `probable_person_ids`, `probable_video_count` one less); clearing that face brings the guess back after `borrow_from_photos`; a video face never counted as a photo (`photo_count` and `media_kind: image` unchanged); a suggested video face with `include_suggested_people` lists the video and without it does not; video faces never in `listFaceClusters` or `face_cluster_id`; a hidden video's faces are never listed or counted. App scenarios: the mocks gain `video_ms` and `video_track` (null on photo faces).
+**Search scenarios** (agents.md section 8). No existing expected result changes: the existing scenario libraries have no video faces. New server scenarios, in a library of their own (exact files; `backend/api/tests/test_video_face_scenarios.py` with the library in `video_faces_world.py`, like the other video scenario files): a person found only through a confirmed video face (names and `person_ids`: the video only; `Person` with `photo_count` 0, `video_count` 1, `probable_video_count` 0); a confirmed video face replaces a guess (no longer in `probable_person_ids`, `probable_video_count` one less; since 2026-12-29 the video is listed only from then on, `video_count` one more); clearing that face brings the guess back after `borrow_from_photos`; a video face never counted as a photo (`photo_count` and `media_kind: image` unchanged); a suggested video face with `include_suggested_people` lists the video and without it does not; video faces never in `listFaceClusters` or `face_cluster_id`; a hidden video's faces are never listed or counted. App scenarios: the mocks gain `video_ms` and `video_track` (null on photo faces).
 
 **Who does what.**
 
@@ -756,7 +837,7 @@ The cut-off is absolute because one value works for common and rare things; the 
 *Recognising,* from left to right:
 
 1. A run of consecutive words fits a person if each word is a different whole word of their name, in any order ("levi anna" fits "Anna Ruth Levi"). A run does not cross a break, does not begin or end with a connecting word, and has at least one word of two or more letters (so "b" or "2014" alone is never a person).
-2. People merged into another count with their own old name too, and stand for the surviving person. Only people with at least one confirmed face (their own or of somebody merged into them), or a video in which they are confirmed or probable (0020), count; others would only empty the result.
+2. People merged into another count with their own old name too, and stand for the surviving person. Only people with at least one confirmed face (their own or of somebody merged into them), or a video in which they are confirmed (0020; probable no longer counts since 2026-12-29), count; others would only empty the result.
 3. At each word take the longest run that fits anyone; it stands for everybody it fits. "anna" fits "Anna" and "Anna Levi" alike.
 4. If the first word of a run begins with `ו` and two or more letters follow, also try the run without that letter. Later words of a run are taken only as written, so `ו` before a name starts a new one. The longer run wins; if equal, the word as written ("ורד" is Vered if there is such a person, not "and Rad").
 5. Two names that fit exactly the same people count once, with the `text` of the first: "anna, ben" where one person "Anna Ben" is the only fit gives one entry, `anna`. At most 20 names; later ones stay in `other_words`.
@@ -779,7 +860,7 @@ Different names may be satisfied by one person: "anna, levi" also finds photos o
 
 *Meaning.* The text embedded, `query_key` and the `embed_text` payload are `other_words`, so recognised names are not sent to the worker or stored. With only names there is no embedding lookup, no job, no wait and no look at the model: `not_needed`. The known cost: for a person called Rose, "rose" no longer finds flowers by meaning, only by text.
 
-*Speed* (no migration). `id, name, search_key, merged_into_id` of `persons` are read in one query and matched in the API, without a cache or index. Confirmed faces are checked for the candidates only, in one query (`faces_person`). Each name gives all its person IDs, with merged ones, to one `EXISTS` on `faces` or on `video_people` (0020), like `person_ids`, with separate parameters, because `person_status` of the filter may include suggestions. Never run one query per person. For the similarity, HNSW with a narrow filter stops after `hnsw.max_scan_tuples` and loses photos, so up to 5,000 photos of the people (`_EXACT_LIMIT`, after the filter) are ranked by exact distance, without the index (0.05 to 0.09 ms per photo in the test runs). Above 5,000 the HNSW index is used, with the people as a condition and `hnsw.max_scan_tuples` raised to 40,000 for that transaction (`_INDEX_SCAN_LIMIT`; the default is 20,000); it gives the nearest 1,000 photos. If it returns fewer and none of them is below 0.08, the scan ended before the cut-off, so the newest 5,000 photos of the people are also ranked exactly and merged in, and `total_is_minimum` is true; older photos the scan did not reach can then be missing. If one is below 0.08, the rest is too and nothing more is needed. Only photos found in one of these ways get a similarity.
+*Speed* (no migration). `id, name, search_key, merged_into_id` of `persons` are read in one query and matched in the API, without a cache or index. Confirmed faces are checked for the candidates only, in one query (`faces_person`). Each name gives all its person IDs, with merged ones, to one `EXISTS` on `faces` or on confirmed rows of `video_people` (0020; confirmed only since 2026-12-29, whatever `include_probable_videos` says), like `person_ids`, with separate parameters, because `person_status` of the filter may include suggestions. Never run one query per person. For the similarity, HNSW with a narrow filter stops after `hnsw.max_scan_tuples` and loses photos, so up to 5,000 photos of the people (`_EXACT_LIMIT`, after the filter) are ranked by exact distance, without the index (0.05 to 0.09 ms per photo in the test runs). Above 5,000 the HNSW index is used, with the people as a condition and `hnsw.max_scan_tuples` raised to 40,000 for that transaction (`_INDEX_SCAN_LIMIT`; the default is 20,000); it gives the nearest 1,000 photos. If it returns fewer and none of them is below 0.08, the scan ended before the cut-off, so the newest 5,000 photos of the people are also ranked exactly and merged in, and `total_is_minimum` is true; older photos the scan did not reach can then be missing. If one is below 0.08, the rest is too and nothing more is needed. Only photos found in one of these ways get a similarity.
 
 Measured 2026-12-16 on the dev PC with synthetic data (5,000 persons, 100,000 photos; query embeddings already stored, so no wait for the worker; `backend/api/tests/perf_search_people.py`, `limit` 200), median / slowest of 5 runs. Both columns are from one run and read people's names; "before" is the search without the cut-off, with the nearest `limit` photos as candidates:
 
@@ -809,7 +890,7 @@ The index path (a person in more than 5,000 photos, and a word), from `backend/a
 
 The NAS has not been measured and will be slower.
 
-**Several people chosen in the app** use the filter `person_ids` (all of them, at most 20, confirmed faces only by default). `queryAssets`, `getTimeline`, `AssetSelection` and saved views share the same `AssetFilter`, so lists, counts, date strip and bulk edits agree and need no change. For "any of these people" there is `person_any`: a list of entries, all of which must be shown, each by any one of its people. It is one `EXISTS` on `faces` per entry (since 0020 `EXISTS` on `faces` OR `EXISTS` on `video_people`, "People in videos"), with the merged people resolved for all entries in one query, and the same `person_status` as `person_ids`. Like `person_ids` it is not checked against `persons`: an unknown or deleted person is nobody, never 404, and a saved view stores the IDs as sent and follows merges when it is opened. (A person with a confirmed face, or confirmed in a video, cannot be deleted.) It is a condition of its own for `AssetSelection`.
+**Several people chosen in the app** use the filter `person_ids` (all of them, at most 20, confirmed faces only by default). `queryAssets`, `getTimeline`, `AssetSelection` and saved views share the same `AssetFilter`, so lists, counts, date strip and bulk edits agree and need no change. For "any of these people" there is `person_any`: a list of entries, all of which must be shown, each by any one of its people. It is one `EXISTS` on `faces` per entry (since 0020 `EXISTS` on `faces` OR `EXISTS` on `video_people`, confirmed rows only unless `include_probable_videos`, "People in videos"), with the merged people resolved for all entries in one query, and the same `person_status` as `person_ids`. Like `person_ids` it is not checked against `persons`: an unknown or deleted person is nobody, never 404, and a saved view stores the IDs as sent and follows merges when it is opened. (A person with a confirmed face, or confirmed in a video, cannot be deleted.) It is a condition of its own for `AssetSelection`.
 
 **A search of names only** is shown by the app as a normal list: `person_any` with the IDs of each entry of `people`, added to the filter in use, through `queryAssets` and `getTimeline`, with no limit and in date order. This equals group 1 while `include_suggested_people` is false. The list holds only photos that show the people; photos of group 2 (say, a tag "Anna's birthday" on a photo without her face) are left out, and the app does not offer them. If `person_count` of an entry is above 100, the filter cannot hold the name and the app keeps the search results.
 
@@ -937,7 +1018,7 @@ For the user (Playback copies, 0018):
 For the user (People in videos, 0020):
 
 15. A borrowed place needs only one nearby photo with a location, and photos agree when all lie within 0.5 km of their middle (any two within 1 km). Fine, or should it need two photos, or another distance?
-16. The person filters, name search and People count guesses at once, but the People list shows them apart ("120 photos, 8 videos (5 probable)"). Should a filter "only confirmed" be added later for those who want no guesses?
+16. Answered 2026-12-29: guesses no longer count in the person filters, name search or `Person.video_count`; they are reviewed from the People list ("Guesses count only when confirmed").
 
 For the user (Scope, 0021):
 

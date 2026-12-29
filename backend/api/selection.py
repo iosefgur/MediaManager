@@ -14,7 +14,7 @@ from backend.api.filters import SUMMARY_JOIN, AssetFilter, build_where
 from backend.api.guard import CurrentUser
 
 MAX_SELECTION = 20_000
-_MODIFIERS = frozenset({"include_subfolders", "include_suggested_people", "versions"})
+_MODIFIERS = frozenset({"include_subfolders", "include_suggested_people", "include_probable_videos", "versions"})
 
 
 def has_condition(f: AssetFilter) -> bool:
