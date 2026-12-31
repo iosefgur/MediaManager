@@ -129,6 +129,9 @@ class JobRunner:
         """Run until `stop()`; then give running jobs a moment, and hand back what is left."""
         leases = await self._lease_seconds()
         while not self._stopping:
+            # Clear before claiming: a notify that arrives while we claim or clean up is kept, not
+            # erased after the claim has already looked at the queue.
+            self._wake.clear()
             try:
                 claimed = await self._claim_more(leases)
                 claimed = await self._claim_lane(leases) or claimed
@@ -140,7 +143,6 @@ class JobRunner:
             await self._maybe_queue_borrow()
             if claimed:
                 continue
-            self._wake.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), self.settings.job_poll_seconds)
         await self._drain()

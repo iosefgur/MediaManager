@@ -750,6 +750,47 @@ describe('the reading of an unclear name keeps earlier picks', () => {
   });
 });
 
+describe('Enter in the search box sends the search once', () => {
+  const searches = () => sent.filter((r) => r.path === '/search').map((r) => ({ query: r.body.query, limit: r.body.limit }));
+
+  it('typing and Enter: one read and one ranked request', async () => {
+    app();
+    await type('fossil');
+    await listShows([3, 9, 14], photos(3));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(searches()).toEqual([
+      { query: 'fossil', limit: 1 },
+      { query: 'fossil', limit: 500 },
+    ]);
+  }, 20000);
+
+  it('a history entry chosen with the arrows and Enter: one read and one ranked request', async () => {
+    localStorage.setItem('x', 'x');
+    app();
+    await type('fossil');
+    await listShows([3, 9, 14], photos(3));
+    sent.length = 0;
+    const box = screen.getByTestId('search-input') as HTMLInputElement;
+    await userEvent.clear(box);
+    await userEvent.type(box, '{ArrowDown}{Enter}');
+    await listShows([3, 9, 14], photos(3));
+    await new Promise((r) => setTimeout(r, 100));
+    // The same text again changes nothing: no new request at all.
+    expect(searches()).toEqual([]);
+    await type('beach');
+    await listShows([2, 5, 8, 11], photos(4));
+    sent.length = 0;
+    await userEvent.clear(box);
+    await userEvent.type(box, '{ArrowDown}{ArrowDown}{Enter}');
+    await listShows([3, 9, 14], photos(3));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(searches()).toEqual([
+      { query: 'fossil', limit: 1 },
+      { query: 'fossil', limit: 500 },
+    ]);
+  }, 20000);
+});
+
 // ---------------------------------------------------------------- the suite catches faults
 describe('the suite catches faults', () => {
   const group = SCENARIOS['after a group was chosen, a keyword is not looked for only inside the group']!;

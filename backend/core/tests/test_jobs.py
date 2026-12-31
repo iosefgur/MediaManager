@@ -251,8 +251,12 @@ async def test_notify_wakes_runner_faster_than_polling(settings, engine):
     slow = settings.model_copy(update={"job_poll_seconds": 30})
     runner, task = await run_with(slow, engine, {"make_previews": handler})
     stop_listen = asyncio.Event()
-    listener = asyncio.create_task(listen(settings.database_url, {"mm_jobs": runner.on_notify}, stop_listen))
-    await asyncio.sleep(0.5)
+    ready = asyncio.Event()
+    listener = asyncio.create_task(
+        listen(settings.database_url, {"mm_jobs": runner.on_notify}, stop_listen, ready)
+    )
+    await asyncio.wait_for(ready.wait(), timeout=10)
+    await asyncio.sleep(0.2)  # let the runner settle into its wait
     job = await put(engine, "make_previews")
     await until(lambda: _status(engine, job, "done"), timeout=5)
     stop_listen.set()

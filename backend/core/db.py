@@ -89,8 +89,11 @@ async def listen(
     database_url: str,
     handlers: dict[str, Callable[[str], None]],
     stop: asyncio.Event,
+    ready: asyncio.Event | None = None,
 ) -> None:
     """Call `handlers[channel](payload)` for each NOTIFY until `stop` is set.
+
+    `ready` (optional) is set once every channel is listened to; a NOTIFY sent before that is lost.
 
     Reconnects with a growing delay. Callers must also poll, because notifications sent while the
     connection was down are lost.
@@ -105,6 +108,8 @@ async def listen(
                     channel, lambda _c, _pid, _ch, payload, h=handler: h(payload)
                 )
             delay = 1.0
+            if ready is not None:
+                ready.set()
             while not stop.is_set():
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=30)
