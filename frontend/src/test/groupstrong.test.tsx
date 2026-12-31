@@ -64,6 +64,18 @@ describe('groups list headings', () => {
     expect(heads[0]!.closest('li')).toBe(cards[0]!.closest('li'));
     expect(heads[1]!.closest('li')).toBe(cards[3]!.closest('li'));
   });
+  it('uses suggested_total from the first page, and keeps it after loading more pages', async () => {
+    get.mockImplementation((path: string, opts?: { params?: { query?: { cursor?: string } } }) => {
+      if (path !== '/face-clusters') return ok({ items: [], next_cursor: null });
+      if (opts?.params?.query?.cursor) return ok({ items: [group(6, sug(5, 'Dana', 0.5)), group(7)], next_cursor: null });
+      return ok({ items: list, next_cursor: 'c1', suggested_total: 120 });
+    });
+    await openGroups();
+    expect(screen.getAllByTestId('group-heading')[0]!.textContent).toBe('Suggested names (120)');
+    await userEvent.click(await screen.findByTestId('groups-more'));
+    await vi.waitFor(() => expect(screen.getAllByTestId('group-card').length).toBeGreaterThan(5));
+    expect(screen.getAllByTestId('group-heading')[0]!.textContent).toBe('Suggested names (120)');
+  });
   it('has no headings when no group has a suggestion', async () => {
     list = [group(4), group(5)];
     await openGroups();

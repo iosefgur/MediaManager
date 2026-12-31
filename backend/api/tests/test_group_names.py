@@ -362,3 +362,28 @@ async def test_a_decision_is_not_slowed_by_the_refresh(client, users, engine, g)
     t = time.perf_counter()
     r = await client.post(f"/face-clusters/{cluster}/decision", headers=H(users), json={"action": "confirm", "person_id": anna})
     assert r.status_code == 200 and time.perf_counter() - t < 1.0
+
+
+async def test_suggested_total_first_page_only(client, users, engine, g):
+    anna = await g.person("Anna")
+    fa = await g.confirmed(anna, unit(512, (0, 1.0)))
+    made = []
+    for k in range(3):
+        c, _ = await g.group([unit(512, (30 + k, 1.0))] * 2)
+        await g.match(c, fa, 0.9 - 0.1 * k)
+        made.append(c)
+    for k in range(2):
+        await g.group([unit(512, (40 + k, 1.0))] * 2)
+    first = await groups(client, users, limit=1)
+    assert first["suggested_total"] == 3 and len(first["items"]) == 1
+    second = await groups(client, users, limit=1, cursor=first["next_cursor"])
+    assert "suggested_total" not in second
+    # a match face that is no longer confirmed is not counted
+    stale, _ = await g.group([unit(512, (50, 1.0))] * 2)
+    other = await g.confirmed(await g.person("Ben"), unit(512, (1, 1.0)))
+    await g.match(stale, other, 0.5)
+    assert (await groups(client, users, limit=2))["suggested_total"] == 4
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE faces SET person_id = NULL, person_status = 'none', decided_by = NULL,"
+                                " decided_at = NULL WHERE id = :f"), {"f": other})
+    assert (await groups(client, users, limit=2))["suggested_total"] == 3

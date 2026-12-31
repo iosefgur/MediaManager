@@ -935,11 +935,17 @@ async def list_face_clusters(
         else:
             raise bad
         p.update(ck=key, cid=after[1])
+    sql = _GROUPS_SQL
+    if after is None:  # one statement: the count is over the same rows as the page (no WHERE yet)
+        sql = sql.replace(
+            f"{_HAS_SUGGESTION} AS has_suggestion,",
+            f"{_HAS_SUGGESTION} AS has_suggestion,"
+            f" (count(*) FILTER (WHERE {_HAS_SUGGESTION}) OVER ()) AS suggested_total,", 1)
     async with engine.connect() as conn:
         rows = (
             await conn.execute(
                 text(
-                    f"{_GROUPS_SQL}{where} ORDER BY {_HAS_SUGGESTION} DESC,"
+                    f"{sql}{where} ORDER BY {_HAS_SUGGESTION} DESC,"
                     f" CASE WHEN {_HAS_SUGGESTION} THEN g.match_score END DESC NULLS LAST,"
                     f" CASE WHEN {_HAS_SUGGESTION} THEN NULL ELSE g.face_count END DESC NULLS LAST, g.id"
                     " LIMIT :lim"
@@ -948,7 +954,11 @@ async def list_face_clusters(
             )
         ).mappings().all()
     page = rows[:limit]
+    extra = {}
+    if after is None:
+        extra["suggested_total"] = int(rows[0]["suggested_total"]) if rows else 0
     return {
+        **extra,
         "items": [
             {
                 "id": r["id"], "face_count": r["face_count"], "photo_count": r["photo_count"],

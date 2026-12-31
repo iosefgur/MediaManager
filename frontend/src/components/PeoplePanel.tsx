@@ -693,6 +693,8 @@ const VERIFY_RETRY_MS = 2000;
 function useGroups(epoch: number) {
   const [items, setItems] = useState<FaceCluster[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
+  /** `suggested_total` of the first page, or null when the server did not send it (then the loaded groups are counted). */
+  const [suggestedTotal, setSuggestedTotal] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [n, setN] = useState(0);
   const controller = useRef<AbortController | null>(null);
@@ -715,6 +717,8 @@ function useGroups(epoch: number) {
           return [...old, ...page.items.filter((g) => !seen.has(g.id))];
         });
         setCursor(page.next_cursor);
+        // Only the first page carries the total; later pages keep it.
+        if (!from) setSuggestedTotal(page.suggested_total ?? null);
       })
       .catch((e) => {
         if (isAbort(e)) return;
@@ -767,6 +771,7 @@ function useGroups(epoch: number) {
           return { ok: false, items: acc };
         }
         const seen = new Set(acc.map((g) => g.id));
+        if (!seen.size && page.suggested_total !== undefined) setSuggestedTotal(page.suggested_total);
         acc = [...acc, ...page.items.filter((g) => !seen.has(g.id))];
         from = page.next_cursor;
         setItems(acc);
@@ -808,8 +813,10 @@ function useGroups(epoch: number) {
     try {
       let from: string | null = null;
       let acc: FaceCluster[] = [];
+      let total: number | null = null;
       for (;;) {
-        const page: { items: FaceCluster[]; next_cursor: string | null } = await call(api.GET('/face-clusters', { params: { query: { limit: GROUP_BULK, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
+        const page: { items: FaceCluster[]; next_cursor: string | null; suggested_total?: number } = await call(api.GET('/face-clusters', { params: { query: { limit: GROUP_BULK, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
+        if (!from) total = page.suggested_total ?? null;
         const seen = new Set(acc.map((g) => g.id));
         acc = [...acc, ...page.items.filter((g) => !seen.has(g.id))];
         from = page.next_cursor;
@@ -819,6 +826,7 @@ function useGroups(epoch: number) {
       if (c.signal.aborted || bulk.current || (state.current.items?.length ?? 0) !== want) return;
       setItems(acc);
       setCursor(from);
+      setSuggestedTotal(total);
     } catch {
       // Cancelled, or the groups were replaced (the other event reloads them).
     }
@@ -839,8 +847,10 @@ function useGroups(epoch: number) {
     try {
       let from: string | null = null;
       let acc: FaceCluster[] = [];
+      let total: number | null = null;
       for (;;) {
-        const page: { items: FaceCluster[]; next_cursor: string | null } = await call(api.GET('/face-clusters', { params: { query: { limit: GROUP_BULK, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
+        const page: { items: FaceCluster[]; next_cursor: string | null; suggested_total?: number } = await call(api.GET('/face-clusters', { params: { query: { limit: GROUP_BULK, ...(from ? { cursor: from } : {}) } }, signal: c.signal }));
+        if (!from) total = page.suggested_total ?? null;
         const seen = new Set(acc.map((g) => g.id));
         acc = [...acc, ...page.items.filter((g) => !seen.has(g.id))];
         from = page.next_cursor;
@@ -853,6 +863,7 @@ function useGroups(epoch: number) {
       if (c.signal.aborted || bulk.current) return null;
       setItems(acc);
       setCursor(from);
+      setSuggestedTotal(total);
       return { items: acc, ended: from === null };
     } catch {
       return null;
@@ -865,6 +876,7 @@ function useGroups(epoch: number) {
     items,
     loading,
     hasMore: cursor !== null,
+    suggestedTotal,
     refresh,
     resync,
     progress,
@@ -1566,7 +1578,9 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     );
   }
   const anySuggestion = items.some((g) => g.suggestion);
-  const suggestedCount = leadingSuggested(items).length;
+  const leadingCount = leadingSuggested(items).length;
+  // The server's total for the heading when it sent one; the loaded groups are only a part of it.
+  const suggestedCount = groups.suggestedTotal ?? leadingCount;
   const summary = confirm ? summarize(new Map(liveItems.map((i) => [i.id, i]))) : null;
   const picked = selection.size;
   const named = [...selection.values()].filter((p) => p.personId !== null).length;
@@ -1675,7 +1689,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         {virtual.getVirtualItems().map((row) => {
           const g = items[row.index];
           if (!g) return null;
-          const heading = row.index === 0 && g.suggestion ? t('groupsHeadingSuggested', { count: suggestedCount }) : row.index > 0 && suggestedCount > 0 && row.index === suggestedCount ? t('groupsHeadingUnnamed') : null;
+          const heading = row.index === 0 && g.suggestion ? t('groupsHeadingSuggested', { count: suggestedCount }) : row.index > 0 && leadingCount > 0 && row.index === leadingCount ? t('groupsHeadingUnnamed') : null;
           return (
             <GroupRow
               key={g.id}

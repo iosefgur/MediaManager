@@ -5092,6 +5092,8 @@ export interface operations {
                             suggestion: components["schemas"]["GroupSuggestion"] | null;
                         }[];
                         next_cursor: string | null;
+                        /** @description Only on the first page (no `cursor`); left out of later pages, so they stay cheap. The number of groups this list would show, over all pages, whose `suggestion` is not null, decided by the same condition as the order (a `confirmed` match face). Counted in the same read as the page; `limit` does not change it. For the "Suggested names (N)" heading, instead of counting loaded groups; after `face_cluster_suggestions.changed` or `face_clusters.changed`, read the first page again for a new number. */
+                        suggested_total?: number;
                     };
                 };
             };
