@@ -48,7 +48,10 @@ export const GROUPS: { title: StringKey; rows: Row[] }[] = [
   },
   {
     title: 'keysFaces',
-    rows: [['← → ↑ ↓ Enter', 'keyFaces']],
+    rows: [
+      ['← → ↑ ↓ Enter', 'keyFaces'],
+      ['Ctrl+wheel', 'keyFaceSize'],
+    ],
   },
   {
     title: 'keysViewer',

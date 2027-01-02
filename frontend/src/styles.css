@@ -537,7 +537,7 @@ kbd { font-family: Consolas, monospace; background: var(--panel-2); border: 1px 
 body:has(.viewer, .slideshow) .fs-exit { display: none; }
 
 /* Long lists of groups: cards off screen cost almost nothing */
-.group-list > li { content-visibility: auto; contain-intrinsic-size: auto 62px; }
+.group-list > li { content-visibility: auto; contain-intrinsic-size: auto calc(var(--group-face, 48px) + 14px); }
 .people-rows > li { content-visibility: auto; contain-intrinsic-size: auto 52px; }
 
 /* Title bar above the photos: the same in every view. A fixed minimum height, so a change of title,
@@ -596,8 +596,8 @@ body:has(.viewer, .slideshow) .fs-exit { display: none; }
 .people-rows > li, .group-list > li { min-inline-size: 0; }
 .people-rows, .group-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 6px 0; padding: 0; }
 .person-row, .group-card { display: flex; align-items: center; gap: 8px; inline-size: 100%; box-sizing: border-box; padding: 5px 6px; border: 1px solid transparent; background: none; text-align: start; min-inline-size: 0; border-radius: var(--radius); }
-.person-row { block-size: 52px; }
-.group-card { block-size: 62px; }
+.person-row { min-block-size: 52px; }
+.group-card { block-size: calc(var(--group-face, 48px) + 14px); }
 .person-row:hover, .group-card:hover { background: var(--panel-2); border-color: var(--border); }
 .person-row.current, .group-card.current { background: var(--sel); border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); font-weight: 700; }
 :dir(rtl) .person-row.current, :dir(rtl) .group-card.current { box-shadow: inset -3px 0 0 var(--accent); }
@@ -613,19 +613,21 @@ body:has(.viewer, .slideshow) .fs-exit { display: none; }
 .search-reading .ambiguous { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .search-reading .ambiguous ul { margin: 0; padding: 0; gap: 6px; }
 .person-row .face-img { --face-s: 40px; border-radius: 50%; }
+.person-row .person-text { flex: 1 1 0; min-inline-size: 0; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; }
+.person-row .person-text .name { flex: none; max-inline-size: 100%; }
 .person-row .name { flex: 1 1 0; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .person-row .count, .group-card .count { flex: none; margin-inline-start: auto; padding: 0; }
 .person-row .name + .count { margin-inline-start: 0; }
 .person-row .badge { flex: none; text-shadow: none; background: var(--accent); color: var(--accent-text); border-radius: 999px; padding: 0 6px; font-size: 0.8em; font-weight: 700; }
 .group-samples { display: flex; flex: 0 1 auto; gap: 3px; min-inline-size: 0; overflow: hidden; }
-.group-samples .face-img { --face-s: 48px; }
+.group-samples .face-img { --face-s: var(--group-face, 48px); }
 
 /* The faces of one group or person */
-.face-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px 6px; margin: 6px 0; padding: 0; }
-.face-cell { display: flex; flex-direction: column; align-items: center; gap: 2px; min-inline-size: 0; padding: 2px 0 4px; content-visibility: auto; contain-intrinsic-size: auto 84px auto 128px; min-block-size: 112px; }
+.face-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--face-page, 80px) + 4px), 1fr)); gap: 8px 6px; margin: 6px 0; padding: 0; }
+.face-cell { display: flex; flex-direction: column; align-items: center; gap: 2px; min-inline-size: 0; padding: 2px 0 4px; content-visibility: auto; contain-intrinsic-size: auto calc(var(--face-page, 80px) + 4px) auto calc(var(--face-page, 80px) + 48px); min-block-size: calc(var(--face-page, 80px) + 32px); }
 .face-pick { padding: 0; flex: none; }
-.face-pick .face-img { --face-s: 80px; }
-.face-cell > .face-img { --face-s: 80px; }
+.face-pick .face-img { --face-s: var(--face-page, 80px); }
+.face-cell > .face-img { --face-s: var(--face-page, 80px); }
 .face-pick.chosen { box-shadow: 0 0 0 2px var(--sel); }
 .face-cell .face-name { max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8em; text-align: center; }
 .face-cell .face-actions[hidden] { display: none; }
@@ -726,5 +728,9 @@ html.busy-progress, html.busy-progress * { cursor: progress !important; }
 .cell:hover .guess-mark, .cell.selected .guess-mark, .cell.active .guess-mark { inset-block-start: 32px; } /* the select circle takes the corner */
 .cell.crowded:hover .guess-mark, .cell.crowded.selected .guess-mark, .cell.crowded.active .guess-mark { inset-block-start: auto; inset-block-end: 3px; }
 .film-item .guess-mark { font-size: 0.6em; }
-.person-row .counts { display: block; font-size: 0.8em; opacity: 0.75; }
+.person-row .counts { display: block; flex: none; max-inline-size: 100%; font-size: 0.8em; opacity: 0.75; white-space: normal; overflow-wrap: anywhere; } /* wraps, so every link stays readable; as wide as its text: a click beside the links opens the person */
 .info .probable-list { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.probable-link { color: var(--accent); cursor: pointer; opacity: 1; }
+.count-link { display: inline; }
+.probable-link:hover, .probable-link:focus-visible { text-decoration: underline; }
+.person-row .counts .probable-link { opacity: 1; }

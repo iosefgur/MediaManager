@@ -13,7 +13,7 @@ import { browsePage } from '../data/queries';
 import { buildStrip, currentOf, labelStep, monthsFit } from '../lib/dateStrip';
 import { buildRows } from '../lib/gridRows';
 import { captureAnchor, restoreAnchor } from '../lib/keepPosition';
-import { countInfo, countText } from '../lib/listCount';
+import { countInfo, countText, listMedia } from '../lib/listCount';
 import { scopeIsPlain, scopeShown } from '../state/listNav';
 import { DEFAULT_FILTER } from '../lib/filter';
 import { useSelection } from '../state/selection';
@@ -159,5 +159,16 @@ describe('scopes of a face', () => {
     expect(scopeIsPlain({ ...DEFAULT_FILTER, person_ids: [3], favourite: true }, { person: 3 })).toBe(false);
     expect(scopeIsPlain({ ...DEFAULT_FILTER }, { all: true })).toBe(true);
     expect(scopeIsPlain({ ...DEFAULT_FILTER, undated: true }, { all: true })).toBe(false);
+  });
+});
+
+describe('count words follow the kind of list', () => {
+  it('videos only, photos + videos, photos only', () => {
+    expect(countText(countInfo({ mode: 'browse', search: false, total: 0, loaded: 0, more: false, media: listMedia('video') }))).toBe('0 videos');
+    expect(countText(countInfo({ mode: 'browse', search: false, total: 1, loaded: 0, more: false, media: listMedia('video') }))).toBe('1 video');
+    expect(countText(countInfo({ mode: 'browse', search: false, total: 5, loaded: 0, more: false, media: listMedia('all') }))).toBe('5 photos and videos');
+    expect(countText(countInfo({ mode: 'browse', search: false, total: 1, loaded: 0, more: false, media: listMedia(undefined) }))).toBe('1 photo or video');
+    expect(countText(countInfo({ mode: 'browse', search: false, total: 0, loaded: 0, more: false, media: listMedia('image') }))).toBe('0 photos');
+    expect(countText({ kind: 'found', n: 0, min: false, shown: 0, media: 'video' })).toBe('0 videos');
   });
 });

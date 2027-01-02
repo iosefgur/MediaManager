@@ -1,4 +1,5 @@
 import { clampThumb } from '../lib/thumbSize';
+import { clampSize, LIST_FACE, PAGE_FACE } from '../lib/faceSize';
 import { normalizeSaved, resolveTheme, type Resolved, type SavedTheme } from '../lib/themes';
 import { THEME_VARS, type ThemeVars } from '../lib/themeGen';
 import { defaultSlideshow, normalizeSlideshow, type SlideshowPrefs } from '../lib/slideshow';
@@ -29,9 +30,12 @@ export interface Prefs {
   slideshow: SlideshowPrefs;
   /** The People list: most photos first, or alphabetical (the server's order). */
   peopleSort: 'photos' | 'name';
+  /** Face crop size in the group list and on the pages of faces, in px. */
+  listFace: number;
+  pageFace: number;
 }
 
-const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fitUpscale: false, slideshow: defaultSlideshow, peopleSort: 'photos' };
+const defaults: Prefs = { server: '', username: '', theme: 'dark', themeSet: false, customThemes: [], thumbSize: 200, layout: 'justified', sidebarOpen: true, filmstrip: false, fitUpscale: false, slideshow: defaultSlideshow, peopleSort: 'photos', listFace: LIST_FACE.initial, pageFace: PAGE_FACE.initial };
 
 export function loadPrefs(): Prefs {
   try {
@@ -53,6 +57,8 @@ export function loadPrefs(): Prefs {
       thumbSize: clampThumb(Number(parsed.thumbSize ?? defaults.thumbSize) || defaults.thumbSize),
       slideshow: normalizeSlideshow(parsed.slideshow),
       peopleSort: parsed.peopleSort === 'name' ? 'name' : 'photos',
+      listFace: clampSize(LIST_FACE, Number(parsed.listFace) || LIST_FACE.initial),
+      pageFace: clampSize(PAGE_FACE, Number(parsed.pageFace) || PAGE_FACE.initial),
     };
   } catch {
     return { ...defaults };

@@ -221,6 +221,17 @@ describe('reveals under load', () => {
       r.unmount();
     }
   });
+  it('the photo stays selected and in view when the page above arrives after more than 3 s', async () => {
+    prevDelay = 3500;
+    render(<Library />);
+    await settled();
+    act(() => useReveal.getState().reveal(900, { all: true }));
+    await waitFor(() => expect(selected()).toEqual([900]), { timeout: 5000 });
+    await waitFor(() => expect(useReveal.getState().request).toBeNull());
+    await new Promise((res) => setTimeout(res, 3900));
+    expect(selected()).toEqual([900]);
+    expect(gridApi.current?.isVisible(900)).toBe(true);
+  }, 15000);
   it('a newer reveal replaces one still on its way', async () => {
     jumpDelay = 300;
     render(<Library />);
@@ -259,5 +270,47 @@ describe('reveals under load', () => {
     act(() => useReveal.getState().reveal(5000, { all: true }));
     await waitFor(() => expect(useToasts.getState().toasts.length).toBe(1));
     expect(useNav.getState().viewerId).toBeNull();
+  });
+});
+
+describe('a face on a video shows the video', () => {
+  for (const [name, scope, id] of [['all', { all: true }, 951], ['person', { person: 3 }, 994], ['group', { group: 7 }, 900]] as [string, RevealScope, number][]) {
+    it(`${name}: from Photos only the list becomes Photos + videos and the video is selected`, async () => {
+      render(<Library />);
+      await settled();
+      expect(useBrowse.getState().filter.media_kind).toBe('image');
+      act(() => useReveal.getState().reveal(id, scope, false, true));
+      await waitFor(() => expect(selected()).toEqual([id]), { timeout: 5000 });
+      expect(useBrowse.getState().filter.media_kind).toBeUndefined();
+      expect(useToasts.getState().toasts).toEqual([]);
+    });
+  }
+  it('a photo face leaves Photos only as it is', async () => {
+    render(<Library />);
+    await settled();
+    act(() => useReveal.getState().reveal(994, { person: 3 }));
+    await waitFor(() => expect(selected()).toEqual([994]), { timeout: 5000 });
+    expect(useBrowse.getState().filter.media_kind).toBe('image');
+  });
+  it('Videos only stays for a video face; a Photos + videos list already qualifies', async () => {
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, media_kind: 'video', person_ids: [3] } });
+    render(<Library />);
+    await settled();
+    act(() => useReveal.getState().reveal(994, { person: 3 }, false, true));
+    await waitFor(() => expect(selected()).toEqual([994]), { timeout: 5000 });
+    expect(useBrowse.getState().filter.media_kind).toBe('video');
+    queries = [];
+    act(() => useBrowse.setState({ filter: { versions: 'latest', person_ids: [3] } }));
+    await settled();
+    act(() => useReveal.getState().reveal(700, { person: 3 }, false, true));
+    await waitFor(() => expect(selected()).toEqual([700]), { timeout: 5000 });
+    expect(useBrowse.getState().filter).toEqual({ versions: 'latest', person_ids: [3] });
+  });
+  it('a double-click on a video face opens it in the viewer', async () => {
+    render(<Library />);
+    await settled();
+    act(() => useReveal.getState().reveal(951, { all: true }, true, true));
+    await waitFor(() => expect(useNav.getState().viewerId).toBe(951), { timeout: 5000 });
+    expect(selected()).toEqual([951]);
   });
 });

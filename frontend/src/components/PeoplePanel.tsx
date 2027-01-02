@@ -23,6 +23,8 @@ import { t } from '../i18n/strings';
 import { bulkResultText, facesText, groupsText, leadingSuggested, pickOf, strongMatches, pickRange, reconcile, runBulk, summarize, type BulkItem, type BulkResult, type GroupPick } from '../lib/groupBulk';
 import { focusIndexAfter, pickAnchor, rowInView, scrollTargetAfterChange } from '../lib/listAnchor';
 import { iso } from '../lib/peopleText';
+import { groupRowHeight, LIST_FACE, PAGE_FACE, sampleCount, shownFaceSize, wheelSize } from '../lib/faceSize';
+import { useFaceSize } from '../state/faceSize';
 import { byAppearances } from '../lib/peopleSort';
 import { canMergePeople } from '../lib/permissions';
 import { useBrowse } from '../state/browse';
@@ -55,6 +57,60 @@ interface FaceQuery {
   ungrouped?: boolean;
   /** Faces nobody has decided, with or without a suggested name (the faces of a group). */
   undecided?: boolean;
+}
+
+/** One count of a person as a link that lists those photos or videos. Only its text is clickable. */
+function CountLink({ text, label, testId, go, disabled = false }: { text: string; label: string; testId: string; go: () => void; disabled?: boolean }) {
+  const run = () => {
+    if (!disabled) go();
+  };
+  return (
+    <span
+      role="link"
+      tabIndex={0}
+      className="probable-link count-link"
+      data-testid={testId}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        run();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          run();
+        }
+      }}
+    >
+      {text}
+    </span>
+  );
+}
+
+/** "N photos, N videos, N probable videos", each part a link: photos only, confirmed videos only, guessed videos. */
+function PersonCountLinks({ person, disabled = false }: { person: Person; disabled?: boolean }) {
+  const c = personCountParts(person);
+  const parts: React.ReactElement[] = [];
+  parts.push(
+    (person.photo_count ?? 0) > 0 ? (
+      <CountLink key="p" text={c.photos} label={t('peopleShowPhotosOf', { name: person.name })} testId="person-photos-link" disabled={disabled} go={() => useBrowse.getState().showPersonKind(person.id, 'image')} />
+    ) : (
+      <span key="p">{c.photos}</span>
+    ),
+  );
+  if (c.videos) parts.push(<CountLink key="v" text={c.videos} label={t('peopleShowVideosOf', { name: person.name })} testId="person-videos-link" disabled={disabled} go={() => useBrowse.getState().showPersonKind(person.id, 'video')} />);
+  if (c.probable) parts.push(<CountLink key="g" text={c.probable} label={t('peopleShowProbable', { name: person.name })} testId="person-probable-link" disabled={disabled} go={() => useBrowse.getState().showPersonGuesses(person.id)} />);
+  return (
+    <>
+      {parts.map((p, i) => (
+        <span key={p.key} className="count-part">
+          {i > 0 ? ', ' : ''}
+          {p}
+        </span>
+      ))}
+    </>
+  );
 }
 
 /** Faces matching a query, a page at a time. Cancels stale requests. */
@@ -228,6 +284,11 @@ function neighbourFace(list: HTMLElement, from: HTMLElement, direction: 1 | -1):
   return best;
 }
 
+/** The scrolling box of the panel that holds a list. */
+function scrollBox(el: HTMLElement): HTMLElement | null {
+  return el.closest<HTMLElement>('.panel') ?? el.parentElement;
+}
+
 function FaceGrid({ faces, children, loading, hasMore, loadMore, scope }: { faces: Face[]; children: (f: Face, i: number) => React.ReactNode; loading: boolean; hasMore: boolean; loadMore: () => void; scope?: RevealScope }) {
   const list = useRef<HTMLUListElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -263,7 +324,7 @@ function FaceGrid({ faces, children, loading, hasMore, loadMore, scope }: { face
     if (!scope) return;
     useFaceFocus.getState().choose(face.id, face.asset_id);
     clearTimeout(timer.current);
-    const go = () => useReveal.getState().reveal(face.asset_id, scope, open);
+    const go = () => useReveal.getState().reveal(face.asset_id, scope, open, face.video_ms !== null && face.video_ms !== undefined);
     if (immediate) go();
     else timer.current = setTimeout(go, REVEAL_DELAY_MS);
   }
@@ -306,13 +367,47 @@ function FaceGrid({ faces, children, loading, hasMore, loadMore, scope }: { face
     requestAnimationFrame(() => list.current?.querySelector<HTMLElement>(`[data-face-pick="${target!.id}"]`)?.focus());
   }
 
+  // Ctrl+wheel: another face size, keeping the face under the pointer where it was.
+  const chosenSize = useFaceSize((s) => s.page);
+  // Never wider than the panel: a face of 256 px in a 260 px sidebar would add a horizontal scrollbar.
+  const [gridWidth, setGridWidth] = useState(0);
+  useEffect(() => {
+    const el = list.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setGridWidth(Math.floor(el.getBoundingClientRect().width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const faceSize = shownFaceSize(chosenSize, gridWidth);
+  const carry = useRef(0);
+  const anchor = useRef<{ id: string; offset: number } | null>(null);
+  function onWheel(e: React.WheelEvent) {
+    if (!e.ctrlKey) return;
+    const next = wheelSize(PAGE_FACE, chosenSize, e.deltaY, carry.current);
+    carry.current = next.carry;
+    if (next.size === chosenSize) return;
+    const cell = (e.target as HTMLElement).closest<HTMLElement>('[data-face-id]');
+    const box = list.current ? scrollBox(list.current) : null;
+    anchor.current = cell && box ? { id: cell.dataset['faceId']!, offset: cell.getBoundingClientRect().top - box.getBoundingClientRect().top } : null;
+    useFaceSize.getState().setPage(next.size);
+  }
+  useLayoutEffect(() => {
+    const a = anchor.current;
+    anchor.current = null;
+    if (!a || !list.current) return;
+    const box = scrollBox(list.current);
+    const cell = list.current.querySelector<HTMLElement>(`[data-face-id="${a.id}"]`);
+    if (!box || !cell) return;
+    box.scrollTop += cell.getBoundingClientRect().top - box.getBoundingClientRect().top - a.offset;
+  }, [faceSize]);
+
   return (
     <>
       {faces.length === 0 && !loading && <p className="hint">{t('peopleNoFaces')}</p>}
       <PickCtx.Provider value={scope ? { chosenHere } : null}>
         {/* The keys and clicks are handled for the face buttons inside (event delegation). */}
         {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-        <ul ref={list} className="plain face-grid" aria-label={scope ? t('facesLabel') : undefined} onClick={scope ? onClick : undefined} onDoubleClick={scope ? onDoubleClick : undefined} onKeyDown={scope ? onKeyDown : undefined}>
+        <ul ref={list} className="plain face-grid" style={{ '--face-page': `${faceSize}px` } as React.CSSProperties} onWheel={onWheel} aria-label={scope ? t('facesLabel') : undefined} onClick={scope ? onClick : undefined} onDoubleClick={scope ? onDoubleClick : undefined} onKeyDown={scope ? onKeyDown : undefined}>
           {faces.map((f, i) => (
             <li key={f.id} className={`face-cell${f.id === chosenId && scope ? ' chosen' : ''}`} data-testid="face-cell" data-face-id={f.id}>
               {children(f, i)}
@@ -888,7 +983,6 @@ function useGroups(epoch: number) {
   };
 }
 
-const GROUP_ROW = 64;
 
 /** Focus a group's card once it is in the page (a virtual list draws it after the scroll). */
 function focusGroup(root: HTMLElement | null, id: number, tries = 12): void {
@@ -909,8 +1003,10 @@ export interface GroupActs {
 }
 
 /** One row of the groups list. Memoised: a scroll step that only moves the window leaves drawn rows alone. */
-export const GroupRow = memo(function GroupRow({ g, heading, index, total, top, measure, current, shown, locked, busy, selecting, picked, acts }: {
+export const GroupRow = memo(function GroupRow({ g, heading, index, total, top, measure, current, shown, locked, busy, selecting, picked, acts, samples = 4 }: {
   g: FaceCluster;
+  /** How many sample faces to draw (more when the faces are small and the row is wide). */
+  samples?: number;
   /** A title above this row (the first suggested group, the first one without a suggestion). */
   heading?: string | null;
   index: number;
@@ -992,7 +1088,7 @@ export const GroupRow = memo(function GroupRow({ g, heading, index, total, top, 
         }}
       >
         <span className="group-samples" aria-hidden="true">
-          {g.sample_face_ids.slice(0, 4).map((fid) => (
+          {g.sample_face_ids.slice(0, samples).map((fid) => (
             // The virtual list draws only rows near the view, so the crop is requested at once.
             <FaceThumb key={fid} faceId={fid} revision={0} label="" />
           ))}
@@ -1318,17 +1414,47 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
     }
   }
 
+  // The sample face size; Ctrl+wheel over the list changes it and keeps the group under the pointer in place.
+  const faceSize = useFaceSize((s) => s.list);
+  const wheelCarry = useRef(0);
+  const wheelAnchor = useRef<{ index: number; offset: number } | null>(null);
+  // What a real row holds beyond the card (a suggestion bar, a heading), averaged over the rows drawn; it makes the estimate close to real.
+  const rowExtra = useRef(0);
+  const [listWidth, setListWidth] = useState(0);
+  useEffect(() => {
+    const el = list.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setListWidth(Math.round(el.getBoundingClientRect().width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  function onListWheel(e: React.WheelEvent) {
+    if (!e.ctrlKey) return;
+    const next = wheelSize(LIST_FACE, faceSize, e.deltaY, wheelCarry.current);
+    wheelCarry.current = next.carry;
+    if (next.size === faceSize) return;
+    const row = (e.target as HTMLElement).closest<HTMLElement>('[data-index]');
+    const box = list.current ? scrollBox(list.current) : null;
+    wheelAnchor.current =
+      row && box && list.current
+        ? { index: Number(row.dataset['index']), offset: row.getBoundingClientRect().top - box.getBoundingClientRect().top }
+        : null;
+    const drawn = [...(list.current?.querySelectorAll<HTMLElement>('[data-index]') ?? [])].map((li) => li.getBoundingClientRect().height).filter((h) => h > 0);
+    if (drawn.length) rowExtra.current = Math.max(0, Math.round(drawn.reduce((a, b) => a + b, 0) / drawn.length - groupRowHeight(faceSize)));
+    useFaceSize.getState().setList(next.size);
+  }
+
   // Only the groups in view are drawn: with over a thousand groups the list must stay light.
   const scroller = useCallback(() => (list.current?.closest('.panel') as HTMLElement | null) ?? list.current?.parentElement ?? null, []);
   const virtual = useVirtualizer({
     count: items.length,
     getScrollElement: scroller,
-    estimateSize: () => GROUP_ROW,
+    estimateSize: () => groupRowHeight(faceSize) + rowExtra.current,
     overscan: 8,
     scrollMargin: margin,
     scrollPaddingStart: barHeight > 0 ? barHeight + 8 : 0,
     getItemKey: (i) => items[i]?.id ?? i,
-    measureElement: (el) => Math.round(el.getBoundingClientRect().height) || GROUP_ROW,
+    measureElement: (el) => Math.round(el.getBoundingClientRect().height) || groupRowHeight(faceSize),
     initialRect: { width: 300, height: 800 },
     // Without a layout (a test, a hidden panel) a window of 800 px is assumed.
     observeElementRect: (instance, cb) => {
@@ -1339,6 +1465,38 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
       return observeElementRect(instance, (r) => cb(r.height > 0 ? r : { width: 300, height: 800 }));
     },
   });
+  // A new face size: forget the measured heights (the rows are measured again as they are drawn) and put the
+  // group that was under the pointer back at the same place.
+  useLayoutEffect(() => {
+    virtual.measure();
+    const a = wheelAnchor.current;
+    wheelAnchor.current = null;
+    const el = list.current;
+    const box = el ? scrollBox(el) : null;
+    if (!a || !el || !box) return;
+    const put = () => {
+      const li = el.querySelector<HTMLElement>(`[data-index="${a.index}"]`);
+      if (li) {
+        // The row is drawn: its real place decides.
+        box.scrollTop += li.getBoundingClientRect().top - box.getBoundingClientRect().top - a.offset;
+      } else {
+        virtual.getTotalSize();
+        const m = virtual.measurementsCache[a.index];
+        if (m) box.scrollTop = el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop + (m.start - virtual.options.scrollMargin) - a.offset;
+      }
+    };
+    put();
+    // Rows are measured and the list's height follows over the next frames; correct each time.
+    requestAnimationFrame(() => {
+      put();
+      requestAnimationFrame(() => {
+        put();
+        requestAnimationFrame(put);
+      });
+    });
+    // Only a new face size should trigger this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [faceSize]);
   // What can change the height of what sits above the list. A pure scroll re-render changes none of these, so it
   // reads no layout (the offset is measured against the scroll position, so scrolling does not move it).
   const aboveKey = `${open ? 1 : 0}|${selecting ? 1 : 0}|${selection.size}|${message}|${run ? 1 : 0}|${confirm ? 1 : 0}|${unverified ? 1 : 0}|${hint.show ? 1 : 0}|${items.length}|${groups.progress ?? ''}|${groups.hasMore ? 1 : 0}|${groups.loading ? 1 : 0}`;
@@ -1685,7 +1843,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
         </div>
         </>
       )}
-      <ul className="plain group-list virtual" ref={list} aria-label={t('groupsList')} tabIndex={-1} style={{ blockSize: virtual.getTotalSize() }}>
+      <ul className="plain group-list virtual" ref={list} aria-label={t('groupsList')} tabIndex={-1} onWheel={onListWheel} style={{ blockSize: virtual.getTotalSize(), '--group-face': `${faceSize}px` } as React.CSSProperties}>
         {virtual.getVirtualItems().map((row) => {
           const g = items[row.index];
           if (!g) return null;
@@ -1706,6 +1864,7 @@ function GroupsView({ onNamed }: { onNamed: () => void }) {
               selecting={selecting}
               picked={selection.has(g.id)}
               acts={acts}
+              samples={sampleCount(listWidth, faceSize, g.sample_face_ids.length)}
             />
           );
         })}
@@ -1832,7 +1991,7 @@ function PersonDetail({ person, onBack, onChanged }: { person: Person; onBack: (
         {person.name}
       </h3>
       <p className="meta" data-testid="person-counts" dir="auto">
-        {personCountsText(person)}
+        <PersonCountLinks person={person} />
       </p>
       <div className="row wrap">
         <button type="button" className="primary" data-testid="person-show" disabled={person.photo_count === 0 && (person.video_count ?? 0) === 0} onClick={() => showPerson(person.id)}>
@@ -2044,40 +2203,17 @@ function PeopleList({ onOpen, onOpenUnknown, reloadKey, lastId }: { onOpen: (p: 
             >
               {choosing && <span className="tick" aria-hidden="true">{chosen.includes(p.id) ? '☑' : '☐'}</span>}
               {p.cover_face_id !== null ? <LazyFaceThumb faceId={p.cover_face_id} revision={0} label="" /> : <span className="face-img ph" aria-hidden="true" />}
-              <span dir="auto" className="name">
-                {p.name}
+              <span className="person-text">
+                <span dir="auto" className="name">
+                  {p.name}
+                </span>
+                <span className="counts" data-testid="person-video-counts" dir="auto">
+                  <PersonCountLinks person={p} disabled={choosing} />
+                </span>
               </span>
               <span className="count" title={personCountsText(p)}>
                 {p.confirmed_count}
               </span>
-              {((p.video_count ?? 0) > 0 || (p.probable_video_count ?? 0) > 0) && (
-                <span className="counts" data-testid="person-video-counts" dir="auto">
-                  {personCountParts(p).videos}
-                  {personCountParts(p).videos && personCountParts(p).probable ? ', ' : ''}
-                  {personCountParts(p).probable && (
-                    <span
-                      role="link"
-                      tabIndex={0}
-                      className="probable-link"
-                      data-testid="person-probable-link"
-                      aria-label={t('peopleShowProbable', { name: p.name })}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (!choosing) useBrowse.getState().showPersonGuesses(p.id);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (!choosing) useBrowse.getState().showPersonGuesses(p.id);
-                        }
-                      }}
-                    >
-                      {personCountParts(p).probable}
-                    </span>
-                  )}
-                </span>
-              )}
               {p.suggested_count > 0 && (
                 <span className="badge" title={t('peopleSuggested', { count: p.suggested_count })}>
                   {p.suggested_count}

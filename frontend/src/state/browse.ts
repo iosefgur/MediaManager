@@ -44,8 +44,12 @@ interface BrowseState {
   chooseFolder: (id: number, includeSubfolders?: boolean) => void;
   /** Show one person's photos: like chooseFolder, drops every other filter, the set, the search and the duplicate or similar view. */
   showPerson: (id: number) => void;
+  /** Show this person's photos only (`image`) or confirmed videos only (`video`): the same reset as `showPerson`, with that kind. */
+  showPersonKind: (id: number, kind: 'image' | 'video') => void;
   /** Show the videos in which this person is only probable (a guess), with the confirmed ones: the same reset as `showPerson`. */
   showPersonGuesses: (id: number) => void;
+  /** Videos in which all these people (each entry: one of its persons) are at least probable. */
+  showPeopleGuesses: (groups: number[][]) => void;
   /** Show the photos with all of these people (at most 20): the same reset as `showPerson`. */
   showPeople: (ids: number[]) => void;
   /** Show the photos of one group of unnamed faces, the same way. `count` (faces) is for the chip. */
@@ -114,6 +118,14 @@ export const useBrowse = create<BrowseState>((set) => ({
       mode: 'browse',
       similarTo: null,
     })),
+  showPersonKind: (id, kind) =>
+    set((s) => ({
+      filter: { ...freshFilter(s.filter, { person_ids: [id] }), media_kind: kind },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      ...NO_SEARCH,
+      mode: 'browse',
+      similarTo: null,
+    })),
   showPersonGuesses: (id) =>
     set((s) => ({
       filter: { ...freshFilter(s.filter, { person_ids: [id], include_probable_videos: true }), media_kind: 'video' },
@@ -122,6 +134,20 @@ export const useBrowse = create<BrowseState>((set) => ({
       mode: 'browse',
       similarTo: null,
     })),
+  showPeopleGuesses: (groups) => {
+    const clean = groups.map((g) => [...new Set(g)]).filter((g) => g.length > 0).slice(0, 20);
+    const single = clean.every((g) => g.length === 1);
+    set((s) => ({
+      filter: {
+        ...freshFilter(s.filter, single ? { person_ids: [...new Set(clean.flat())], include_probable_videos: true } : { person_any: clean, include_probable_videos: true }),
+        media_kind: 'video',
+      },
+      sort: s.sort === 'set_order' ? 'taken_desc' : s.sort,
+      ...NO_SEARCH,
+      mode: 'browse',
+      similarTo: null,
+    }));
+  },
   showPeople: (ids) =>
     set((s) => ({
       filter: freshFilter(s.filter, { person_ids: [...new Set(ids)].slice(0, 20) }),

@@ -199,6 +199,24 @@ describe('an empty list of several people', () => {
   });
 });
 
+describe('the empty words follow the kind of list', () => {
+  it('videos only says videos, photos + videos says both, photos only keeps photos', async () => {
+    post.mockImplementation((path: string) => (path === '/assets/query' ? ok({ items: [], next_cursor: null, prev_cursor: null }) : ok({ items: [], buckets: [], undated_count: 0 })));
+    get.mockImplementation(() => ok({ items: [{ id: 1, name: 'Anna' }, { id: 2, name: 'Ben' }] }));
+    act(() => useBrowse.getState().showPeople([1, 2]));
+    render(<Library />);
+    await waitFor(() => expect(screen.getByText(/No photo shows .* together/)).toBeInTheDocument());
+    act(() => useBrowse.getState().patchFilter({ media_kind: 'video' }));
+    await waitFor(() => expect(screen.getByText(/No video shows .* together/)).toBeInTheDocument());
+    act(() => useBrowse.getState().patchFilter({ media_kind: 'all' }));
+    await waitFor(() => expect(screen.getByText(/No photo or video shows .* together/)).toBeInTheDocument());
+    act(() => useBrowse.getState().patchFilter({ favourite: true }));
+    await waitFor(() => expect(screen.getByText('No photos or videos match.')).toBeInTheDocument());
+    act(() => useBrowse.getState().patchFilter({ media_kind: 'video' }));
+    await waitFor(() => expect(screen.getByText('No videos match.')).toBeInTheDocument());
+  });
+});
+
 describe('a face leads to its photo', () => {
   it('shows the person first when they are not shown, then selects the photo', async () => {
     render(<Library />);
@@ -268,6 +286,29 @@ describe('searches shown like a folder', () => {
       return ok({ items: [], total: 0, total_is_minimum: false, weak_count: 0, semantic_status: 'used', people: [], other_words: opts.body['query'], ...extra });
     });
   }
+
+  it('videos only: the words say videos, and the probable videos are offered and opened as guesses', async () => {
+    answer({ semantic_status: 'not_needed', people: [named('dana', 5, 'Dana'), named('omer', 6, 'Omer')], other_words: '' });
+    const inner = post.getMockImplementation()!;
+    post.mockImplementation((path: string, opts: { body: { filter: { media_kind?: string; include_probable_videos?: boolean } } }) => {
+      if (path === '/assets/timeline' && opts.body.filter.media_kind === 'video') return ok({ buckets: opts.body.filter.include_probable_videos ? [{ period: '2024-01', count: 4 }] : [], undated_count: 0 });
+      if (path === '/assets/query' && opts.body.filter.media_kind === 'video') return ok({ items: [], next_cursor: null, prev_cursor: null });
+      return inner(path, opts as never);
+    });
+    useBrowse.setState({ filter: { ...DEFAULT_FILTER, media_kind: 'video' } });
+    act(() => useBrowse.getState().setSearch('Dana and Omer'));
+    render(<Library />);
+    await waitFor(() => expect(screen.getByTestId('search-probable-link')).toBeInTheDocument());
+    expect(plain(screen.getByTestId('search-read').textContent ?? '')).toContain('Videos showing Dana and Omer: 0 videos');
+    expect(screen.getByTestId('search-probable-videos').textContent).toContain('No video has');
+    expect(screen.getByTestId('search-probable-link').textContent).toContain('4 probable videos');
+    act(() => screen.getByTestId('search-probable-link').click());
+    const f = useBrowse.getState().filter;
+    expect(f.person_ids).toEqual([5, 6]);
+    expect(f.include_probable_videos).toBe(true);
+    expect(f.media_kind).toBe('video');
+    expect(useBrowse.getState().search).toBe('');
+  });
 
   it('lists names only through the normal list with person_any, and counts from the timeline', async () => {
     answer({ semantic_status: 'not_needed', people: [named('dana', 5, 'Dana'), named('omer', 6, 'Omer')], other_words: '' });

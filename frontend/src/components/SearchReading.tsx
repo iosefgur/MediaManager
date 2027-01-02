@@ -33,6 +33,8 @@ export function SearchReading({
   countLabel,
   empty,
   includeWeak = false,
+  probableVideos = null,
+  confirmedVideos = null,
 }: {
   info: SearchInfo | null;
   search: string;
@@ -42,7 +44,12 @@ export function SearchReading({
   /** The list shown is empty (for a names-only search the answer here holds one photo at most). */
   empty?: boolean;
   includeWeak?: boolean;
+  /** Videos that have all the named people only as guesses (null: not known or not asked). */
+  probableVideos?: number | null;
+  /** Videos that have all the named people confirmed. */
+  confirmedVideos?: number | null;
 }) {
+  const mediaKind = useBrowse((s) => s.filter.media_kind);
   const setIncludeWeak = useBrowse((s) => s.setIncludeWeak);
   const filterIds = useBrowse((s) => s.filter.person_ids);
   const picked = useBrowse((s) => s.picked);
@@ -60,6 +67,10 @@ export function SearchReading({
   const shown = [...fixed, ...info.people.map((p) => (p.personCount > 1 ? p.text : (p.persons[0]?.name ?? p.text)))];
   const weakOffer = kind === 'results' && !includeWeak && info.weakCount > 0 && info.total < info.limit;
   const noStrong = kind === 'results' && !includeWeak && info.total === 0 && info.weakCount > 0;
+  // The words follow the list: photos, videos, or both.
+  const noun = mediaKind === 'video' ? 'Videos' : mediaKind === 'image' ? 'People' : 'Mixed';
+  const showProbable = kind === 'names' && mediaKind !== 'image' && (probableVideos ?? 0) > 0;
+  const showProbableVideos = () => useBrowse.getState().showPeopleGuesses([...fixedIds.map((id) => [id]), ...info.people.map((p) => p.persons.map((x) => x.id))]);
   if (info.people.length === 0 && fixed.length === 0 && !meaning && !weakOffer && !includeWeak) return null;
 
   return (
@@ -67,10 +78,18 @@ export function SearchReading({
       {shown.length > 0 && (
         <p className="banner info" data-testid="search-read" aria-label={t('searchReadLabel')} title={allNames(shown)} dir="auto">
           {words
-            ? t('searchReadPeopleWords', { names: joinNames(shown), words })
+            ? t(`searchRead${noun}Words` as StringKey, { names: joinNames(shown), words })
             : kind === 'names' && countLabel
-              ? t('searchReadPeopleCount', { names: joinNames(shown), count: countLabel })
-              : t('searchReadPeople', { names: joinNames(shown) })}
+              ? t(`searchRead${noun}Count` as StringKey, { names: joinNames(shown), count: countLabel })
+              : t(`searchRead${noun}` as StringKey, { names: joinNames(shown) })}
+        </p>
+      )}
+      {showProbable && (
+        <p className="banner info" data-testid="search-probable-videos">
+          {confirmedVideos === 0 ? <span dir="auto">{t('searchNoVideoConfirmed', { names: joinNames(shown) })} </span> : null}
+          <button type="button" className="probable-link" data-testid="search-probable-link" aria-label={t('searchShowProbableLabel', { names: joinNames(shown) })} onClick={showProbableVideos}>
+            {t(probableVideos === 1 ? 'searchProbableVideo_one' : 'searchProbableVideos', { count: formatNumber(probableVideos ?? 0) })} – {t('searchShowProbable')}
+          </button>
         </p>
       )}
       {ambiguous.map(({ p, i }) => (
@@ -97,7 +116,8 @@ export function SearchReading({
       ))}
       {together && (
         <p className="banner" data-testid="search-never-together" dir="auto">
-          {t('searchNeverTogether', { names: joinNames(shown) })} <span className="hint">{t('searchNeverTogetherHint')}</span>
+          {t(mediaKind === 'video' ? 'searchNeverTogetherVideos' : mediaKind === 'image' ? 'searchNeverTogether' : 'searchNeverTogetherMixed', { names: joinNames(shown) })}{' '}
+          <span className="hint">{t(mediaKind === 'video' ? 'searchNeverTogetherHintVideos' : mediaKind === 'image' ? 'searchNeverTogetherHint' : 'searchNeverTogetherHintMixed')}</span>
         </p>
       )}
       {noStrong && (

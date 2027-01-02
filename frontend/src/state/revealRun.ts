@@ -34,13 +34,13 @@ const browsing = () => {
 };
 
 /** The lists to try, in order: the one on screen if it already is the scope, the scope alone, all photos alone. */
-export function revealPlans(scope: RevealScope): Plan[] {
+export function revealPlans(scope: RevealScope, isVideo = false): Plan[] {
   const plans: Plan[] = [];
   const everything: RevealScope = { all: true };
-  if (browsing() && scopeShown(useBrowse.getState().filter, scope)) plans.push({ matches: () => browsing() && scopeShown(useBrowse.getState().filter, scope), apply: () => undefined });
-  const onScreenIsPlain = plans.length > 0 && scopeIsPlain(useBrowse.getState().filter, scope);
-  if (!('all' in scope) && !onScreenIsPlain) plans.push({ matches: () => browsing() && scopeIsPlain(useBrowse.getState().filter, scope), apply: () => showScope(scope) });
-  if (!('all' in scope) || plans.length === 0) plans.push({ matches: () => browsing() && scopeIsPlain(useBrowse.getState().filter, everything), apply: () => showScope(everything) });
+  if (browsing() && scopeShown(useBrowse.getState().filter, scope, isVideo)) plans.push({ matches: () => browsing() && scopeShown(useBrowse.getState().filter, scope, isVideo), apply: () => undefined });
+  const onScreenIsPlain = plans.length > 0 && scopeIsPlain(useBrowse.getState().filter, scope, isVideo);
+  if (!('all' in scope) && !onScreenIsPlain) plans.push({ matches: () => browsing() && scopeIsPlain(useBrowse.getState().filter, scope, isVideo), apply: () => showScope(scope, isVideo) });
+  if (!('all' in scope) || plans.length === 0) plans.push({ matches: () => browsing() && scopeIsPlain(useBrowse.getState().filter, everything, isVideo), apply: () => showScope(everything, isVideo) });
   return plans;
 }
 
@@ -79,7 +79,7 @@ async function tryPlan(plan: Plan, req: RevealRequest, host: RevealHost): Promis
  * if no list has it, the photo opens alone. Only a photo the server does not know gets a message.
  */
 export async function revealPhoto(req: RevealRequest, host: RevealHost): Promise<void> {
-  for (const plan of revealPlans(req.scope)) {
+  for (const plan of revealPlans(req.scope, req.isVideo === true)) {
     const out = await tryPlan(plan, req, host);
     if (out === 'shown' || out === 'cancelled') return;
   }

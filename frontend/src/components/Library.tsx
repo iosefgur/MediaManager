@@ -12,8 +12,8 @@ import { useTimeline } from '../data/timeline';
 import { usePersonNames } from '../data/personNames';
 import { joinNames } from '../lib/peopleText';
 import { t, type StringKey } from '../i18n/strings';
-import { DEFAULT_FILTER, filterKey, withoutPhotoKind } from '../lib/filter';
-import { countInfo, countText, type CountInfo } from '../lib/listCount';
+import { DEFAULT_FILTER, filterKey } from '../lib/filter';
+import { countInfo, countText, listMedia, type CountInfo } from '../lib/listCount';
 import { limitOf } from '../lib/searchScope';
 import { clampThumb } from '../lib/thumbSize';
 import { loadPrefs, savePrefs } from '../platform/prefs';
@@ -111,10 +111,15 @@ export function Library() {
     return () => useSearchPlan.setState({ kind: 'none' });
   }, [kind]);
   // Several people and nothing else asked: an empty list means they are never together.
-  const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey(withoutPhotoKind(filter)) === filterKey(withoutPhotoKind({ ...DEFAULT_FILTER, person_ids: filter.person_ids }));
+  const onlyPeople = mode === 'browse' && !search && (filter.person_ids?.length ?? 0) >= 2 && filterKey({ ...filter, media_kind: undefined }) === filterKey({ ...DEFAULT_FILTER, media_kind: undefined, person_ids: filter.person_ids });
   const togetherNames = usePersonNames(filter.person_ids ?? []);
   const searchLimited = !!search && mode === 'browse' && limitOf(filter, picked) !== null;
-  const emptyText = onlyPeople ? t('searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) }) : searchLimited ? t('noPhotosLimited') : t('noPhotos');
+  const media = listMedia(filter.media_kind);
+  const emptyText = onlyPeople
+    ? t(media === 'video' ? 'searchNeverTogetherVideos' : media === 'both' ? 'searchNeverTogetherMixed' : 'searchNeverTogether', { names: joinNames((filter.person_ids ?? []).map(togetherNames)) })
+    : searchLimited
+      ? t(media === 'video' ? 'noVideosLimited' : media === 'both' ? 'noPhotosOrVideosLimited' : 'noPhotosLimited')
+      : t(media === 'video' ? 'noVideos' : media === 'both' ? 'noPhotosOrVideos' : 'noPhotos');
   // The count of a ranked list belongs to the answer on screen: while a new answer (another limit, filter or sort) is
   // on its way and the list is empty, the count of the old answer would sit above nothing.
   const foundInfo = kind === 'results' && searchInfo?.query === search && (pager.ready || items.length > 0) ? searchInfo : null;
@@ -124,11 +129,18 @@ export function Library() {
   const count: CountInfo | null =
     kind === 'results'
       ? foundInfo
-        ? { kind: 'found', n: foundInfo.total, min: foundInfo.totalIsMinimum, shown: foundInfo.count, ...foundVideos(foundInfo.total) }
+        ? { kind: 'found', n: foundInfo.total, min: foundInfo.totalIsMinimum, shown: foundInfo.count, ...foundVideos(foundInfo.total), ...(media ? { media } : {}) }
         : { kind: 'unknown' }
       : kind === 'reading'
         ? { kind: 'unknown' }
-        : countInfo({ mode, search: false, total: timeline?.total ?? null, videos: timeline?.videos ?? null, loaded: items.length, more: pager.hasMore });
+        : countInfo({ mode, search: false, total: timeline?.total ?? null, videos: timeline?.videos ?? null, media, loaded: items.length, more: pager.hasMore });
+  // Videos that have all the named people only as guesses: the list above never counts them.
+  const guessesAsked = kind === 'names' && mode === 'browse' && filter.media_kind !== 'image' && read.personAny.length > 0;
+  const probableTl = useTimeline({ ...listFilter, media_kind: 'video', include_probable_videos: true }, guessesAsked, epoch);
+  const confirmedTl = useTimeline({ ...listFilter, media_kind: 'video' }, guessesAsked, epoch);
+  const probableOnly = probableTl && confirmedTl ? Math.max(0, probableTl.total - confirmedTl.total) : null;
+  // Videos only: the words are about videos, also when there are none.
+  const namesCountText = countText(count);
   const readInfo = kind === 'names' ? read.info : searchInfo;
 
   useEffect(() => {
@@ -324,7 +336,12 @@ export function Library() {
   // Photos were added above after a reveal: put the revealed photo back in view.
   useEffect(() => {
     const p = pin.current;
-    if (!p || Date.now() - p.at > 3000) return;
+    // The pin holds until the user acts (wheel, key, pointer: see above) or another reveal replaces it, however late the photos above arrive.
+    if (!p) return;
+    if (items.length > 0 && !items.some((i) => i.id === p.id)) {
+      pin.current = null;
+      return;
+    }
     const grid = gridApi.current;
     if (!grid || grid.isVisible(p.id)) return;
     grid.scrollToId(p.id, 'center');
@@ -571,7 +588,7 @@ export function Library() {
         </div>
       )}
       <SearchScopeBar />
-      <SearchReading info={readInfo} search={search} kind={kind} countLabel={countText(count)} empty={kind === 'names' ? pager.ready && items.length === 0 : undefined} includeWeak={includeWeak} />
+      <SearchReading info={readInfo} search={search} kind={kind} countLabel={namesCountText} probableVideos={probableOnly} confirmedVideos={confirmedTl?.total ?? null} empty={kind === 'names' ? pager.ready && items.length === 0 : undefined} includeWeak={includeWeak} />
       {inSet && sort === 'set_order' && <p className="hint pad">{t('reorderHint')}</p>}
       {selected.size > 0 && (
         <div className="selection-bar" role="toolbar" aria-label={t('selected', { count: selected.size })}>

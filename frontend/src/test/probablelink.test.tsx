@@ -38,9 +38,48 @@ describe('probable videos of a person', () => {
     expect(f.media_kind).toBe('video');
     expect(f.include_probable_videos).toBe(true);
   });
+  it('the person page shows the same counts, with the probable part as a link', async () => {
+    get.mockImplementation((path: string) => Promise.resolve({ data: path === '/people/{id}' ? person(1, 'Dana', 9, 3, 2) : { items: [person(1, 'Dana', 9, 3, 2)], next_cursor: null } }));
+    render(<PeoplePanel />);
+    await userEvent.click((await screen.findAllByTestId('person-row'))[0]!);
+    const counts = await screen.findByTestId('person-counts');
+    expect(counts.textContent).toBe('9 photos, 3 videos, 2 probable videos');
+    const link = counts.querySelector('[data-testid="person-probable-link"]') as HTMLElement;
+    expect(link.tabIndex).toBe(0);
+    expect(link.getAttribute('aria-label')).toBe('Show the probable videos of Dana');
+    link.focus();
+    await userEvent.keyboard('{Enter}');
+    expect(useBrowse.getState().filter.include_probable_videos).toBe(true);
+  });
   it('showing a person plainly never sends the field', () => {
     useBrowse.getState().showPerson(1);
     expect(useBrowse.getState().filter.include_probable_videos).toBeUndefined();
     expect(useBrowse.getState().filter.person_ids).toEqual([1]);
+  });
+  it('photos and videos are links too; the row itself still opens the person', async () => {
+    get.mockImplementation((path: string) => Promise.resolve({ data: path === '/people/{id}' ? person(1, 'Dana', 9, 3, 2) : { items: [person(1, 'Dana', 9, 3, 2)], next_cursor: null } }));
+    render(<PeoplePanel />);
+    const row = (await screen.findAllByTestId('person-row'))[0]!;
+    const photos = row.querySelector('[data-testid="person-photos-link"]') as HTMLElement;
+    expect(photos.textContent).toBe('9 photos');
+    expect(photos.getAttribute('aria-label')).toBe('Show the photos of Dana');
+    expect(photos.tabIndex).toBe(0);
+    await userEvent.click(photos);
+    expect(screen.queryByTestId('person-detail')).toBeNull();
+    expect(useBrowse.getState().filter).toMatchObject({ person_ids: [1], media_kind: 'image' });
+    const videos = row.querySelector('[data-testid="person-videos-link"]') as HTMLElement;
+    expect(videos.getAttribute('aria-label')).toBe('Show the videos of Dana');
+    await userEvent.click(videos);
+    expect(useBrowse.getState().filter).toMatchObject({ person_ids: [1], media_kind: 'video' });
+    expect(useBrowse.getState().filter.include_probable_videos).toBeUndefined();
+    await userEvent.click(row.querySelector('.name')!);
+    expect(await screen.findByTestId('person-detail')).toBeInTheDocument();
+    const page = screen.getByTestId('person-counts');
+    expect(page.textContent).toBe('9 photos, 3 videos, 2 probable videos');
+    (page.querySelector('[data-testid="person-videos-link"]') as HTMLElement).focus();
+    await userEvent.keyboard('{Enter}');
+    expect(useBrowse.getState().filter).toMatchObject({ person_ids: [1], media_kind: 'video' });
+    await userEvent.click(page.querySelector('[data-testid="person-photos-link"]')!);
+    expect(useBrowse.getState().filter.media_kind).toBe('image');
   });
 });
